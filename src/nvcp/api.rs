@@ -145,6 +145,10 @@ const ID_DRS_ENUM_APPLICATIONS: u32 = 0x7fa2_173a;
 const ID_DRS_FIND_APPLICATION_BY_NAME: u32 = 0xeee5_66b2;
 const ID_DRS_SET_SETTING: u32 = 0x577d_d202;
 const ID_DRS_GET_SETTING: u32 = 0x73bf_8338;
+const ID_DRS_SET_SETTING_EX: u32 = 0x8a2c_f5f5;
+const ID_DRS_GET_SETTING_EX: u32 = 0xea99_498d;
+const ID_DRS_DELETE_PROFILE_SETTING_EX: u32 = 0xd20d_29df;
+const ID_DRS_RESTORE_PROFILE_DEFAULT_SETTING_EX: u32 = 0x7dd5_b261;
 const ID_DRS_ENUM_SETTINGS: u32 = 0xae30_39da;
 const ID_DRS_ENUM_AVAILABLE_SETTING_IDS: u32 = 0xf020_614a;
 const ID_DRS_ENUM_AVAILABLE_SETTING_VALUES: u32 = 0x2ec3_9f90;
@@ -192,6 +196,10 @@ pub type FnSettingIds = unsafe extern "C" fn(*mut u32, *mut u32) -> Status;
 pub type FnSettingValues = unsafe extern "C" fn(u32, *mut u32, *mut c_void) -> Status;
 pub type FnSettingName = unsafe extern "C" fn(u32, *mut u16) -> Status;
 pub type FnProfileSettingId = unsafe extern "C" fn(Handle, Handle, u32) -> Status;
+/// Nowsze wersje zapisu i odczytu ustawienia: przyjmują także ustawienia,
+/// których starsze funkcje nie znają (np. Smooth Motion, RTX HDR).
+pub type FnSetSettingEx = unsafe extern "C" fn(Handle, Handle, *mut c_void, u32, u32) -> Status;
+pub type FnGetSettingEx = unsafe extern "C" fn(Handle, Handle, u32, *mut c_void, *mut u32) -> Status;
 
 /// Funkcje publicznego NVAPI używane przez zakładkę NVIDIA. Brak funkcji
 /// (starszy sterownik) oznacza `None` i wyszarzoną część interfejsu.
@@ -232,6 +240,10 @@ pub struct Api {
     pub drs_find_app: Option<FnFindApp>,
     pub drs_set_setting: Option<FnProfileInfo>,
     pub drs_get_setting: Option<FnGetSetting>,
+    pub drs_set_setting_ex: Option<FnSetSettingEx>,
+    pub drs_get_setting_ex: Option<FnGetSettingEx>,
+    pub drs_delete_profile_setting_ex: Option<FnProfileSettingId>,
+    pub drs_restore_setting_ex: Option<FnProfileSettingId>,
     pub drs_enum_settings: Option<FnEnumSettings>,
     pub drs_setting_ids: Option<FnSettingIds>,
     pub drs_setting_values: Option<FnSettingValues>,
@@ -325,6 +337,10 @@ impl Api {
             drs_find_app: f!(ID_DRS_FIND_APPLICATION_BY_NAME),
             drs_set_setting: f!(ID_DRS_SET_SETTING),
             drs_get_setting: f!(ID_DRS_GET_SETTING),
+            drs_set_setting_ex: f!(ID_DRS_SET_SETTING_EX),
+            drs_get_setting_ex: f!(ID_DRS_GET_SETTING_EX),
+            drs_delete_profile_setting_ex: f!(ID_DRS_DELETE_PROFILE_SETTING_EX),
+            drs_restore_setting_ex: f!(ID_DRS_RESTORE_PROFILE_DEFAULT_SETTING_EX),
             drs_enum_settings: f!(ID_DRS_ENUM_SETTINGS),
             drs_setting_ids: f!(ID_DRS_ENUM_AVAILABLE_SETTING_IDS),
             drs_setting_values: f!(ID_DRS_ENUM_AVAILABLE_SETTING_VALUES),

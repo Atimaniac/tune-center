@@ -479,7 +479,8 @@ impl NvcpTab {
         if let Some(Some(r)) = self.values.get(&id) {
             return r.value;
         }
-        self.default_of(api, id)
+        // Ustawienia, których sterownik nie ma na liście: nieustawione = 0.
+        self.default_of(api, id).or_else(|| catalog::unlisted_default(id))
     }
 
     fn default_of(&mut self, api: &Arc<Api>, id: u32) -> Option<u32> {
@@ -863,6 +864,10 @@ impl NvcpTab {
                         catalog::current_option(opts, |id| values.get(&id).copied().flatten());
                     let mut text = match current {
                         Some(i) => tr(opts[i].pl, opts[i].en).to_owned(),
+                        // Nic nie odczytano: sterownik użyje własnej wartości.
+                        None if ids.iter().all(|id| values[id].is_none()) => {
+                            tr("domyślne sterownika", "driver default").to_owned()
+                        }
                         None => {
                             let raw: Vec<String> = ids
                                 .iter()

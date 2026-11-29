@@ -184,9 +184,14 @@ nieudokumentowanych. Działa niezależnie od trybu `--demo`.
   wydajność" i nadpisanie w grach ze Streamline. Wszystkie ustawienia są w
   publicznym `NvApiDriverSettings.h` (SDK R620); zapis z weryfikacją odczytem
   i kopią zapasową jak w "Ustawieniach 3D". Zmiany działają od następnego
-  uruchomienia gry.
+  uruchomienia gry. Osobna sekcja **Smooth Motion**: generowanie klatek przez
+  sterownik w grach bez DLSS Frame Generation (karty RTX 40 i 50) oraz
+  dozwolone API (DirectX 12, DirectX 11, Vulkan).
 - **Ustawienia 3D** - jak "Zarządzaj ustawieniami 3D": V-Sync (także
-  adaptacyjna i szybka), maks. klatek przygotowanych, limit FPS,
+  adaptacyjna i szybka), maks. klatek przygotowanych, limit FPS, osobny limit
+  FPS dla gry w tle (po Alt+Tab), **RTX HDR** (włączenie, jasność szczytowa,
+  szarość środkowa) i **RTX Dynamic Vibrance** (włączenie, intensywność,
+  nasycenie) globalnie albo dla wybranej gry,
   technologia monitora, preferowane odświeżanie, tryb zarządzania energią,
   filtrowanie tekstur i anizotropowe, antyaliasing, okluzja otoczenia i
   ustawienia VR.

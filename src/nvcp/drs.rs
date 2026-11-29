@@ -462,6 +462,17 @@ impl Drs {
             )
         };
         if status == api::SETTING_NOT_FOUND {
+            // Ustawienia, których starsza funkcja nie zna: nowsza wersja.
+            if let Some(ex) = self.api.drs_get_setting_ex {
+                let mut s = zeroed::<Setting>();
+                s.version = SETTING_VER;
+                let mut extra = 0u32;
+                // SAFETY: struktura z poprawną wersją, dodatkowy wynik w `extra`.
+                let status = unsafe { ex(self.session, handle, id, &mut *s as *mut Setting as *mut c_void, &mut extra) };
+                if status == api::OK {
+                    return Ok(Some(to_read(&s)));
+                }
+            }
             return Ok(None);
         }
         check(status)?;
@@ -487,7 +498,16 @@ impl Drs {
             s.kind = TYPE_DWORD;
             s.current.u32_ = value;
             // SAFETY: struktura z poprawną wersją.
-            check(unsafe { f(self.session, handle, &mut *s as *mut Setting as *mut c_void) })?;
+            let mut status = unsafe { f(self.session, handle, &mut *s as *mut Setting as *mut c_void) };
+            if status == api::SETTING_NOT_FOUND {
+                // Starsza funkcja nie zna części ustawień (Smooth Motion,
+                // RTX HDR); nowsza je przyjmuje.
+                if let Some(ex) = self.api.drs_set_setting_ex {
+                    // SAFETY: jw.; dwa dodatkowe argumenty to zera.
+                    status = unsafe { ex(self.session, handle, &mut *s as *mut Setting as *mut c_void, 0, 0) };
+                }
+            }
+            check(status)?;
         }
         self.save()?;
         self.reload()?;
@@ -514,7 +534,18 @@ impl Drs {
         for &id in ids {
             // SAFETY: uchwyt profilu z tej sesji.
             let status = unsafe { restore(self.session, handle, id) };
-            if status == api::OK || status == api::SETTING_NOT_FOUND {
+            if status == api::OK {
+                continue;
+            }
+            if status == api::SETTING_NOT_FOUND {
+                // Ustawienie nieznane starszej funkcji: nowsze wersje
+                // przywracania i usuwania. Brak ustawienia w profilu to nie błąd.
+                for f in [self.api.drs_restore_setting_ex, self.api.drs_delete_profile_setting_ex].into_iter().flatten() {
+                    // SAFETY: uchwyt profilu z tej sesji.
+                    if unsafe { f(self.session, handle, id) } == api::OK {
+                        break;
+                    }
+                }
                 continue;
             }
             // Ustawienie dodane przez użytkownika w jego profilu nie ma

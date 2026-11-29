@@ -12,6 +12,17 @@ pub const VSYNCMODE: u32 = 0x00A8_79CF;
 pub const VSYNCTEARCONTROL: u32 = 0x005A_375C;
 pub const PRERENDERLIMIT: u32 = 0x007B_A09E;
 pub const FRL_FPS: u32 = 0x1083_5002;
+/// Ogranicznik klatek dla gry, która nie jest aktywnym oknem.
+pub const FRL_FPS_BACKGROUND: u32 = 0x1083_5005;
+// Ustawienia dostępne tylko przez nowsze funkcje zapisu sterownika.
+pub const SMOOTH_MOTION_ENABLE: u32 = 0xB0D3_84C0;
+pub const SMOOTH_MOTION_APIS: u32 = 0xB0CC_0875;
+pub const RTX_HDR_ENABLE: u32 = 0x00DD_48FB;
+pub const RTX_HDR_PEAK: u32 = 0x00DD_48FC;
+pub const RTX_HDR_MIDDLE_GREY: u32 = 0x00DD_48FD;
+pub const RTX_VIBRANCE_ENABLE: u32 = 0x0098_0880;
+pub const RTX_VIBRANCE_SATURATION: u32 = 0x00AB_AB13;
+pub const RTX_VIBRANCE_INTENSITY: u32 = 0x00AB_AB22;
 pub const VRR_APP_OVERRIDE: u32 = 0x10A8_79CF;
 pub const VRR_MODE: u32 = 0x1194_F158;
 pub const VRROVERLAYINDICATOR: u32 = 0x1095_F16F;
@@ -51,6 +62,24 @@ const TEAR_DISABLE: u32 = 0x9686_1077;
 const TEAR_ENABLE: u32 = 0x9994_1284;
 const QUALITY_HIGHQUALITY: u32 = 0xFFFF_FFF6;
 
+/// Wartość nieustawionego ustawienia, którego sterownik nie ma na swojej
+/// liście (nie podaje więc jego wartości domyślnej): wyłączone, czyli 0.
+/// Dozwolone API dla Smooth Motion zależą od gry, więc ich tu nie ma.
+pub fn unlisted_default(id: u32) -> Option<u32> {
+    matches!(
+        id,
+        FRL_FPS_BACKGROUND
+            | SMOOTH_MOTION_ENABLE
+            | RTX_HDR_ENABLE
+            | RTX_HDR_PEAK
+            | RTX_HDR_MIDDLE_GREY
+            | RTX_VIBRANCE_ENABLE
+            | RTX_VIBRANCE_SATURATION
+            | RTX_VIBRANCE_INTENSITY
+    )
+    .then_some(0)
+}
+
 /// Jedna opcja do wyboru.
 pub struct Opt {
     pub pl: &'static str,
@@ -78,28 +107,33 @@ pub enum Section {
     Performance,
     Quality,
     Vr,
+    /// RTX HDR i RTX Dynamic Vibrance.
+    Rtx,
     // Podzakładka DLSS.
     DlssSr,
     DlssRr,
     DlssFg,
     DlssOther,
+    SmoothMotion,
 }
 
 impl Section {
     /// Sekcje strony "Ustawienia 3D".
-    pub const ALL: [Section; 4] = [
+    pub const ALL: [Section; 5] = [
         Section::Sync,
         Section::Performance,
         Section::Quality,
         Section::Vr,
+        Section::Rtx,
     ];
 
     /// Sekcje podzakładki DLSS.
-    pub const DLSS: [Section; 4] = [
+    pub const DLSS: [Section; 5] = [
         Section::DlssSr,
         Section::DlssRr,
         Section::DlssFg,
         Section::DlssOther,
+        Section::SmoothMotion,
     ];
 
     pub fn title(self) -> &'static str {
@@ -116,6 +150,8 @@ impl Section {
             ),
             Section::DlssOther => tr("Pozostałe", "Other"),
             Section::Vr => tr("Rzeczywistość wirtualna", "Virtual reality"),
+            Section::Rtx => tr("RTX HDR i RTX Dynamic Vibrance", "RTX HDR and RTX Dynamic Vibrance"),
+            Section::SmoothMotion => tr("Smooth Motion (generowanie klatek przez sterownik)", "Smooth Motion (driver frame generation)"),
         }
     }
 }
@@ -196,6 +232,14 @@ pub static ITEMS: &[Item] = &[
         help_pl: "Ogranicznik klatek w sterowniku. 0 = wyłączony.",
         help_en: "Driver frame rate limiter. 0 = off.",
         kind: Kind::Number { id: FRL_FPS, min: 0, max: 1023, zero_pl: "wyłączony", zero_en: "off", unit: "FPS" },
+    },
+    Item {
+        section: Section::Sync,
+        pl: "Maks. liczba klatek na sekundę w tle",
+        en: "Background max frame rate",
+        help_pl: "Osobny ogranicznik klatek, gdy gra nie jest aktywnym oknem (np. po Alt+Tab). Karta mniej się grzeje i pobiera mniej energii, a gra działa dalej. Typowo 20-60. 0 = wyłączony.",
+        help_en: "A separate frame rate limiter for when the game is not the active window (e.g. after Alt+Tab). The card runs cooler and draws less power while the game keeps running. Typically 20-60. 0 = off.",
+        kind: Kind::Number { id: FRL_FPS_BACKGROUND, min: 0, max: 1000, zero_pl: "wyłączony", zero_en: "off", unit: "FPS" },
     },
     Item {
         section: Section::Sync,
@@ -389,6 +433,61 @@ pub static ITEMS: &[Item] = &[
         help_pl: "Jak wyżej, ale dla gogli VR. Mniej = mniejsze opóźnienie.",
         help_en: "Same as above, for VR headsets. Fewer = lower latency.",
         kind: Kind::Number { id: VRPRERENDERLIMIT, min: 0, max: 8, zero_pl: "ustawienie aplikacji", zero_en: "application setting", unit: "" },
+    },
+    // ----------------------- RTX HDR i Dynamic Vibrance -----------------
+    Item {
+        section: Section::Rtx,
+        pl: "RTX HDR",
+        en: "RTX HDR",
+        help_pl: "Sterownik zamienia obraz gry bez HDR na HDR. Wymaga karty RTX, monitora HDR i włączonego HDR w Windows. Ustaw najpierw dla jednej gry i sprawdź efekt.",
+        help_en: "The driver converts a game without HDR to HDR. Needs an RTX card, an HDR display and HDR turned on in Windows. Set it for one game first and check the result.",
+        kind: Kind::Choice(&[
+            o("Wyłączone", "Off", &[(RTX_HDR_ENABLE, 0)]),
+            o("Włączone", "On", &[(RTX_HDR_ENABLE, 1)]),
+        ]),
+    },
+    Item {
+        section: Section::Rtx,
+        pl: "RTX HDR - jasność szczytowa",
+        en: "RTX HDR - peak brightness",
+        help_pl: "Najwyższa jasność obrazu w nitach - ustaw jasność szczytową swojego monitora. 0 = wartość sterownika.",
+        help_en: "Highest image brightness in nits - set your display's peak brightness. 0 = driver value.",
+        kind: Kind::Number { id: RTX_HDR_PEAK, min: 0, max: 2000, zero_pl: "wartość sterownika", zero_en: "driver value", unit: "nit" },
+    },
+    Item {
+        section: Section::Rtx,
+        pl: "RTX HDR - szarość środkowa",
+        en: "RTX HDR - middle grey",
+        help_pl: "Jasność średnich tonów w nitach (zwykle 30-60). Wyższa wartość rozjaśnia cały obraz. 0 = wartość sterownika.",
+        help_en: "Brightness of mid tones in nits (usually 30-60). A higher value brightens the whole image. 0 = driver value.",
+        kind: Kind::Number { id: RTX_HDR_MIDDLE_GREY, min: 0, max: 100, zero_pl: "wartość sterownika", zero_en: "driver value", unit: "nit" },
+    },
+    Item {
+        section: Section::Rtx,
+        pl: "RTX Dynamic Vibrance",
+        en: "RTX Dynamic Vibrance",
+        help_pl: "Sterownik podbija nasycenie kolorów zależnie od zawartości obrazu, bez przesycania skóry i jasnych powierzchni. Wymaga karty RTX.",
+        help_en: "The driver boosts colour saturation depending on the image content, without oversaturating skin and bright surfaces. Needs an RTX card.",
+        kind: Kind::Choice(&[
+            o("Wyłączone", "Off", &[(RTX_VIBRANCE_ENABLE, 0)]),
+            o("Włączone", "On", &[(RTX_VIBRANCE_ENABLE, 1)]),
+        ]),
+    },
+    Item {
+        section: Section::Rtx,
+        pl: "RTX Dynamic Vibrance - intensywność",
+        en: "RTX Dynamic Vibrance - intensity",
+        help_pl: "Siła efektu w procentach (0-100).",
+        help_en: "Strength of the effect in percent (0-100).",
+        kind: Kind::Number { id: RTX_VIBRANCE_INTENSITY, min: 0, max: 100, zero_pl: "brak efektu", zero_en: "no effect", unit: "%" },
+    },
+    Item {
+        section: Section::Rtx,
+        pl: "RTX Dynamic Vibrance - nasycenie",
+        en: "RTX Dynamic Vibrance - saturation boost",
+        help_pl: "Dodatkowe nasycenie kolorów w procentach (0-100).",
+        help_en: "Extra colour saturation in percent (0-100).",
+        kind: Kind::Number { id: RTX_VIBRANCE_SATURATION, min: 0, max: 100, zero_pl: "bez podbicia", zero_en: "no boost", unit: "%" },
     },
 ];
 
@@ -681,12 +780,138 @@ pub const DLSS_ITEMS: &[Item] = &[
             o("Włączone", "On", &[(SL_DLSS_OVERRIDE, 1)]),
         ]),
     },
+    // --------------------------- Smooth Motion --------------------------
+    Item {
+        section: Section::SmoothMotion,
+        pl: "Smooth Motion",
+        en: "Smooth Motion",
+        help_pl: "Sterownik dokłada jedną wygenerowaną klatkę między klatkami gry - także w grach bez DLSS Frame Generation. Wymaga karty RTX 40 lub 50. Zwiększa płynność obrazu, ale nie skraca opóźnienia sterowania; najlepiej działa, gdy gra ma stabilne 50-60 klatek/s lub więcej. Nie łącz z generowaniem klatek w samej grze.",
+        help_en: "The driver adds one generated frame between the game's frames - also in games without DLSS Frame Generation. Needs an RTX 40 or 50 card. It makes motion smoother but does not shorten input latency; it works best when the game holds a steady 50-60 fps or more. Do not combine it with frame generation inside the game.",
+        kind: Kind::Choice(&[
+            o("Wyłączone", "Off", &[(SMOOTH_MOTION_ENABLE, 0)]),
+            o("Włączone", "On", &[(SMOOTH_MOTION_ENABLE, 1)]),
+        ]),
+    },
+    Item {
+        section: Section::SmoothMotion,
+        pl: "Smooth Motion - dozwolone API",
+        en: "Smooth Motion - allowed APIs",
+        help_pl: "W których rodzajach gier Smooth Motion może działać. Dla wielu gier Nvidia ma tu własną wartość; zmień ją tylko wtedy, gdy Smooth Motion nie włącza się mimo ustawienia powyżej.",
+        help_en: "Which kinds of games Smooth Motion may run in. Nvidia ships its own value for many games; change it only when Smooth Motion does not turn on despite the setting above.",
+        kind: Kind::Choice(&[
+            o("Żadne", "None", &[(SMOOTH_MOTION_APIS, 0)]),
+            o("DirectX 12", "DirectX 12", &[(SMOOTH_MOTION_APIS, 1)]),
+            o("DirectX 11", "DirectX 11", &[(SMOOTH_MOTION_APIS, 2)]),
+            o("DirectX 12 i 11", "DirectX 12 and 11", &[(SMOOTH_MOTION_APIS, 3)]),
+            o("Vulkan", "Vulkan", &[(SMOOTH_MOTION_APIS, 4)]),
+            o("DirectX 12 i Vulkan", "DirectX 12 and Vulkan", &[(SMOOTH_MOTION_APIS, 5)]),
+            o("DirectX 11 i Vulkan", "DirectX 11 and Vulkan", &[(SMOOTH_MOTION_APIS, 6)]),
+            o("Wszystkie", "All", &[(SMOOTH_MOTION_APIS, 7)]),
+        ]),
+    },
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// Czy sterownik przyjmuje nowe ustawienia: zapis do tymczasowego profilu
+    /// dla nieistniejącego programu, odczyt i usunięcie profilu.
+    /// `cargo test catalog_write_probe -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn catalog_write_probe() {
+        use crate::nvcp::drs::{Drs, Target};
+        let api = std::sync::Arc::new(crate::nvcp::api::Api::load().expect("NVAPI"));
+        let mut drs = Drs::open(api).expect("DRS");
+        let name = drs.add_program("tunecenter-probe-9f3a.exe").expect("profile");
+        let target = Target::Profile(name.clone());
+        for (id, value) in [
+            (0x1083_5016u32, 20u32), (0x1083_5017, 60), (0x000F_00BA, 1), (0x0005_F543, 1), (0x1083_5000, 1), (0x1035_DB89, 0), (0x002E_D8CD, 1), (0xB0CA_D70F, 1),
+            (0xB0D3_84C0, 1), (0xB0CC_0875, 7), (0x1083_5005, 20), (0x00DD_48FB, 1), (0x0043_2F84, 6), (0x00DD_48FC, 800),
+            (0x00DD_48FD, 50), (0x00DD_48FE, 0), (0x00DD_48FF, 0), (0x0098_0880, 1), (0x00AB_AB13, 50), (0x00AB_AB22, 50),
+        ] {
+            let wrote = drs.set_many(&target, &[(id, value)]);
+            let read = drs.read_any(&target, id).map(|r| r.map(|r| (r.name, r.kind, r.value)));
+            eprintln!("{id:#010X} write {wrote:?} read {read:?}");
+            // Przywrócenie musi usunąć wartość z profilu.
+            let restored = drs.restore(&target, &[id]);
+            let after = drs.read_any(&target, id).map(|r| r.map(|r| (r.value, r.location)));
+            eprintln!("           restore {restored:?} -> {after:?}");
+        }
+        eprintln!("delete: {:?}", drs.delete_profile(&name));
+    }
+
+    /// Które ustawienia z interesujących rodzin występują w profilach
+    /// sterownika (tylko odczyt): `cargo test catalog_scan_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn catalog_scan_live() {
+        use crate::nvcp::drs::{Drs, Target};
+        let api = std::sync::Arc::new(crate::nvcp::api::Api::load().expect("NVAPI"));
+        let drs = Drs::open(api).expect("DRS");
+        let wanted = |id: u32| {
+            (id >> 24) == 0xB0 || (id & 0xFFFF_FF00) == 0x1083_5000 || (id & 0xFFFF_FF00) == 0x00DD_4800 || (id & 0xFFFF_0000) == 0x00AB_0000
+                || (id & 0xFFFF_0000) == 0x0098_0000 || (id & 0xFFFF_0000) == 0x0043_0000
+        };
+        let mut seen: HashMap<u32, (usize, Vec<u32>, String)> = HashMap::new();
+        let mut targets = vec![Target::Global];
+        targets.extend(drs.program_profiles().expect("profiles").into_iter().map(|p| Target::Profile(p.name)));
+        eprintln!("{} profiles", targets.len());
+        for t in &targets {
+            for r in drs.profile_settings(t).unwrap_or_default() {
+                if wanted(r.id) {
+                    let e = seen.entry(r.id).or_insert((0, Vec::new(), r.name.clone()));
+                    e.0 += 1;
+                    if let Some(v) = r.value {
+                        if !e.1.contains(&v) && e.1.len() < 8 {
+                            e.1.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        let mut ids: Vec<_> = seen.into_iter().collect();
+        ids.sort();
+        for (id, (n, values, name)) in ids {
+            eprintln!("{id:#010X} in {n} profiles, values {values:X?}, name {name:?}");
+        }
+        // Znane sterownikowi z nazwy.
+        for id in drs.all_ids() {
+            let name = drs.name_of(id).unwrap_or_default().to_lowercase();
+            if ["smooth", "background", "idle", "hdr", "vibrance", "rtx", "limit", "latency", "frame gen", "motion"].iter().any(|k| name.contains(k)) {
+                eprintln!("named {id:#010X} {name:?} defaults {:X?}", drs.defaults(id));
+            }
+            if wanted(id) {
+                eprintln!("known {id:#010X} {:?}", drs.name_of(id));
+            }
+        }
+    }
+
+    /// Co sterownik tego komputera wie o nowych ustawieniach (tylko odczyt):
+    /// `cargo test catalog_ids_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn catalog_ids_live() {
+        let api = std::sync::Arc::new(crate::nvcp::api::Api::load().expect("NVAPI"));
+        let drs = crate::nvcp::drs::Drs::open(api).expect("DRS");
+        for id in [
+            0xB0D3_84C0u32, 0xB0CC_0875, 0xB03A_4546, 0xB03A_4547, 0x1083_5005, 0x00DD_48FB, 0x0043_2F84, 0x00DD_48FC, 0x00DD_48FD,
+            0x00DD_48FE, 0x00DD_48FF, 0x0098_0880, 0x00AB_AB13, 0x00AB_AB22,
+        ] {
+            let read = drs.read_any(&crate::nvcp::drs::Target::Global, id);
+            eprintln!(
+                "{id:#010X} name {:?} defaults {:X?} global {:?}",
+                drs.name_of(id),
+                drs.defaults(id),
+                read.map(|r| r.map(|r| (r.kind, r.value, r.predefined)))
+            );
+        }
+    }
 
     #[test]
     fn every_item_has_options_and_texts() {
