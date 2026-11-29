@@ -513,9 +513,11 @@ pub fn preload(segs: &[Seg], limit: u64, progress: &mut dyn FnMut(u64), go_on: &
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                // Odczyt sekwencyjny; pełne współdzielenie, żeby nie blokować
-                // gry ani jej aktualizacji.
-                opts.custom_flags(0x0800_0000).share_mode(7);
+                // Pełne współdzielenie, żeby nie blokować gry ani jej
+                // aktualizacji. Bez FILE_FLAG_SEQUENTIAL_SCAN: z tą flagą
+                // Windows odkłada przeczytane strony na listę standby o
+                // najniższym priorytecie i usuwa je z pamięci jako pierwsze.
+                opts.share_mode(7);
             }
             // Plik zajęty albo usunięty w międzyczasie - pomijamy.
             open = opts.open(&seg.path).ok().map(|f| (seg.path.as_path(), f));

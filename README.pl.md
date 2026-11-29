@@ -711,7 +711,9 @@ innych rdzeniach 0-1 raz.
 
 Strona FPS mierzy klatki gry od kliknięcia Start do kliknięcia Stop: średni
 FPS, 1% low i 0,1% low (średni FPS z najwolniejszego 1 % i 0,1 % klatek),
-najniższy FPS i liczbę zacięć (klatek dłuższych niż 50 ms). Przerwy dłuższe
+najniższy FPS i liczbę zacięć. Zacięcie to klatka co najmniej 3 razy dłuższa
+niż typowa klatka gry (i o co najmniej 8 ms), a zawsze klatka od 50 ms - przy
+280 klatkach/s próg to ok. 12 ms, przy 144 ok. 21 ms. Przerwy dłuższe
 niż sekunda (ekran ładowania, przełączenie okna) nie są liczone jako klatki.
 
 Do gry nic nie jest wstrzykiwane: program słucha zdarzeń Windows (ETW) o
@@ -732,18 +734,25 @@ zmieniaj jedno ustawienie naraz.
 ### Przyczyny zacięć
 
 W trakcie pomiaru program zbiera też zdarzenia tła i dla każdego zacięcia
-(klatki dłuższej niż 50 ms) sprawdza, co działo się w systemie w tej samej
+sprawdza, co działo się w systemie w tej samej
 chwili. Wynik to przyczyna prawdopodobna - program nie zagląda do gry:
 
 - **kompilacja shaderów** - gra czytała albo zapisywała pamięć podręczną
   shaderów sterownika karty (NVIDIA DXCache/GLCache, D3DSCache, foldery AMD i
-  Intel),
+  Intel) albo - w grach Direct3D 12 - tworzyła potoki graficzne przez co
+  najmniej 5 ms i 20 % czasu klatki,
+- **brak pamięci karty** - sterownik przenosił zasoby gry z pamięci karty
+  graficznej do RAM,
 - **sterownik (nazwa pliku)** - procedury DPC/ISR zajęły procesor na co
   najmniej 2 ms i 20 % czasu klatki; wskazywany jest sterownik z największym
   udziałem,
+- **skanowanie antywirusa** - antywirus Windows skanował przez co najmniej
+  5 ms i 20 % czasu klatki,
 - **stronicowanie pamięci** - co najmniej 30 twardych błędów stron,
 - **doczytywanie z dysku** - gra przeczytała co najmniej 4 MB,
 - **zapis na dysk** - gra zapisała co najmniej 256 KB,
+- **ograniczenie procesora** - firmware ograniczał szybkość procesora
+  (temperatura albo limit mocy), a nie było bliższej przyczyny,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
 
 Przyczyny widać pod kafelkami w trakcie pomiaru i w kolumnie "Przyczyny

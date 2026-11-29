@@ -31,7 +31,8 @@ pub struct Stats {
     pub low01: f32,
     pub min: f32,
     pub max: f32,
-    /// Klatki dłuższe niż 50 ms.
+    /// Zacięcia: klatki 3 razy dłuższe niż typowa (i o co najmniej 8 ms),
+    /// a zawsze te od 50 ms.
     pub hitches: u32,
 }
 
@@ -85,6 +86,37 @@ struct Proc {
     /// Zacięcia (koniec klatki w tikach, czas w ms) - osobno dla obu źródeł.
     api_hitches: Vec<(i64, f32)>,
     kernel_hitches: Vec<(i64, f32)>,
+    /// Typowy czas klatki każdego źródła - do progu zacięcia.
+    api_pace: Pace,
+    kernel_pace: Pace,
+}
+
+/// Typowy czas klatki gry: średnia krocząca, która powoli nadąża za zmianą
+/// tempa, ale nie daje się przesunąć pojedynczym długim klatkom.
+#[derive(Clone, Copy, Default)]
+pub struct Pace {
+    ms: f32,
+    frames: u32,
+}
+
+impl Pace {
+    /// Od ilu ms klatka jest zacięciem: 3 razy dłuższa niż typowa i o co
+    /// najmniej 8 ms, ale nigdy więcej niż 50 ms. Przy 280 klatkach/s to
+    /// ok. 12 ms, przy 144 - 21 ms, od 60 w dół - 50 ms. Zanim zbierze się
+    /// 30 klatek, obowiązuje 50 ms.
+    pub fn hitch_ms(&self) -> f32 {
+        if self.frames < 30 {
+            return HITCH_MS;
+        }
+        (self.ms * 3.0).max(self.ms + 8.0).min(HITCH_MS)
+    }
+
+    pub fn add(&mut self, ms: f32) {
+        // Jedna klatka przesuwa średnią najwyżej o 5 %.
+        let v = if self.frames == 0 { ms } else { ms.min(self.ms * 1.5) };
+        self.ms = if self.frames == 0 { v } else { self.ms + (v - self.ms) * 0.1 };
+        self.frames = self.frames.saturating_add(1);
+    }
 }
 
 impl Proc {
@@ -138,6 +170,34 @@ pub struct Context {
     io: Vec<(i64, u32, u64, Io)>,
     /// Otwarte pliki pamięci podręcznej shaderów (obiekty plików w jądrze).
     shader_files: std::collections::HashSet<u64>,
+    /// Tworzenie potoków graficznych Direct3D 12 (kompilacja shaderów):
+    /// koniec, czas w ms, proces.
+    psos: Vec<(i64, f32, u32)>,
+    /// Skanowania antywirusa: koniec, czas w ms.
+    scans: Vec<(i64, f32)>,
+    /// Rozpoczęte, niezakończone jeszcze operacje wątków (proces, wątek).
+    pso_open: HashMap<(u32, u32), i64>,
+    scan_open: HashMap<(u32, u32), i64>,
+    /// Zasoby gry wyrzucone z pamięci karty graficznej: czas, proces.
+    vram: Vec<(i64, u32)>,
+    /// Okresy, w których firmware ograniczał szybkość procesora (od, do).
+    throttles: Vec<(i64, i64)>,
+    /// Liczba odebranych zdarzeń każdego z czterech źródeł (diagnostyka).
+    pub raw: [u64; 4],
+}
+
+/// Zamyka operację wątku rozpoczętą przez `start` i zwraca jej czas w ms.
+fn span(open: &mut HashMap<(u32, u32), i64>, key: (u32, u32), at: i64, start: bool, ms_per_tick: f64) -> Option<f32> {
+    if start {
+        // Zgubione zakończenia nie mogą rosnąć bez końca.
+        if open.len() < 4096 {
+            open.insert(key, at);
+        }
+        return None;
+    }
+    let ms = ((at - open.remove(&key)?) as f64 * ms_per_tick) as f32;
+    // Krótsze niż 1 ms nie tłumaczą zacięcia.
+    (1.0..60_000.0).contains(&ms).then_some(ms)
 }
 
 /// Czy ścieżka należy do pamięci podręcznej shaderów sterownika karty.
@@ -196,6 +256,38 @@ impl Context {
         self.push_io(at, pid, bytes, kind, merge_ticks);
     }
 
+    /// Początek albo koniec tworzenia potoku graficznego w wątku gry.
+    pub fn pso(&mut self, at: i64, pid: u32, tid: u32, start: bool, ms_per_tick: f64) {
+        if let Some(ms) = span(&mut self.pso_open, (pid, tid), at, start, ms_per_tick) {
+            if self.psos.len() < 1_000_000 {
+                self.psos.push((at, ms, pid));
+            }
+        }
+    }
+
+    /// Początek albo koniec skanowania w wątku antywirusa.
+    pub fn scan(&mut self, at: i64, pid: u32, tid: u32, start: bool, ms_per_tick: f64) {
+        if let Some(ms) = span(&mut self.scan_open, (pid, tid), at, start, ms_per_tick) {
+            if self.scans.len() < 1_000_000 {
+                self.scans.push((at, ms));
+            }
+        }
+    }
+
+    /// Sterownik pamięci karty wyrzucił z niej kolejne zasoby procesu `pid`.
+    pub fn vram_demoted(&mut self, at: i64, pid: u32) {
+        if self.vram.len() < 1_000_000 {
+            self.vram.push((at, pid));
+        }
+    }
+
+    /// Firmware ograniczał szybkość procesora przez `ticks` do chwili `at`.
+    pub fn throttled(&mut self, at: i64, ticks: i64) {
+        if self.throttles.len() < 100_000 {
+            self.throttles.push((at - ticks.max(0), at));
+        }
+    }
+
     fn push_io(&mut self, at: i64, pid: u32, bytes: u64, kind: Io, merge_ticks: i64) {
         if let Some(last) = self.io.last_mut() {
             if last.1 == pid && last.3 == kind && merge_ticks != i64::MAX && at - last.0 <= merge_ticks {
@@ -224,6 +316,12 @@ pub enum Cause {
     DiskWrite,
     /// Nic z powyższych - silnik gry albo procesor.
     Unknown,
+    /// Zabrakło pamięci karty graficznej - zasoby gry trafiły do RAM.
+    Vram,
+    /// Antywirus skanował pliki w czasie klatki.
+    Antivirus,
+    /// Firmware ograniczał szybkość procesora (temperatura albo limit mocy).
+    Thermal,
 }
 
 /// Przyczyna i liczba zacięć.
@@ -245,6 +343,26 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     if ctx.io.iter().any(|(t, p, _, kind)| *kind == Io::Shader && *p == pid && inside(*t)) {
         return Cause::Shader;
     }
+    // Część operacji `(koniec, czas ms)` przypadająca na okno, w ms.
+    let overlap = |op_end: i64, op_ms: f32| {
+        let op_start = op_end - (op_ms as f64 * ticks_per_ms) as i64;
+        let ticks = op_end.min(end) - op_start.max(start);
+        if ticks > 0 && ticks_per_ms > 0.0 {
+            (ticks as f64 / ticks_per_ms) as f32
+        } else {
+            0.0
+        }
+    };
+    // Shadery w Direct3D 12: gra tworzyła potoki graficzne przez co najmniej
+    // 5 ms i 20 % klatki.
+    let compiling: f32 = ctx.psos.iter().filter(|p| p.2 == pid).map(|p| overlap(p.0, p.1)).sum();
+    if compiling >= 5.0 && compiling >= ms * 0.2 {
+        return Cause::Shader;
+    }
+    // Pamięć karty: sterownik wyrzucał z niej zasoby gry.
+    if ctx.vram.iter().any(|(t, p)| *p == pid && inside(*t)) {
+        return Cause::Vram;
+    }
     // Sterowniki: łączny czas DPC/ISR w oknie co najmniej 2 ms i 20 % klatki.
     let mut by_driver: HashMap<u64, f32> = HashMap::new();
     let mut total = 0.0f32;
@@ -263,6 +381,11 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
             return Cause::Driver(name);
         }
     }
+    // Antywirus: skanowanie przez co najmniej 5 ms i 20 % klatki.
+    let scanning: f32 = ctx.scans.iter().map(|s| overlap(s.0, s.1)).sum();
+    if scanning >= 5.0 && scanning >= ms * 0.2 {
+        return Cause::Antivirus;
+    }
     // Stronicowanie: wiele twardych błędów stron naraz.
     if ctx.faults.iter().filter(|t| inside(**t)).count() >= 30 {
         return Cause::Paging;
@@ -274,6 +397,11 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     }
     if bytes(Io::Write) >= 256 << 10 {
         return Cause::DiskWrite;
+    }
+    // Ograniczenie procesora trwa sekundami, więc tłumaczy zacięcie dopiero
+    // wtedy, gdy nie ma bliższej przyczyny.
+    if ctx.throttles.iter().any(|(from, to)| *from <= end && start <= *to) {
+        return Cause::Thermal;
     }
     Cause::Unknown
 }
@@ -296,21 +424,29 @@ impl Collector {
 
     pub fn add(&mut self, pid: u32, source: Source, timestamp: i64) {
         let p = self.procs.entry(pid).or_default();
-        let (last, list, hitches) = match source {
-            Source::Api => (&mut p.last_api, &mut p.api, &mut p.api_hitches),
-            Source::Kernel => (&mut p.last_kernel, &mut p.kernel, &mut p.kernel_hitches),
+        let (last, list, hitches, pace) = match source {
+            Source::Api => (&mut p.last_api, &mut p.api, &mut p.api_hitches, &mut p.api_pace),
+            Source::Kernel => (&mut p.last_kernel, &mut p.kernel, &mut p.kernel_hitches, &mut p.kernel_pace),
         };
         if let Some(prev) = *last {
             let ms = ((timestamp - prev) as f64 * self.ms_per_tick) as f32;
             // Do 8 godzin przy 300 klatkach/s; dalej tylko najnowsze.
             if ms > 0.0 && list.len() < 9_000_000 {
                 list.push(ms);
-                if (HITCH_MS..GAP_MS).contains(&ms) && hitches.len() < 100_000 {
-                    hitches.push((timestamp, ms));
+                if ms < GAP_MS {
+                    if ms >= pace.hitch_ms() && hitches.len() < 100_000 {
+                        hitches.push((timestamp, ms));
+                    }
+                    pace.add(ms);
                 }
             }
         }
         *last = Some(timestamp);
+    }
+
+    /// Liczba zacięć procesu `pid` (próg zależny od tempa gry).
+    pub fn hitch_count(&self, pid: u32) -> u32 {
+        self.procs.get(&pid).map(|p| p.hitches().len() as u32).unwrap_or(0)
     }
 
     /// Przyczyny zacięć procesu `pid`, od najczęstszej.
@@ -449,7 +585,21 @@ mod sys {
     /// kluczowe "Base" i "Present", żeby nie zbierać reszty zdarzeń jądra.
     const DXGKRNL: GUID = GUID::from_u128(0x802EC45A_1E99_4B83_9920_87C98277BA9D);
     const DXGKRNL_PRESENT: u16 = 184;
-    const DXGKRNL_KEYWORDS: u64 = 0x0800_0000 | 0x1;
+    /// "References" (0x4) dodaje zdarzenia pamięci karty.
+    const DXGKRNL_KEYWORDS: u64 = 0x0800_0000 | 0x4 | 0x1;
+    /// VidMmProcessDemotedCommitmentChange: Commitment, OldCommitment,
+    /// pDxgAdapter, ProcessId - ile zasobów procesu leży poza pamięcią karty.
+    const DXGKRNL_DEMOTED: u16 = 370;
+    /// Microsoft-Windows-Direct3D12, słowo kluczowe "APIs": tworzenie potoku
+    /// graficznego (155 start, 156 stop) i obiektu stanu (157, 158).
+    const D3D12: GUID = GUID::from_u128(0x5D8087DD_3A9B_4F56_90DF_49196CDC4F11);
+    const D3D12_KEYWORDS: u64 = 0x400;
+    /// Microsoft-Windows-Kernel-Processor-Power: LongCapInfo (37) - firmware
+    /// ograniczał szybkość procesora przez CapDurationInSeconds (od 3 bajtu).
+    const PROCESSOR_POWER: GUID = GUID::from_u128(0x0F67E49F_FE51_4E9F_B490_6F2948CC6027);
+    const POWER_LONG_CAP: u16 = 37;
+    /// Microsoft-Antimalware-Engine: pary start/stop (kody operacji 1 i 2).
+    const ANTIMALWARE: GUID = GUID::from_u128(0x0A002690_3839_4E3A_B3B6_96D8DF868D99);
 
 
     const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -585,6 +735,55 @@ mod sys {
             return;
         }
 
+        // Dodatkowe źródła przyczyn zacięć.
+        if h.ProviderId == D3D12 {
+            if let Ok(mut c) = collector.lock() {
+                c.context.raw[0] += 1;
+                if matches!(id, 155..=158) {
+                    let per_tick = c.ms_per_tick;
+                    c.context.pso(h.TimeStamp, h.ProcessId, h.ThreadId, id % 2 == 1, per_tick);
+                }
+            }
+            return;
+        }
+        if h.ProviderId == DXGKRNL {
+            if id == DXGKRNL_DEMOTED {
+                if let (Some(now), Some(old)) = (u64_at(data, 0), u64_at(data, 8)) {
+                    let pid = u32_at(data, 24).filter(|p| *p != 0).unwrap_or(h.ProcessId);
+                    if let Ok(mut c) = collector.lock() {
+                        c.context.raw[1] += 1;
+                        if now > old {
+                            c.context.vram_demoted(h.TimeStamp, pid);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if h.ProviderId == PROCESSOR_POWER {
+            if let Ok(mut c) = collector.lock() {
+                c.context.raw[2] += 1;
+                if let (POWER_LONG_CAP, Some(secs)) = (id, u32_at(data, 3)) {
+                    if c.ms_per_tick > 0.0 && secs <= 86_400 {
+                        let ticks = (secs as f64 * 1000.0 / c.ms_per_tick) as i64;
+                        c.context.throttled(h.TimeStamp, ticks);
+                    }
+                }
+            }
+            return;
+        }
+        if h.ProviderId == ANTIMALWARE {
+            let opcode = h.EventDescriptor.Opcode;
+            if let Ok(mut c) = collector.lock() {
+                c.context.raw[3] += 1;
+                if matches!(opcode, 1 | 2) {
+                    let per_tick = c.ms_per_tick;
+                    c.context.scan(h.TimeStamp, h.ProcessId, h.ThreadId, opcode == 1, per_tick);
+                }
+            }
+            return;
+        }
+
         // Pliki: otwarcie (Irp, FileObject, ..., nazwa od 32 bajtu) oraz
         // odczyt i zapis (ByteOffset, Irp, FileObject, FileKey, wątek, IOSize).
         if h.ProviderId == KERNEL_FILE {
@@ -676,6 +875,15 @@ mod sys {
                     stop_session(handle, s);
                     return Err(format!("EnableTrace: {code}"));
                 }
+            }
+            // Dodatkowe źródła przyczyn zacięć: gdy któregoś nie da się
+            // włączyć, pomiar działa bez niego.
+            // Zasilanie procesora: tylko ostrzeżenia z kanału systemowego -
+            // bez słowa kluczowego dostawca wysyła tysiące zdarzeń na sekundę.
+            for (provider, level, keywords) in
+                [(D3D12, 4u8, D3D12_KEYWORDS), (PROCESSOR_POWER, 3, 0x8000_0000_0000_0000), (ANTIMALWARE, 4, 0)]
+            {
+                let _ = unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, level, keywords, 0, 0, None) };
             }
         }
         let context = Arc::as_ptr(collector) as usize;
@@ -860,6 +1068,9 @@ impl Meter {
                 };
                 live.fps = c.recent_fps(pid, 1000.0);
                 live.stats = stats(c.frames(pid));
+                // Zacięcia liczone progiem zależnym od tempa gry - te same,
+                // którym przypisywane są przyczyny.
+                live.stats.hitches = c.hitch_count(pid);
                 let modules = &self.modules;
                 live.causes = c.causes(pid, &|routine| crate::dpc::driver_of(modules, routine));
             }
@@ -1131,6 +1342,110 @@ mod cause_tests {
     }
 
     #[test]
+    fn hitch_threshold_follows_the_game() {
+        let pace = |ms: f32, n: u32| {
+            let mut p = Pace::default();
+            for _ in 0..n {
+                p.add(ms);
+            }
+            p
+        };
+        // Za mało klatek - stały próg.
+        assert_eq!(pace(3.6, 10).hitch_ms(), 50.0);
+        // 280 klatek/s: ok. 11,6 ms; 144: ok. 20,8 ms; 60 i mniej: 50 ms.
+        assert!((pace(3.6, 100).hitch_ms() - 11.6).abs() < 0.1);
+        assert!((pace(6.94, 100).hitch_ms() - 20.8).abs() < 0.1);
+        assert_eq!(pace(16.7, 100).hitch_ms(), 50.0);
+        assert_eq!(pace(33.3, 100).hitch_ms(), 50.0);
+        // Pojedyncza długa klatka prawie nie rusza typowego czasu...
+        let mut p = pace(4.0, 100);
+        p.add(200.0);
+        assert!(p.hitch_ms() < 12.7);
+        // ...ale trwała zmiana tempa (menu 30 klatek/s) przesuwa go w ok. 60 klatek.
+        for _ in 0..60 {
+            p.add(33.3);
+        }
+        assert_eq!(p.hitch_ms(), 50.0);
+
+        // Gra 250 klatek/s (tik = 1 ms, klatki co 4 ms): klatka 20 ms to zacięcie.
+        let mut c = Collector::new(1.0);
+        let mut t = 0i64;
+        for i in 0..200 {
+            t += if i == 150 { 20 } else { 4 };
+            c.add(7, Source::Api, t);
+        }
+        assert_eq!(c.hitch_count(7), 1);
+        // Ta sama klatka 20 ms w grze 60 klatek/s zacięciem nie jest.
+        let mut c = Collector::new(1.0);
+        let mut t = 0i64;
+        for i in 0..200 {
+            t += if i == 150 { 20 } else { 16 };
+            c.add(7, Source::Api, t);
+        }
+        assert_eq!(c.hitch_count(7), 0);
+    }
+
+    #[test]
+    fn extra_sources() {
+        // Zacięcie 100 ms kończące się w chwili 1000 (okno 898..=1000), gra to proces 7.
+        let run = |f: &dyn Fn(&mut Context)| {
+            let mut ctx = Context::default();
+            f(&mut ctx);
+            classify((1000, 100.0), 7, &ctx, 1.0, &driver)
+        };
+        // Potok graficzny tworzony 40 ms w wątku gry - kompilacja shaderów.
+        assert_eq!(
+            run(&|c| {
+                c.pso(940, 7, 1, true, 1.0);
+                c.pso(980, 7, 1, false, 1.0);
+            }),
+            Cause::Shader
+        );
+        // Za krótko (10 ms z 100), inny proces albo koniec bez początku.
+        assert_eq!(
+            run(&|c| {
+                c.pso(940, 7, 1, true, 1.0);
+                c.pso(950, 7, 1, false, 1.0);
+                c.pso(900, 9, 2, true, 1.0);
+                c.pso(990, 9, 2, false, 1.0);
+                c.pso(990, 7, 3, false, 1.0);
+            }),
+            Cause::Unknown
+        );
+        // Liczy się tylko część wewnątrz okna: 500 ms kompilacji, z czego 2 ms w oknie.
+        assert_eq!(
+            run(&|c| {
+                c.pso(400, 7, 1, true, 1.0);
+                c.pso(900, 7, 1, false, 1.0);
+            }),
+            Cause::Unknown
+        );
+        // Pamięć karty: zasoby gry wyrzucone w oknie; innego procesu - nie.
+        assert_eq!(run(&|c| c.vram_demoted(950, 7)), Cause::Vram);
+        assert_eq!(run(&|c| c.vram_demoted(950, 9)), Cause::Unknown);
+        assert_eq!(run(&|c| c.vram_demoted(500, 7)), Cause::Unknown);
+        // Antywirus: 30 ms skanowania w oknie (dowolny proces antywirusa).
+        assert_eq!(
+            run(&|c| {
+                c.scan(950, 4000, 1, true, 1.0);
+                c.scan(980, 4000, 1, false, 1.0);
+            }),
+            Cause::Antivirus
+        );
+        // Ograniczenie procesora zgłoszone po fakcie: 3 tiki do chwili 1001.
+        assert_eq!(run(&|c| c.throttled(1001, 3)), Cause::Thermal);
+        assert_eq!(run(&|c| c.throttled(800, 3)), Cause::Unknown);
+        // Bliższa przyczyna wygrywa z ograniczeniem procesora.
+        assert_eq!(
+            run(&|c| {
+                c.throttled(2000, 5000);
+                c.file_io(950, 7, 1, 4 << 20, false, 10);
+            }),
+            Cause::DiskRead
+        );
+    }
+
+    #[test]
     fn io_merging_and_summary() {
         let mut c = Context::default();
         c.file_io(100, 7, 1, 1000, false, 10);
@@ -1182,6 +1497,12 @@ mod context_live {
         eprintln!(
             "dpc/isr >= 0.25 ms: {} (longest {:.2} ms), hard faults: {}, io entries: {}, shader files: {}, own reads: {} of {} bytes",
             c.context.dpcs.len(), longest, c.context.faults.len(), c.context.io.len(), c.context.shader_files.len(), own_read, bytes
+        );
+        eprintln!(
+            "extra sources - events: d3d12 {}, vram {}, power {}, antimalware {}; kept: pso {}, scans {} (longest {:.1} ms), demotions {}, throttles {}",
+            c.context.raw[0], c.context.raw[1], c.context.raw[2], c.context.raw[3],
+            c.context.psos.len(), c.context.scans.len(), c.context.scans.iter().map(|s| s.1).fold(0.0f32, f32::max),
+            c.context.vram.len(), c.context.throttles.len()
         );
         assert!(!c.context.io.is_empty(), "no file events");
         assert!(own_read as usize >= bytes / 2, "own read not seen");

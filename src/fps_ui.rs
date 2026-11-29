@@ -34,6 +34,9 @@ fn cause_name(cause: &Cause) -> String {
         Cause::DiskRead => tr("doczytywanie z dysku", "loading from disk").to_owned(),
         Cause::DiskWrite => tr("zapis na dysk", "writing to disk").to_owned(),
         Cause::Unknown => tr("nieustalona", "undetermined").to_owned(),
+        Cause::Vram => tr("brak pamięci karty", "out of video memory").to_owned(),
+        Cause::Antivirus => tr("skanowanie antywirusa", "antivirus scan").to_owned(),
+        Cause::Thermal => tr("ograniczenie procesora", "processor throttling").to_owned(),
     }
 }
 
@@ -41,8 +44,20 @@ fn cause_name(cause: &Cause) -> String {
 fn cause_hint(cause: &Cause) -> &'static str {
     match cause {
         Cause::Shader => tr(
-            "W trakcie długiej klatki gra czytała albo zapisywała pamięć podręczną shaderów sterownika karty - sterownik kompilował shader. Pomaga wcześniejsza kompilacja (NVIDIA > Shader compilation) i zwykle samo powtórzenie tej samej sceny.",
-            "During the long frame the game read or wrote the graphics driver's shader cache - the driver was compiling a shader. Precompiling helps (NVIDIA > Shader compilation), and usually so does simply replaying the same scene.",
+            "W trakcie długiej klatki gra czytała albo zapisywała pamięć podręczną shaderów sterownika karty albo (Direct3D 12) tworzyła potoki graficzne przez co najmniej 5 ms i 20 % czasu klatki - trwała kompilacja shaderów. Pomaga wcześniejsza kompilacja (NVIDIA > Shader compilation) i zwykle samo powtórzenie tej samej sceny.",
+            "During the long frame the game read or wrote the graphics driver's shader cache or (Direct3D 12) was creating pipeline states for at least 5 ms and 20 % of the frame time - shaders were being compiled. Precompiling helps (NVIDIA > Shader compilation), and usually so does simply replaying the same scene.",
+        ),
+        Cause::Vram => tr(
+            "W trakcie długiej klatki sterownik przenosił zasoby gry z pamięci karty graficznej do pamięci RAM - zabrakło VRAM. Pomaga niższa jakość tekstur albo rozdzielczość i zamknięcie programów używających karty.",
+            "During the long frame the driver was moving the game's resources from video memory to RAM - VRAM ran out. Lower texture quality or resolution helps, and so does closing programs that use the graphics card.",
+        ),
+        Cause::Antivirus => tr(
+            "W trakcie długiej klatki antywirus Windows skanował pliki przez co najmniej 5 ms i 20 % czasu klatki. Może pomóc dodanie folderu gry do wykluczeń.",
+            "During the long frame Windows antivirus was scanning files for at least 5 ms and 20 % of the frame time. Adding the game's folder to the exclusions may help.",
+        ),
+        Cause::Thermal => tr(
+            "W czasie tej klatki firmware ograniczał szybkość procesora (Windows zgłasza to po fakcie) - zwykle z powodu temperatury albo limitu mocy. Sprawdź chłodzenie procesora i temperatury na stronie SENSORS.",
+            "At the time of this frame firmware was limiting processor speed (Windows reports it afterwards) - usually because of temperature or a power limit. Check processor cooling and the temperatures on the SENSORS page.",
         ),
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie DPC.",
@@ -160,7 +175,10 @@ impl Meter {
                     tr("Zacięcia", "Hitches"),
                     s.hitches.to_string(),
                     if s.hitches > 0 { theme::warn() } else { theme::text() },
-                    tr("Klatki dłuższe niż 50 ms.", "Frames longer than 50 ms."),
+                    tr(
+                        "Klatki co najmniej 3 razy dłuższe niż typowa klatka gry (i o co najmniej 8 ms), a zawsze te od 50 ms. Przy 280 klatkach/s to ok. 12 ms, przy 144 - ok. 21 ms. Pomiary sprzed tej zmiany liczyły tylko klatki od 50 ms.",
+                        "Frames at least 3 times longer than the game's typical frame (and by at least 8 ms), and always those from 50 ms. At 280 fps that is about 12 ms, at 144 about 21 ms. Runs saved before this change counted only frames from 50 ms.",
+                    ),
                 );
                 tile(ui, tr("Czas", "Time"), duration(live.secs), theme::text(), tr("Czas od kliknięcia Start.", "Time since Start was clicked."));
             });
