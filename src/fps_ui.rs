@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::fps::{Meter, Run};
+use crate::fps::{Cause, CauseCount, Meter, Run};
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme;
@@ -23,6 +23,66 @@ fn duration(secs: f32) -> String {
     } else {
         format!("{}:{:02}", s / 60, s % 60)
     }
+}
+
+/// Nazwa przyczyny zacięcia.
+fn cause_name(cause: &Cause) -> String {
+    match cause {
+        Cause::Shader => tr("kompilacja shaderów", "shader compilation").to_owned(),
+        Cause::Driver(name) => crate::trf!("sterownik {name}", "driver {name}"),
+        Cause::Paging => tr("stronicowanie pamięci", "memory paging").to_owned(),
+        Cause::DiskRead => tr("doczytywanie z dysku", "loading from disk").to_owned(),
+        Cause::DiskWrite => tr("zapis na dysk", "writing to disk").to_owned(),
+        Cause::Unknown => tr("nieustalona", "undetermined").to_owned(),
+    }
+}
+
+/// Wyjaśnienie przyczyny do podpowiedzi.
+fn cause_hint(cause: &Cause) -> &'static str {
+    match cause {
+        Cause::Shader => tr(
+            "W trakcie długiej klatki gra czytała albo zapisywała pamięć podręczną shaderów sterownika karty - sterownik kompilował shader. Pomaga wcześniejsza kompilacja (NVIDIA > Shader compilation) i zwykle samo powtórzenie tej samej sceny.",
+            "During the long frame the game read or wrote the graphics driver's shader cache - the driver was compiling a shader. Precompiling helps (NVIDIA > Shader compilation), and usually so does simply replaying the same scene.",
+        ),
+        Cause::Driver(_) => tr(
+            "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie DPC.",
+            "During the long frame this driver's DPC/ISR routines held a processor for at least 2 ms and 20 % of the frame time. A measurement on the DPC page shows the details.",
+        ),
+        Cause::Paging => tr(
+            "W trakcie długiej klatki system doczytywał z dysku co najmniej 30 stron pamięci - zwykle brakuje pamięci RAM albo gra dopiero wczytuje swoje dane.",
+            "During the long frame the system read at least 30 memory pages from disk - usually RAM is short or the game is still loading its data.",
+        ),
+        Cause::DiskRead => tr(
+            "W trakcie długiej klatki gra przeczytała z dysku co najmniej 4 MB - doczytywanie świata lub tekstur. Może pomóc Fast Load albo szybszy dysk.",
+            "During the long frame the game read at least 4 MB from disk - streaming the world or textures. Fast Load or a faster drive may help.",
+        ),
+        Cause::DiskWrite => tr(
+            "W trakcie długiej klatki gra zapisała na dysk co najmniej 256 KB - np. automatyczny zapis gry albo własna pamięć podręczna shaderów gry.",
+            "During the long frame the game wrote at least 256 KB to disk - for example an autosave or the game's own shader cache.",
+        ),
+        Cause::Unknown => tr(
+            "W trakcie długiej klatki program nie zobaczył żadnego z powyższych zdarzeń. Przyczyną jest wtedy zwykle sama gra (silnik, wczytywanie zasobów z pamięci) albo zajęty procesor.",
+            "During the long frame the program saw none of the events above. The cause is then usually the game itself (engine, loading assets from memory) or a busy processor.",
+        ),
+    }
+}
+
+/// Przyczyny w jednym wierszu: "nazwa 12, nazwa 3".
+fn causes_text(causes: &[CauseCount]) -> String {
+    causes.iter().map(|c| format!("{} {}", cause_name(&c.cause), c.count)).collect::<Vec<_>>().join(", ")
+}
+
+/// Podpowiedź z wyjaśnieniem każdej przyczyny z listy.
+fn causes_hint(causes: &[CauseCount]) -> String {
+    let mut text: Vec<String> = causes.iter().map(|c| format!("{} ({}): {}", cause_name(&c.cause), c.count, cause_hint(&c.cause))).collect();
+    text.push(
+        tr(
+            "To przyczyny prawdopodobne: program sprawdza, co działo się w systemie w chwili zacięcia, a nie zagląda do gry.",
+            "These are likely causes: the program checks what happened in the system at the moment of the hitch and does not look inside the game.",
+        )
+        .to_owned(),
+    );
+    text.join("\n\n")
 }
 
 /// Kafelek z jedną liczbą.
@@ -104,6 +164,11 @@ impl Meter {
                 );
                 tile(ui, tr("Czas", "Time"), duration(live.secs), theme::text(), tr("Czas od kliknięcia Start.", "Time since Start was clicked."));
             });
+            if !live.causes.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
+                    .on_hover_text(causes_hint(&live.causes));
+            }
             ui.add_space(10.0);
         }
 
@@ -121,7 +186,7 @@ impl Meter {
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::Grid::new("fps_runs").striped(true).num_columns(11).spacing([18.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("fps_runs").striped(true).num_columns(12).spacing([18.0, 6.0]).show(ui, |ui| {
                 for title in [
                     tr("Data", "Date"),
                     tr("Gra", "Game"),
@@ -132,6 +197,7 @@ impl Meter {
                     "0.1% low",
                     "Min",
                     tr("Zacięcia", "Hitches"),
+                    tr("Przyczyny zacięć", "Hitch causes"),
                     tr("Ustawienia", "Setup"),
                     "",
                 ] {
@@ -170,6 +236,11 @@ impl Meter {
                     ui.label(fps(r.stats.low01));
                     ui.label(fps(r.stats.min));
                     ui.label(r.stats.hitches.to_string());
+                    if r.causes.is_empty() {
+                        ui.label(RichText::new("-").color(theme::muted()));
+                    } else {
+                        ui.label(RichText::new(causes_text(&r.causes)).size(12.0)).on_hover_text(causes_hint(&r.causes));
+                    }
                     ui.label(RichText::new(&r.setup).size(12.0).color(theme::muted()));
                     if ui.small_button(tr("Usuń", "Delete")).clicked() {
                         remove = Some(i);

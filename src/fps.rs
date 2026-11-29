@@ -82,9 +82,20 @@ struct Proc {
     kernel: Vec<f32>,
     last_api: Option<i64>,
     last_kernel: Option<i64>,
+    /// Zacięcia (koniec klatki w tikach, czas w ms) - osobno dla obu źródeł.
+    api_hitches: Vec<(i64, f32)>,
+    kernel_hitches: Vec<(i64, f32)>,
 }
 
 impl Proc {
+    fn hitches(&self) -> &[(i64, f32)] {
+        if self.api.len() * 4 >= self.kernel.len() && !self.api.is_empty() {
+            &self.api_hitches
+        } else {
+            &self.kernel_hitches
+        }
+    }
+
     /// Źródło do statystyk: wywołania Present gry, a gdy gra ich nie zgłasza
     /// (Vulkan, OpenGL) - zdarzenia jądra.
     fn frames(&self) -> &[f32] {
@@ -103,27 +114,219 @@ impl Proc {
 pub struct Collector {
     procs: HashMap<u32, Proc>,
     ms_per_tick: f64,
+    /// Zdarzenia tła do wyjaśniania zacięć.
+    pub context: Context,
+}
+
+/// Rodzaj operacji na pliku.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Io {
+    Read,
+    Write,
+    /// Odczyt albo zapis pliku pamięci podręcznej shaderów sterownika.
+    Shader,
+}
+
+/// Zdarzenia tła zebrane w trakcie pomiaru (czasy w tikach licznika).
+#[derive(Default)]
+pub struct Context {
+    /// Długie procedury DPC i ISR: koniec, czas w ms, adres procedury.
+    dpcs: Vec<(i64, f32, u64)>,
+    /// Twarde błędy stron (odczyt brakującej strony pamięci z dysku).
+    faults: Vec<i64>,
+    /// Operacje na plikach: czas, proces, bajty, rodzaj (sąsiednie sklejone).
+    io: Vec<(i64, u32, u64, Io)>,
+    /// Otwarte pliki pamięci podręcznej shaderów (obiekty plików w jądrze).
+    shader_files: std::collections::HashSet<u64>,
+}
+
+/// Czy ścieżka należy do pamięci podręcznej shaderów sterownika karty.
+pub fn is_shader_cache(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [
+        r"\nvidia\dxcache",
+        r"\nvidia\glcache",
+        r"\nvidia corporation\nv_cache",
+        r"\d3dscache",
+        r"\amd\dxcache",
+        r"\amd\dxccache",
+        r"\amd\vkcache",
+        r"\amd\glcache",
+        r"\intel\shadercache",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+}
+
+impl Context {
+    /// DPC albo ISR; krótsze niż 0,25 ms nie tłumaczą zacięcia i są pomijane.
+    pub fn dpc(&mut self, end: i64, ms: f32, routine: u64) {
+        if (0.25..1000.0).contains(&ms) && self.dpcs.len() < 2_000_000 {
+            self.dpcs.push((end, ms, routine));
+        }
+    }
+
+    pub fn fault(&mut self, at: i64) {
+        if self.faults.len() < 4_000_000 {
+            self.faults.push(at);
+        }
+    }
+
+    /// Otwarcie pliku: zapamiętujemy pliki pamięci podręcznej shaderów.
+    pub fn file_opened(&mut self, at: i64, pid: u32, object: u64, path: &str) {
+        if is_shader_cache(path) {
+            self.shader_files.insert(object);
+            self.push_io(at, pid, 0, Io::Shader, i64::MAX);
+        } else {
+            // Adres obiektu mógł zostać użyty ponownie dla innego pliku.
+            self.shader_files.remove(&object);
+        }
+    }
+
+    /// Odczyt albo zapis pliku; `merge_ticks` - odstęp, w którym sąsiednie
+    /// operacje tego samego procesu i rodzaju są sklejane w jedną.
+    pub fn file_io(&mut self, at: i64, pid: u32, object: u64, bytes: u64, write: bool, merge_ticks: i64) {
+        let kind = if self.shader_files.contains(&object) {
+            Io::Shader
+        } else if write {
+            Io::Write
+        } else {
+            Io::Read
+        };
+        self.push_io(at, pid, bytes, kind, merge_ticks);
+    }
+
+    fn push_io(&mut self, at: i64, pid: u32, bytes: u64, kind: Io, merge_ticks: i64) {
+        if let Some(last) = self.io.last_mut() {
+            if last.1 == pid && last.3 == kind && merge_ticks != i64::MAX && at - last.0 <= merge_ticks {
+                last.2 += bytes;
+                return;
+            }
+        }
+        if self.io.len() < 4_000_000 {
+            self.io.push((at, pid, bytes, kind));
+        }
+    }
+}
+
+/// Prawdopodobna przyczyna zacięcia.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Cause {
+    /// Sterownik karty zapisywał albo czytał pamięć podręczną shaderów.
+    Shader,
+    /// Długie procedury DPC/ISR sterownika (nazwa pliku).
+    Driver(String),
+    /// Stronicowanie: system doczytywał pamięć z dysku.
+    Paging,
+    /// Gra czytała dużo danych z dysku.
+    DiskRead,
+    /// Gra zapisywała na dysk.
+    DiskWrite,
+    /// Nic z powyższych - silnik gry albo procesor.
+    Unknown,
+}
+
+/// Przyczyna i liczba zacięć.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CauseCount {
+    pub cause: Cause,
+    pub count: u32,
+}
+
+/// Co działo się w oknie zacięcia `(koniec, czas ms)` procesu `pid`.
+/// `ticks_per_ms` przelicza czas; `driver` zamienia adres procedury na nazwę.
+pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, driver: &dyn Fn(u64) -> String) -> Cause {
+    let (end, ms) = hitch;
+    // Okno: cała długa klatka i 2 ms przed nią.
+    let start = end - ((ms as f64 + 2.0) * ticks_per_ms) as i64;
+    let inside = |t: i64| t >= start && t <= end;
+
+    // Pamięć podręczna shaderów: zapis lub odczyt przez grę w tym oknie.
+    if ctx.io.iter().any(|(t, p, _, kind)| *kind == Io::Shader && *p == pid && inside(*t)) {
+        return Cause::Shader;
+    }
+    // Sterowniki: łączny czas DPC/ISR w oknie co najmniej 2 ms i 20 % klatki.
+    let mut by_driver: HashMap<u64, f32> = HashMap::new();
+    let mut total = 0.0f32;
+    for (t, d, routine) in &ctx.dpcs {
+        if inside(*t) {
+            *by_driver.entry(*routine).or_default() += d;
+            total += d;
+        }
+    }
+    if total >= 2.0 && total >= ms * 0.2 {
+        let mut names: HashMap<String, f32> = HashMap::new();
+        for (routine, d) in by_driver {
+            *names.entry(driver(routine)).or_default() += d;
+        }
+        if let Some((name, _)) = names.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))) {
+            return Cause::Driver(name);
+        }
+    }
+    // Stronicowanie: wiele twardych błędów stron naraz.
+    if ctx.faults.iter().filter(|t| inside(**t)).count() >= 30 {
+        return Cause::Paging;
+    }
+    // Dysk: gra czytała co najmniej 4 MiB albo zapisała 256 KiB.
+    let bytes = |want: Io| ctx.io.iter().filter(|(t, p, _, kind)| *kind == want && *p == pid && inside(*t)).map(|x| x.2).sum::<u64>();
+    if bytes(Io::Read) >= 4 << 20 {
+        return Cause::DiskRead;
+    }
+    if bytes(Io::Write) >= 256 << 10 {
+        return Cause::DiskWrite;
+    }
+    Cause::Unknown
+}
+
+/// Zestawienie przyczyn od najczęstszej.
+pub fn summarize(causes: impl Iterator<Item = Cause>) -> Vec<CauseCount> {
+    let mut counts: HashMap<Cause, u32> = HashMap::new();
+    for c in causes {
+        *counts.entry(c).or_default() += 1;
+    }
+    let mut out: Vec<CauseCount> = counts.into_iter().map(|(cause, count)| CauseCount { cause, count }).collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then(format!("{:?}", a.cause).cmp(&format!("{:?}", b.cause))));
+    out
 }
 
 impl Collector {
     pub fn new(ms_per_tick: f64) -> Self {
-        Self { procs: HashMap::new(), ms_per_tick }
+        Self { procs: HashMap::new(), ms_per_tick, context: Context::default() }
     }
 
     pub fn add(&mut self, pid: u32, source: Source, timestamp: i64) {
         let p = self.procs.entry(pid).or_default();
-        let (last, list) = match source {
-            Source::Api => (&mut p.last_api, &mut p.api),
-            Source::Kernel => (&mut p.last_kernel, &mut p.kernel),
+        let (last, list, hitches) = match source {
+            Source::Api => (&mut p.last_api, &mut p.api, &mut p.api_hitches),
+            Source::Kernel => (&mut p.last_kernel, &mut p.kernel, &mut p.kernel_hitches),
         };
         if let Some(prev) = *last {
             let ms = ((timestamp - prev) as f64 * self.ms_per_tick) as f32;
             // Do 8 godzin przy 300 klatkach/s; dalej tylko najnowsze.
             if ms > 0.0 && list.len() < 9_000_000 {
                 list.push(ms);
+                if (HITCH_MS..GAP_MS).contains(&ms) && hitches.len() < 100_000 {
+                    hitches.push((timestamp, ms));
+                }
             }
         }
         *last = Some(timestamp);
+    }
+
+    /// Przyczyny zacięć procesu `pid`, od najczęstszej.
+    pub fn causes(&self, pid: u32, driver: &dyn Fn(u64) -> String) -> Vec<CauseCount> {
+        let Some(p) = self.procs.get(&pid) else { return Vec::new() };
+        let ticks_per_ms = if self.ms_per_tick > 0.0 { 1.0 / self.ms_per_tick } else { 0.0 };
+        summarize(p.hitches().iter().map(|h| classify(*h, pid, &self.context, ticks_per_ms, driver)))
+    }
+
+    /// Odstęp sklejania operacji na plikach: 10 ms w tikach.
+    pub fn io_merge_ticks(&self) -> i64 {
+        if self.ms_per_tick > 0.0 {
+            (10.0 / self.ms_per_tick) as i64
+        } else {
+            0
+        }
     }
 
     /// Liczba klatek każdego procesu.
@@ -187,6 +390,9 @@ pub struct Run {
     /// Włączone w trakcie pomiaru opcje programu - do porównań.
     #[serde(default)]
     pub setup: String,
+    /// Prawdopodobne przyczyny zacięć, od najczęstszej.
+    #[serde(default)]
+    pub causes: Vec<CauseCount>,
 }
 
 /// Historia pomiarów (najnowsze na początku).
@@ -227,7 +433,8 @@ mod sys {
     use windows::core::{GUID, HSTRING, PWSTR};
     use windows::Win32::System::Diagnostics::Etw::{
         CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE,
-        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_DPC,
+        EVENT_TRACE_FLAG_INTERRUPT, EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS, EVENT_TRACE_LOGFILEW, EVENT_TRACE_SYSTEM_LOGGER_MODE,
         EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESS_TRACE_MODE_EVENT_RECORD,
         PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
     };
@@ -243,8 +450,8 @@ mod sys {
     const DXGKRNL: GUID = GUID::from_u128(0x802EC45A_1E99_4B83_9920_87C98277BA9D);
     const DXGKRNL_PRESENT: u16 = 184;
     const DXGKRNL_KEYWORDS: u64 = 0x0800_0000 | 0x1;
-    const NAME: &str = "TuneCenterFps";
-    const SESSION: GUID = GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654360);
+
+
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
     #[link(name = "kernel32")]
@@ -291,25 +498,62 @@ mod sys {
         out
     }
 
+    /// Microsoft-Windows-Kernel-File: otwarcia (12), odczyty (15), zapisy (16).
+    const KERNEL_FILE: GUID = GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289);
+    const FILE_KEYWORDS: u64 = 0x80 | 0x100 | 0x200;
+    const FILE_CREATE: u16 = 12;
+    const FILE_READ: u16 = 15;
+    const FILE_WRITE: u16 = 16;
+    /// Rejestrator jądra: DPC i ISR (PerfInfo) oraz twarde błędy stron.
+    const PERF_INFO: GUID = GUID::from_u128(0xCE1DBFB4_137E_4DA6_87B0_3F59AA102CBC);
+    const PAGE_FAULT: GUID = GUID::from_u128(0x3D6FA8D3_FE05_11D0_9DDA_00C04FD7BA7C);
+    const OP_HARD_FAULT: u8 = 32;
+
+    /// Sesja śledzenia: klatki i pliki (zwykła) albo zdarzenia jądra (systemowa).
+    #[derive(Clone, Copy)]
+    struct Session {
+        name: &'static str,
+        guid: GUID,
+        kernel: bool,
+    }
+    const FRAMES: Session = Session { name: "TuneCenterFps", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654360), kernel: false };
+    const KERNEL: Session =
+        Session { name: "TuneCenterFpsKernel", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654361), kernel: true };
+
     #[repr(C)]
     struct Props {
         p: EVENT_TRACE_PROPERTIES,
         name: [u16; 128],
     }
 
-    fn props() -> Props {
+    fn props(s: Session) -> Props {
         let mut props = Props { p: EVENT_TRACE_PROPERTIES::default(), name: [0; 128] };
         props.p.Wnode.BufferSize = size_of::<Props>() as u32;
         props.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        props.p.Wnode.Guid = SESSION;
-        // Znaczniki czasu z licznika wydajności.
+        props.p.Wnode.Guid = s.guid;
+        // Znaczniki czasu z licznika wydajności - wspólne dla obu sesji.
         props.p.Wnode.ClientContext = 1;
         props.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        if s.kernel {
+            // Własna sesja systemowa: DPC, przerwania, twarde błędy stron.
+            props.p.LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
+            props.p.EnableFlags = EVENT_TRACE_FLAG(
+                EVENT_TRACE_FLAG_DPC.0 | EVENT_TRACE_FLAG_INTERRUPT.0 | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS.0,
+            );
+        }
         props.p.BufferSize = 256;
         props.p.MinimumBuffers = 32;
         props.p.MaximumBuffers = 256;
         props.p.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
         props
+    }
+
+    fn u64_at(d: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(d.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    fn u32_at(d: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?))
     }
 
     unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
@@ -319,39 +563,150 @@ mod sys {
         }
         let h = &r.EventHeader;
         let id = h.EventDescriptor.Id;
-        let source = if (h.ProviderId == DXGI && id == DXGI_PRESENT) || (h.ProviderId == D3D9 && id == D3D9_PRESENT) {
-            Source::Api
-        } else if h.ProviderId == DXGKRNL && id == DXGKRNL_PRESENT {
-            Source::Kernel
-        } else {
-            return;
-        };
         let collector = unsafe { &*(r.UserContext as *const Mutex<Collector>) };
-        if let Ok(mut c) = collector.lock() {
-            c.add(h.ProcessId, source, h.TimeStamp);
+        let data: &[u8] = if r.UserData.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize) }
+        };
+
+        // Klatki.
+        let source = if (h.ProviderId == DXGI && id == DXGI_PRESENT) || (h.ProviderId == D3D9 && id == D3D9_PRESENT) {
+            Some(Source::Api)
+        } else if h.ProviderId == DXGKRNL && id == DXGKRNL_PRESENT {
+            Some(Source::Kernel)
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            if let Ok(mut c) = collector.lock() {
+                c.add(h.ProcessId, source, h.TimeStamp);
+            }
+            return;
+        }
+
+        // Pliki: otwarcie (Irp, FileObject, ..., nazwa od 32 bajtu) oraz
+        // odczyt i zapis (ByteOffset, Irp, FileObject, FileKey, wątek, IOSize).
+        if h.ProviderId == KERNEL_FILE {
+            match id {
+                FILE_CREATE => {
+                    let Some(object) = u64_at(data, 8) else { return };
+                    let units: Vec<u16> = data
+                        .get(32..)
+                        .unwrap_or(&[])
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|&u| u != 0)
+                        .collect();
+                    let path = String::from_utf16_lossy(&units);
+                    if let Ok(mut c) = collector.lock() {
+                        c.context.file_opened(h.TimeStamp, h.ProcessId, object, &path);
+                    }
+                }
+                FILE_READ | FILE_WRITE => {
+                    if let (Some(object), Some(size)) = (u64_at(data, 16), u32_at(data, 36)) {
+                        if let Ok(mut c) = collector.lock() {
+                            let merge = c.io_merge_ticks();
+                            c.context.file_io(h.TimeStamp, h.ProcessId, object, size as u64, id == FILE_WRITE, merge);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Jądro: twarde błędy stron oraz DPC/ISR (czas wejścia, adres procedury).
+        let opcode = h.EventDescriptor.Opcode;
+        if h.ProviderId == PAGE_FAULT {
+            if opcode == OP_HARD_FAULT {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.fault(h.TimeStamp);
+                }
+            }
+        } else if h.ProviderId == PERF_INFO && matches!(opcode, 66..=69) {
+            if let (Some(initial), Some(routine)) = (u64_at(data, 0), u64_at(data, 8)) {
+                let ticks = h.TimeStamp - initial as i64;
+                // Krótkie procedury odrzucamy przed wzięciem blokady - jest ich tysiące na sekundę.
+                if ticks > 0 {
+                    if let Ok(mut c) = collector.lock() {
+                        let ms = (ticks as f64 * c.ms_per_tick) as f32;
+                        c.context.dpc(h.TimeStamp, ms, routine);
+                    }
+                }
+            }
         }
     }
 
-    fn stop_session(handle: CONTROLTRACE_HANDLE) {
-        let mut p = props();
+    fn stop_session(handle: CONTROLTRACE_HANDLE, s: Session) {
+        let mut p = props(s);
         unsafe {
-            let _ = ControlTraceW(handle, &HSTRING::from(NAME), &mut p.p, EVENT_TRACE_CONTROL_STOP);
+            let _ = ControlTraceW(handle, &HSTRING::from(s.name), &mut p.p, EVENT_TRACE_CONTROL_STOP);
         }
     }
 
-    /// Zatrzymuje sesję programu, jeśli została (zamknięcie w trakcie pomiaru, awaria).
+    /// Zatrzymuje sesje programu, jeśli zostały (zamknięcie w trakcie pomiaru, awaria).
     pub fn stop_stale() {
-        stop_session(CONTROLTRACE_HANDLE::default());
+        stop_session(CONTROLTRACE_HANDLE::default(), FRAMES);
+        stop_session(CONTROLTRACE_HANDLE::default(), KERNEL);
     }
 
-    /// Działający pomiar klatek.
+    /// Uruchamia sesję i wątek odbierający jej zdarzenia.
+    fn open(s: Session, collector: &Arc<Mutex<Collector>>) -> Result<(CONTROLTRACE_HANDLE, std::thread::JoinHandle<()>), String> {
+        let name = HSTRING::from(s.name);
+        let mut handle = CONTROLTRACE_HANDLE::default();
+        let mut p = props(s);
+        let mut code = unsafe { StartTraceW(&mut handle, &name, &mut p.p) }.0;
+        if code == ERROR_ALREADY_EXISTS {
+            // Sesja po poprzednim uruchomieniu programu (awaria) - zamykamy ją.
+            stop_session(CONTROLTRACE_HANDLE::default(), s);
+            p = props(s);
+            code = unsafe { StartTraceW(&mut handle, &name, &mut p.p) }.0;
+        }
+        match code {
+            0 => {}
+            5 => return Err(crate::i18n::tr("wymaga uprawnień administratora", "needs administrator rights").to_owned()),
+            c => return Err(format!("StartTrace: {c}")),
+        }
+        if !s.kernel {
+            for (provider, keywords) in [(DXGI, 0u64), (D3D9, 0), (DXGKRNL, DXGKRNL_KEYWORDS), (KERNEL_FILE, FILE_KEYWORDS)] {
+                let code =
+                    unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, keywords, 0, 0, None) }.0;
+                if code != 0 {
+                    stop_session(handle, s);
+                    return Err(format!("EnableTrace: {code}"));
+                }
+            }
+        }
+        let context = Arc::as_ptr(collector) as usize;
+        let keep = collector.clone();
+        let consumer = crate::spawn(s.name, move || {
+            let _keep = keep;
+            let mut name: Vec<u16> = s.name.encode_utf16().chain([0]).collect();
+            let mut log = EVENT_TRACE_LOGFILEW { LoggerName: PWSTR(name.as_mut_ptr()), ..Default::default() };
+            log.Anonymous1.ProcessTraceMode =
+                PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+            log.Anonymous2.EventRecordCallback = Some(callback);
+            log.Context = context as *mut c_void;
+            unsafe {
+                let h = OpenTraceW(&mut log);
+                if h.Value != u64::MAX {
+                    let _ = ProcessTrace(&[h], None, None);
+                    let _ = CloseTrace(h);
+                }
+            }
+        });
+        Ok((handle, consumer))
+    }
+
+    /// Działający pomiar klatek: sesja klatek i plików oraz - gdy się uda -
+    /// sesja jądra do wyjaśniania zacięć.
     pub struct Trace {
-        handle: CONTROLTRACE_HANDLE,
         pub collector: Arc<Mutex<Collector>>,
-        consumer: Option<std::thread::JoinHandle<()>>,
+        sessions: Vec<(Session, CONTROLTRACE_HANDLE, std::thread::JoinHandle<()>)>,
     }
 
-    // Uchwyt sesji to liczba, a zbieracz jest za muteksem.
+    // Uchwyty sesji to liczby, a zbieracz jest za muteksem.
     unsafe impl Send for Trace {}
 
     impl Trace {
@@ -359,61 +714,24 @@ mod sys {
             let mut freq = 0i64;
             unsafe { QueryPerformanceFrequency(&mut freq) };
             let collector = Arc::new(Mutex::new(Collector::new(1000.0 / freq.max(1) as f64)));
-            let name = HSTRING::from(NAME);
-            let mut handle = CONTROLTRACE_HANDLE::default();
-            let mut p = props();
-            let mut code = unsafe { StartTraceW(&mut handle, &name, &mut p.p) }.0;
-            if code == ERROR_ALREADY_EXISTS {
-                // Sesja po poprzednim uruchomieniu programu (awaria) - zamykamy ją.
-                stop_stale();
-                p = props();
-                code = unsafe { StartTraceW(&mut handle, &name, &mut p.p) }.0;
+            let mut trace = Self { collector, sessions: Vec::new() };
+            let (handle, consumer) = open(FRAMES, &trace.collector)?;
+            trace.sessions.push((FRAMES, handle, consumer));
+            // Bez sesji jądra pomiar klatek działa dalej, tylko bez przyczyn
+            // związanych ze sterownikami i stronicowaniem.
+            if let Ok((handle, consumer)) = open(KERNEL, &trace.collector) {
+                trace.sessions.push((KERNEL, handle, consumer));
             }
-            match code {
-                0 => {}
-                5 => return Err(crate::i18n::tr("wymaga uprawnień administratora", "needs administrator rights").to_owned()),
-                c => return Err(format!("StartTrace: {c}")),
-            }
-            for (provider, keywords) in [(DXGI, 0u64), (D3D9, 0), (DXGKRNL, DXGKRNL_KEYWORDS)] {
-                let code =
-                    unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, keywords, 0, 0, None) }.0;
-                if code != 0 {
-                    stop_session(handle);
-                    return Err(format!("EnableTrace: {code}"));
-                }
-            }
-            let context = Arc::as_ptr(&collector) as usize;
-            let keep = collector.clone();
-            let consumer = crate::spawn("fps-trace", move || {
-                let _keep = keep;
-                let mut name: Vec<u16> = NAME.encode_utf16().chain([0]).collect();
-                let mut log = EVENT_TRACE_LOGFILEW { LoggerName: PWSTR(name.as_mut_ptr()), ..Default::default() };
-                log.Anonymous1.ProcessTraceMode =
-                    PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
-                log.Anonymous2.EventRecordCallback = Some(callback);
-                log.Context = context as *mut c_void;
-                unsafe {
-                    let h = OpenTraceW(&mut log);
-                    if h.Value != u64::MAX {
-                        let _ = ProcessTrace(&[h], None, None);
-                        let _ = CloseTrace(h);
-                    }
-                }
-            });
-            Ok(Self { handle, collector, consumer: Some(consumer) })
-        }
-
-        fn stop(&mut self) {
-            if let Some(consumer) = self.consumer.take() {
-                stop_session(self.handle);
-                let _ = consumer.join();
-            }
+            Ok(trace)
         }
     }
 
     impl Drop for Trace {
         fn drop(&mut self) {
-            self.stop();
+            for (session, handle, consumer) in self.sessions.drain(..) {
+                stop_session(handle, session);
+                let _ = consumer.join();
+            }
         }
     }
 }
@@ -431,6 +749,8 @@ pub struct Live {
     pub fps: f32,
     pub stats: Stats,
     pub secs: f32,
+    /// Prawdopodobne przyczyny zacięć, od najczęstszej.
+    pub causes: Vec<CauseCount>,
 }
 
 /// Pomiar klatek: start, stan na żywo, stop z zapisem do historii.
@@ -443,6 +763,8 @@ pub struct Meter {
     ticked: Option<Instant>,
     /// Foldery gier (małymi literami) z nazwami - wczytywane w tle.
     games: Arc<Mutex<Vec<(String, String)>>>,
+    /// Sterowniki jądra (adres bazowy, nazwa) z chwili startu pomiaru.
+    modules: Vec<(u64, String)>,
     pub history: History,
     pub error: Option<String>,
 }
@@ -456,6 +778,7 @@ impl Default for Meter {
             live: Live::default(),
             ticked: None,
             games: Arc::default(),
+            modules: Vec::new(),
             history: History::load(),
             error: None,
         }
@@ -493,6 +816,8 @@ impl Meter {
                 self.error = None;
                 self.live = Live::default();
                 self.ticked = None;
+                // Sterowniki jądra - do nazwania winnego długich DPC.
+                self.modules = crate::dpc::kernel_modules();
                 // Lista gier do rozpoznania procesu - w tle, żeby nie blokować okna.
                 let games = self.games.clone();
                 crate::spawn("fps-games", move || {
@@ -535,6 +860,8 @@ impl Meter {
                 };
                 live.fps = c.recent_fps(pid, 1000.0);
                 live.stats = stats(c.frames(pid));
+                let modules = &self.modules;
+                live.causes = c.causes(pid, &|routine| crate::dpc::driver_of(modules, routine));
             }
         }
         self.live = live;
@@ -557,7 +884,16 @@ impl Meter {
             return None;
         }
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let run = Run { when: local_time(), unix, game: live.name, exe: live.exe, secs: live.secs, stats: live.stats, setup: setup.to_owned() };
+        let run = Run {
+            when: local_time(),
+            unix,
+            game: live.name,
+            exe: live.exe,
+            secs: live.secs,
+            stats: live.stats,
+            setup: setup.to_owned(),
+            causes: live.causes,
+        };
         self.history.push(run.clone());
         Some(run)
     }
@@ -704,5 +1040,151 @@ mod meter_live {
             m.history.runs.remove(0);
             m.history.save();
         }
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+
+    /// Kontekst z tikami w milisekundach (1 tik = 1 ms).
+    fn driver(routine: u64) -> String {
+        if routine >= 0x5000 { "nvlddmkm.sys".into() } else { "ndis.sys".into() }
+    }
+
+    #[test]
+    fn shader_cache_paths() {
+        assert!(is_shader_cache(r"\Device\HarddiskVolume3\Users\u\AppData\Local\NVIDIA\DXCache\abc.bin"));
+        assert!(is_shader_cache(r"\Device\HarddiskVolume3\Users\u\AppData\Local\D3DSCache\x\y.idx"));
+        assert!(is_shader_cache(r"C:\Users\u\AppData\Local\AMD\DxcCache\a"));
+        assert!(!is_shader_cache(r"\Device\HarddiskVolume5\Games\X\Data\a.pak"));
+    }
+
+    #[test]
+    fn classification() {
+        // Zacięcie 100 ms kończące się w chwili 1000 (okno 898..=1000), gra to proces 7.
+        let hitch = (1000i64, 100.0f32);
+        let run = |f: &dyn Fn(&mut Context)| {
+            let mut ctx = Context::default();
+            f(&mut ctx);
+            classify(hitch, 7, &ctx, 1.0, &driver)
+        };
+        assert_eq!(run(&|_| {}), Cause::Unknown);
+        // Shadery: plik pamięci podręcznej otwarty przez grę, potem zapis w oknie.
+        assert_eq!(
+            run(&|c| {
+                c.file_opened(10, 7, 0xA, r"\Device\X\Users\u\AppData\Local\NVIDIA\DXCache\a.bin");
+                c.file_io(950, 7, 0xA, 4096, true, 10);
+            }),
+            Cause::Shader
+        );
+        // Ten sam zapis poza oknem albo przez inny proces nie liczy się.
+        assert_eq!(
+            run(&|c| {
+                c.file_opened(10, 7, 0xA, r"\Device\X\NVIDIA\DXCache\a.bin");
+                c.file_io(500, 7, 0xA, 4096, true, 10);
+                c.file_opened(10, 9, 0xB, r"\Device\X\NVIDIA\DXCache\b.bin");
+                c.file_io(950, 9, 0xB, 4096, true, 10);
+            }),
+            Cause::Unknown
+        );
+        // Sterownik: łącznie 25 ms DPC w oknie (co najmniej 2 ms i 20 % klatki).
+        assert_eq!(
+            run(&|c| {
+                c.dpc(920, 5.0, 0x1000);
+                c.dpc(940, 20.0, 0x5100);
+            }),
+            Cause::Driver("nvlddmkm.sys".into())
+        );
+        // Za mało: 10 ms z 100 ms klatki.
+        assert_eq!(run(&|c| c.dpc(940, 10.0, 0x5100)), Cause::Unknown);
+        // Krótkie DPC nie są w ogóle zapisywane.
+        assert_eq!(
+            run(&|c| {
+                for t in 900..1000 {
+                    c.dpc(t, 0.2, 0x5100);
+                }
+            }),
+            Cause::Unknown
+        );
+        // Stronicowanie: 30 twardych błędów stron w oknie.
+        assert_eq!(
+            run(&|c| {
+                for t in 0..30 {
+                    c.fault(900 + t);
+                }
+            }),
+            Cause::Paging
+        );
+        // Dysk: 4 MiB odczytu gry; zapis 256 KiB.
+        assert_eq!(run(&|c| c.file_io(950, 7, 1, 4 << 20, false, 10)), Cause::DiskRead);
+        assert_eq!(run(&|c| c.file_io(950, 7, 1, 256 << 10, true, 10)), Cause::DiskWrite);
+        assert_eq!(run(&|c| c.file_io(950, 7, 1, 1 << 20, false, 10)), Cause::Unknown);
+        // Shadery mają pierwszeństwo przed sterownikiem.
+        assert_eq!(
+            run(&|c| {
+                c.file_opened(950, 7, 0xA, r"\Device\X\D3DSCache\a");
+                c.dpc(940, 50.0, 0x5100);
+            }),
+            Cause::Shader
+        );
+    }
+
+    #[test]
+    fn io_merging_and_summary() {
+        let mut c = Context::default();
+        c.file_io(100, 7, 1, 1000, false, 10);
+        c.file_io(105, 7, 1, 1000, false, 10);
+        // Inny rodzaj albo za duży odstęp - nowy wpis.
+        c.file_io(106, 7, 1, 500, true, 10);
+        c.file_io(200, 7, 1, 500, true, 10);
+        assert_eq!(c.io, vec![(100, 7, 2000, Io::Read), (106, 7, 500, Io::Write), (200, 7, 500, Io::Write)]);
+
+        let s = summarize([Cause::Shader, Cause::Unknown, Cause::Shader, Cause::Driver("a.sys".into())].into_iter());
+        assert_eq!(s[0], CauseCount { cause: Cause::Shader, count: 2 });
+        assert_eq!(s.len(), 3);
+        assert!(summarize(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn collector_records_hitches_and_causes() {
+        let mut c = Collector::new(1.0);
+        // Klatki co 10 ms, jedna 80 ms (zacięcie) i przerwa 3 s (nie zacięcie).
+        for t in [0i64, 10, 20, 100, 110, 3110, 3120] {
+            c.add(7, Source::Api, t);
+        }
+        c.context.dpc(90, 30.0, 0x5100);
+        let causes = c.causes(7, &driver);
+        assert_eq!(causes, vec![CauseCount { cause: Cause::Driver("nvlddmkm.sys".into()), count: 1 }]);
+        assert!(c.causes(99, &driver).is_empty());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod context_live {
+    use super::*;
+
+    /// Zdarzenia tła na tym komputerze przez 6 s (administrator): DPC, błędy
+    /// stron i operacje na plikach. `cargo test fps_context_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn fps_context_live() {
+        let trace = Trace::start().expect("trace");
+        // Odczyt pliku z tego procesu - musi trafić do zdarzeń plików.
+        let exe = std::env::current_exe().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let bytes = std::fs::read(&exe).unwrap().len();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let c = trace.collector.lock().unwrap();
+        let own = std::process::id();
+        let own_read: u64 = c.context.io.iter().filter(|x| x.1 == own && x.3 == Io::Read).map(|x| x.2).sum();
+        let longest = c.context.dpcs.iter().map(|d| d.1).fold(0.0f32, f32::max);
+        eprintln!(
+            "dpc/isr >= 0.25 ms: {} (longest {:.2} ms), hard faults: {}, io entries: {}, shader files: {}, own reads: {} of {} bytes",
+            c.context.dpcs.len(), longest, c.context.faults.len(), c.context.io.len(), c.context.shader_files.len(), own_read, bytes
+        );
+        assert!(!c.context.io.is_empty(), "no file events");
+        assert!(own_read as usize >= bytes / 2, "own read not seen");
+        assert!(!c.context.dpcs.is_empty(), "no DPC events - kernel session not running");
     }
 }

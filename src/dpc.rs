@@ -884,3 +884,10 @@ impl Drop for Dpc {
         stop_sessions();
     }
 }
+
+/// Załadowane sterowniki jądra: (adres bazowy, nazwa pliku), rosnąco - do
+/// zamiany adresu procedury na nazwę sterownika (`driver_of`).
+#[cfg(windows)]
+pub fn kernel_modules() -> Vec<(u64, String)> {
+    sys::modules()
+}

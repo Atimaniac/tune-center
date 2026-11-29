@@ -729,6 +729,29 @@ różnice do około 2 % mieszczą się w rozrzucie między przebiegami. Żeby
 porównanie miało sens, mierz to samo miejsce w grze przez minutę lub dłużej i
 zmieniaj jedno ustawienie naraz.
 
+### Przyczyny zacięć
+
+W trakcie pomiaru program zbiera też zdarzenia tła i dla każdego zacięcia
+(klatki dłuższej niż 50 ms) sprawdza, co działo się w systemie w tej samej
+chwili. Wynik to przyczyna prawdopodobna - program nie zagląda do gry:
+
+- **kompilacja shaderów** - gra czytała albo zapisywała pamięć podręczną
+  shaderów sterownika karty (NVIDIA DXCache/GLCache, D3DSCache, foldery AMD i
+  Intel),
+- **sterownik (nazwa pliku)** - procedury DPC/ISR zajęły procesor na co
+  najmniej 2 ms i 20 % czasu klatki; wskazywany jest sterownik z największym
+  udziałem,
+- **stronicowanie pamięci** - co najmniej 30 twardych błędów stron,
+- **doczytywanie z dysku** - gra przeczytała co najmniej 4 MB,
+- **zapis na dysk** - gra zapisała co najmniej 256 KB,
+- **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
+
+Przyczyny widać pod kafelkami w trakcie pomiaru i w kolumnie "Przyczyny
+zacięć" historii; podpowiedź przy każdej wyjaśnia, co oznacza i co może pomóc.
+Kompilację shaderów program rozpoznaje pewnie tylko wtedy, gdy plik pamięci
+podręcznej został otwarty już w trakcie pomiaru - najlepiej kliknąć Start
+przed uruchomieniem gry.
+
 ### Rdzenie P dla gry
 
 Opcja na stronie Power plan (tylko procesory hybrydowe, domyślnie wyłączona):
