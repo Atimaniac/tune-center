@@ -22,6 +22,7 @@ pub mod api;
 pub mod catalog;
 pub mod display;
 pub mod drs;
+pub mod installed;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -108,6 +109,9 @@ pub struct NvcpTab {
     // ------------------------------ 3D ------------------------------
     target: Target,
     profiles: Option<Vec<drs::ProfileInfo>>,
+    /// Zainstalowane gry (wczytywane w tle) i ich profile sterownika.
+    installed: installed::Loader,
+    suggest: Option<Vec<installed::Suggestion>>,
     filter: String,
     /// Odczyty ustawień bieżącego profilu (klucz: identyfikator).
     values: HashMap<u32, Option<drs::Read>>,
@@ -173,6 +177,8 @@ impl NvcpTab {
             status: None,
             target: Target::Global,
             profiles: None,
+            installed: installed::Loader::default(),
+            suggest: None,
             filter: String::new(),
             values: HashMap::new(),
             defaults: HashMap::new(),
@@ -633,7 +639,21 @@ impl NvcpTab {
                     return false;
                 }
             }
+            // Profile mogły się zmienić - podpowiedzi liczone od nowa.
+            self.suggest = None;
         }
+        // Zainstalowane gry na górze listy: profil szukany po plikach gry.
+        if self.suggest.is_none() {
+            let ctx = ui.ctx().clone();
+            if let Some(games) = self.installed.games(move || ctx.request_repaint()) {
+                if let Ok(d) = self.drs(api) {
+                    let d = &*d;
+                    self.suggest = Some(installed::suggest(&games, &|exe| d.profile_of_app(exe).ok().flatten()));
+                }
+            }
+        }
+        let suggestions = self.suggest.clone();
+        let mut create: Option<String> = None;
         let mut chosen: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Program:", "Program:"));
@@ -655,6 +675,57 @@ impl NvcpTab {
                 .height(400.0)
                 .show_ui(ui, |ui| {
                     let filter = self.filter.to_lowercase();
+                    // Zainstalowane gry: pasujące do wyszukiwania nazwą gry
+                    // albo profilu.
+                    let fits = |s: &installed::Suggestion| {
+                        filter.is_empty()
+                            || s.game.to_lowercase().contains(&filter)
+                            || s.profile.as_ref().is_some_and(|p| p.to_lowercase().contains(&filter))
+                    };
+                    match &suggestions {
+                        None => {
+                            ui.label(RichText::new(tr("Szukanie zainstalowanych gier...", "Finding installed games...")).color(muted()));
+                            ui.separator();
+                        }
+                        Some(list) if list.iter().any(fits) => {
+                            ui.label(RichText::new(tr("Zainstalowane gry", "Installed games")).strong().color(accent()));
+                            for s in list.iter().filter(|s| fits(s)) {
+                                match &s.profile {
+                                    Some(profile) => {
+                                        // Nazwa profilu tylko wtedy, gdy różni się od nazwy gry.
+                                        let label = if profile.eq_ignore_ascii_case(&s.game) {
+                                            s.game.clone()
+                                        } else {
+                                            format!("{}  ({profile})", s.game)
+                                        };
+                                        if ui
+                                            .selectable_label(profile == current, label)
+                                            .on_hover_text(crate::trf!("Profil sterownika: {profile}, plik {}", "Driver profile: {profile}, file {}", s.exe))
+                                            .clicked()
+                                        {
+                                            chosen = Some(profile.clone());
+                                        }
+                                    }
+                                    None => {
+                                        if ui
+                                            .selectable_label(false, crate::trf!("{}  (utwórz profil)", "{}  (create profile)", s.game))
+                                            .on_hover_text(crate::trf!(
+                                                "Sterownik nie ma profilu tej gry. Kliknięcie utworzy własny profil dla pliku {}.",
+                                                "The driver has no profile for this game. Clicking creates an own profile for the file {}.",
+                                                s.exe
+                                            ))
+                                            .clicked()
+                                        {
+                                            create = Some(s.exe.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            ui.label(RichText::new(tr("Wszystkie profile", "All profiles")).strong().color(accent()));
+                        }
+                        Some(_) => {}
+                    }
                     let mut shown = 0;
                     for p in self.profiles.as_ref().unwrap() {
                         if !filter.is_empty() && !p.name.to_lowercase().contains(&filter) {
@@ -699,6 +770,17 @@ impl NvcpTab {
                         }
                         Err(e) => self.fail(e),
                     }
+                }
+            }
+            // Zainstalowana gra bez profilu: profil powstaje po kliknięciu.
+            if let Some(exe) = create.take() {
+                match self.drs(api).and_then(|d| d.add_program(&exe)) {
+                    Ok(name) => {
+                        self.profiles = None;
+                        chosen = Some(name.clone());
+                        self.ok(crate::trf!("Profil programu: {name}", "Program profile: {name}"));
+                    }
+                    Err(e) => self.fail(e),
                 }
             }
             let own = self

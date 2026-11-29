@@ -191,7 +191,10 @@ nieudokumentowanych. Działa niezależnie od trybu `--demo`.
   filtrowanie tekstur i anizotropowe, antyaliasing, okluzja otoczenia i
   ustawienia VR.
   - "Ustawienia globalne" albo "Ustawienia programu": wybór z listy profili
-    Nvidii (wyszukiwarka) lub "Dodaj program..." (plik .exe). W profilu
+    Nvidii (wyszukiwarka) lub "Dodaj program..." (plik .exe). Na górze listy
+    są zainstalowane gry (Steam, Epic i pozostałe wykrywane sklepy) z
+    dopasowanym profilem sterownika; gra bez profilu ma dopisek "(utwórz
+    profil)" i kliknięcie tworzy własny profil dla jej pliku. W profilu
     programu ustawienie dziedziczone z globalnego ma dopisek "(globalne)",
     a przycisk "globalne" wraca do ustawienia globalnego.
   - Profile utworzone przez Ciebie (★) można usunąć; profile Nvidii tylko
