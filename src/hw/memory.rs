@@ -247,17 +247,35 @@ fn is_ddr5_hub(bus: &Bus, addr: u8) -> bool {
     bus.byte(addr, 0x00, 5) == Some(0x51) && bus.byte(addr, 0x01, 5) == Some(0x18)
 }
 
+/// Czujnik temperatury modułu DDR4 (TSE2004av): identyfikator urządzenia
+/// 0x22xx w rejestrze 7. Odpowiada niezależnie od wybranej strony SPD.
+fn ddr4_sensor(bus: &Bus, ts: u8) -> bool {
+    is_tse2004(bus.word(ts, 0x07, 2).map(u16::swap_bytes))
+}
+
+fn is_tse2004(device_id: Option<u16>) -> bool {
+    device_id.is_some_and(|d| d >> 8 == 0x22)
+}
+
 fn probe_ddr4(bus: &Bus, addr: u8, pages: bool) -> Option<Dimm> {
     let index = addr - SPD_BEGIN;
-    // Typ pamięci (bajt 2): DDR4, DDR4E, LPDDR4, LPDDR4X.
-    if !matches!(bus.byte(addr, 0x02, 5)?, 0x0C | 0x0E | 0x10 | 0x11) {
-        return None;
-    }
     let ts = 0x18 | (index & 0x07);
-    // Czujnik: bajt 14 bit 7, albo odpowiedź rejestru możliwości czujnika.
-    let has_sensor = bus.byte(addr, 0x0E, 5)? & 0x80 != 0 || bus.word(ts, 0x00, 1).is_some();
-    if !has_sensor {
-        return None;
+    // Rozpoznany czujnik wystarcza. Bajty SPD sprawdzamy tylko bez niego i
+    // tylko na stronie 0 - inny program (np. CPU-Z) mógł zostawić stronę 1,
+    // na której te bajty czytają się jako zera.
+    if !ddr4_sensor(bus, ts) {
+        if !ddr4_page0(bus, pages) {
+            return None;
+        }
+        // Typ pamięci (bajt 2): DDR4, DDR4E, LPDDR4, LPDDR4X.
+        if !matches!(bus.byte(addr, 0x02, 5)?, 0x0C | 0x0E | 0x10 | 0x11) {
+            return None;
+        }
+        // Czujnik: bajt 14 bit 7, albo odpowiedź rejestru możliwości czujnika.
+        let has_sensor = bus.byte(addr, 0x0E, 5)? & 0x80 != 0 || bus.word(ts, 0x00, 1).is_some();
+        if !has_sensor {
+            return None;
+        }
     }
     let reg = |r: u8| bus.word(ts, r, 50).map(u16::swap_bytes);
     let resolution = reg(0x00).map(|c| 0.5 / (1u32 << ((c & 0x18) >> 3)) as f32);
@@ -352,10 +370,8 @@ impl Memory {
                     }
                     let dimm = if is_ddr5_hub(&bus, addr) {
                         probe_ddr5(&bus, addr, pages && !protected)
-                    } else if ddr4_page0(&bus, pages) {
-                        probe_ddr4(&bus, addr, pages)
                     } else {
-                        None
+                        probe_ddr4(&bus, addr, pages)
                     };
                     dimms.extend(dimm);
                 }
@@ -394,6 +410,9 @@ mod tests {
 
     #[test]
     fn conversion() {
+        // Czujnik TSE2004: identyfikator 0x22xx (np. 0x2202 z G.Skill).
+        assert!(is_tse2004(Some(0x2202)) && is_tse2004(Some(0x2201)));
+        assert!(!is_tse2004(Some(0x0000)) && !is_tse2004(Some(0x5118)) && !is_tse2004(None));
         assert_eq!(convert(0x0228), 34.5);
         assert_eq!(convert(0x1FF0), -1.0);
         assert_eq!(manufacturer(0x04, 0xCD), Some("G Skill Intl"));
@@ -534,5 +553,32 @@ mod smbios_tests {
     #[ignore]
     fn smbios_live() {
         println!("{:?}", smbios_modules());
+    }
+}
+
+#[cfg(test)]
+mod debug_hw {
+    //! Stan magistrali: strona SPD i odpowiedzi czujników (tylko odczyt).
+    //! `cargo test --release hw_memory_debug -- --ignored --nocapture`
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn hw_memory_debug() {
+        let bus = Bus::open(Path::new("D:/tune-center-main/dist/modules")).expect("bus");
+        let _lock = NamedLock::acquire(SMBUS_LOCK, 2000).expect("lock");
+        println!("page 0 ack (0x36): {:?}; page 1 ack (0x37): {:?}", bus.read_byte(DDR4_PAGE_ADDR), bus.read_byte(DDR4_PAGE_ADDR + 1));
+        for addr in SPD_BEGIN..=SPD_END {
+            let ts = 0x18 | ((addr - SPD_BEGIN) & 7);
+            println!(
+                "spd 0x{addr:02X}: byte0 {:?} byte2 {:?} | ts 0x{ts:02X}: cap {:?} temp {:?} mfr {:?} dev {:?}",
+                bus.byte(addr, 0x00, 2),
+                bus.byte(addr, 0x02, 2),
+                bus.word(ts, 0x00, 1).map(u16::swap_bytes),
+                bus.word(ts, 0x05, 1).map(u16::swap_bytes),
+                bus.word(ts, 0x06, 1).map(u16::swap_bytes),
+                bus.word(ts, 0x07, 1).map(u16::swap_bytes)
+            );
+        }
     }
 }

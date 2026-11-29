@@ -26,6 +26,9 @@ pub struct Service {
     pub notes: Vec<String>,
     /// Cykle do ponownego wykrycia układów płyty, gdy żadnego nie znaleziono.
     redetect_in: u32,
+    /// Cykle do ponownej próby otwarcia czujników pamięci i liczba pozostałych prób.
+    memory_retry_in: u32,
+    memory_retries: u8,
 }
 
 /// Uruchomiona usługa - dla przywracania wentylatorów po awarii programu.
@@ -57,6 +60,8 @@ impl Service {
             touched: false,
             notes,
             redetect_in: 30,
+            memory_retry_in: 30,
+            memory_retries: 4,
         }));
         if let Ok(mut a) = ACTIVE.lock() {
             *a = Some(Arc::downgrade(&service));
@@ -76,6 +81,16 @@ impl Service {
                 if let Some(Ok(c)) = super::module_path("LpcIO.bin").map(|p| superio::detect(&p)) {
                     self.chips = c;
                 }
+            }
+        }
+        // Pamięć: magistrala mogła być zajęta przy starcie - kilka ponownych
+        // prób co 30 s (bez końca nie ma sensu: wiele modułów nie ma czujnika).
+        if self.memory.is_none() && self.memory_retries > 0 {
+            self.memory_retry_in = self.memory_retry_in.saturating_sub(1);
+            if self.memory_retry_in == 0 {
+                self.memory_retry_in = 30;
+                self.memory_retries -= 1;
+                self.memory = Memory::open();
             }
         }
         if let Some(c) = self.cpu.as_mut() {
