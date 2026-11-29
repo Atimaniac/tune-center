@@ -53,6 +53,7 @@ mod fastload_trace;
 mod fastload_ui;
 mod fps;
 mod fps_ui;
+mod whea;
 mod hw;
 mod hw_names;
 mod i18n;
@@ -368,6 +369,7 @@ struct App {
     dpc: dpc::Dpc,
     /// Zakładka TUNE: pomiar klatek gry i historia pomiarów.
     fps: fps::Meter,
+    whea: whea::Panel,
     /// Zakładka BENCH (test wydajności i stress test).
     bench: bench_tab::BenchTab,
     /// Temperatura procesora z kafelków SENSORS (co sekundę).
@@ -535,6 +537,7 @@ impl App {
             tune_page: 0,
             dpc: dpc::Dpc::new(),
             fps: fps::Meter::default(),
+            whea: whea::Panel::default(),
             power_plan: {
                 let ctx = cc.egui_ctx.clone();
                 power_plan::PowerPlan::start(plan_settings, demo, move || ctx.request_repaint())
@@ -665,6 +668,12 @@ impl App {
             self.tune_page = 1;
             self.dpc.secs = 15;
             self.dpc.start(|| {});
+        }
+        // Podgląd wykresu czasu klatek na przykładowych danych.
+        if args.iter().any(|a| a == "--fps-sample") {
+            self.tab = Tab::Tune;
+            self.tune_page = 4;
+            self.fps.sample();
         }
     }
 
@@ -1765,6 +1774,7 @@ impl eframe::App for App {
                         _ => {
                             let (elevated, c, plan) = (self.elevated, &mut self.fans.config, &self.power_plan);
                             let irq_panel = &mut self.dpc.irq;
+                            let whea = &mut self.whea;
                             self.tune.ui(ui, elevated, &mut |ui| {
                                 // Rdzeń obsługujący kartę graficzną nie zasypia w trakcie gry.
                                 let (game, cpu, error) = plan.awake();
@@ -1831,6 +1841,27 @@ impl eframe::App for App {
                                         );
                                     }
                                 });
+                                // Rzadsze odczyty czujników w trakcie gry.
+                                ui.horizontal_wrapped(|ui| {
+                                    let label = crate::i18n::tr(
+                                        "W trakcie gry odczytuj czujniki co 3 s zamiast co sekundę",
+                                        "While a game runs, read the sensors every 3 s instead of every second",
+                                    );
+                                    let hover = crate::i18n::tr(
+                                        "Odczyt czujników płyty głównej, pamięci i każdego rdzenia procesora zajmuje procesor na ułamek milisekundy. Zmierzony koszt przy odczycie co sekundę to ok. 0,25 ms na sekundę na rdzeń i przerwy do 0,24 ms - za mało na widoczne przycięcie, ale w trakcie gry można go zmniejszyć trzykrotnie. Skutek: wykresy i krzywe wentylatorów reagują co 3 s. Po zamknięciu gry odczyt wraca do 1 s.",
+                                        "Reading the motherboard, memory and per-core processor sensors holds a processor for a fraction of a millisecond. The measured cost at one read per second is about 0.25 ms per second per core and gaps of up to 0.24 ms - too little for a visible hitch, but it can be cut to a third while a game runs. Effect: charts and fan curves react every 3 s. After the game closes, reading returns to 1 s.",
+                                    );
+                                    if ui.checkbox(&mut c.sensors_slow_in_game, label).on_hover_text(hover).changed() {
+                                        c.save();
+                                        plan.set(plan_settings(c, false));
+                                    }
+                                    if c.sensors_slow_in_game && bridge::SLOW.load(std::sync::atomic::Ordering::Relaxed) {
+                                        ui.label(RichText::new(crate::i18n::tr("aktywne", "active")).size(12.5).color(theme::ok()));
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                // Błędy sprzętowe z dziennika Windows.
+                                whea.ui(ui);
                                 ui.add_space(6.0);
                             });
                         }
@@ -2031,5 +2062,6 @@ fn plan_settings(c: &config::Config, demo: bool) -> power_plan::Settings {
         idle: c.power_plan_idle.clone(),
         keep_awake: c.gpu_core_awake && !demo,
         p_cores: c.game_p_cores && !demo,
+        slow_sensors: c.sensors_slow_in_game && !demo,
     }
 }

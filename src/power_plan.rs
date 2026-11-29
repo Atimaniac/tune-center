@@ -121,6 +121,8 @@ pub struct Settings {
     pub keep_awake: bool,
     /// W trakcie gry przypisywać jej procesy do rdzeni P.
     pub p_cores: bool,
+    /// W trakcie gry czujniki są odczytywane rzadziej.
+    pub slow_sensors: bool,
 }
 
 #[derive(Default)]
@@ -209,9 +211,10 @@ impl PowerPlan {
                     Err(_) => break,
                 };
                 if quit {
+                    crate::bridge::SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                let found = if settings.enabled || settings.keep_awake || settings.p_cores {
+                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors {
                     // Lista gier odświeżana co 5 minut (nowo zainstalowane gry).
                     if listed.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
                         listed = Some(Instant::now());
@@ -226,6 +229,8 @@ impl PowerPlan {
                 };
                 let game_pids: Vec<u32> = found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
                 let now = found.map(|f| f.0);
+                // Czujniki: rzadsze odczyty, dopóki działa gra.
+                crate::bridge::SLOW.store(settings.slow_sensors && now.is_some(), std::sync::atomic::Ordering::Relaxed);
                 // Rdzenie P: każdy nowy proces gry dostaje zestawy procesorów
                 // rdzeni P; po wyłączeniu opcji ograniczenie jest zdejmowane.
                 #[cfg(windows)]

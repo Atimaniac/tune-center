@@ -654,6 +654,26 @@ w spoczynku liczba DPC dłuższych niż 250 µs z kilkuset do kilku na 30 s. Kos
 ten jeden rdzeń pokazuje 100 % użycia i pobiera więcej energii. Przeniesienie
 przerwań karty na rdzeń E nie dało korzyści (bez podtrzymywania było gorzej).
 
+### Rzadsze odczyty czujników w trakcie gry
+
+Opcja na stronie System (domyślnie włączona): gdy działa wykryta gra, czujniki
+są odczytywane co 3 s zamiast co sekundę. Zmierzony koszt odczytu co sekundę na
+i7-13850HX to ok. 0,25 ms na sekundę na rdzeń i przerwy do 0,24 ms - za mało na
+widoczne przycięcie, ale w grze można go zmniejszyć trzykrotnie. Skutek: wykresy
+i krzywe wentylatorów reagują wtedy co 3 s. Po zamknięciu gry odczyt wraca do
+1 s w ciągu kilku sekund.
+
+### Błędy sprzętowe (WHEA)
+
+Wiersz na stronie System pokazuje błędy zgłoszone przez sam sprzęt i zapisane
+przez Windows w dzienniku System (źródło WHEA-Logger): procesor, pamięć,
+magistralę PCI Express. Widać liczbę błędów skorygowanych i krytycznych z
+ostatnich 30 dni oraz listę 20 najnowszych z datą, elementem i szczegółami
+(rdzeń, urządzenie). Błąd skorygowany nie powoduje awarii, ale oznacza pracę na
+granicy stabilności - to wczesny sygnał zbyt mocnego podkręcenia procesora lub
+pamięci, zbyt dużego obniżenia napięcia albo słabego połączenia karty. Program
+tylko czyta dziennik; nie wymaga administratora i niczego nie zmienia.
+
 
 ## TUNE - DPC (analizator)
 
@@ -715,6 +735,11 @@ najniższy FPS i liczbę zacięć. Zacięcie to klatka co najmniej 3 razy dłuż
 niż typowa klatka gry (i o co najmniej 8 ms), a zawsze klatka od 50 ms - przy
 280 klatkach/s próg to ok. 12 ms, przy 144 ok. 21 ms. Przerwy dłuższe
 niż sekunda (ekran ładowania, przełączenie okna) nie są liczone jako klatki.
+
+Pod kafelkami jest wykres czasu klatek całego pomiaru: jeden słupek to
+najdłuższa klatka w danym odcinku czasu, zacięcia są wyróżnione kolorem, a
+przerwy wyszarzone. Po kliknięciu Stop wykres zostaje na stronie do następnego
+pomiaru albo do zamknięcia programu; w historii zapisywane są tylko liczby.
 
 Do gry nic nie jest wstrzykiwane: program słucha zdarzeń Windows (ETW) o
 wyświetlaniu klatek - DXGI i Direct3D 9 (wywołanie Present w grze) oraz jądra

@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::fps::{Cause, CauseCount, Meter, Run};
+use crate::fps::{Cause, CauseCount, Graph, Meter, Run};
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme;
@@ -114,6 +114,74 @@ fn tile(ui: &mut egui::Ui, title: &str, value: String, color: egui::Color32, hov
         .on_hover_text(hover);
 }
 
+/// Górna granica osi wykresu: najdłuższa klatka, ale nie mniej niż 20 ms i
+/// nie więcej niż 100 ms - dłuższe zacięcia sięgają samej góry.
+fn graph_top(graph: &Graph) -> f32 {
+    graph.columns.iter().map(|c| c.ms).fold(0.0f32, f32::max).clamp(20.0, 100.0)
+}
+
+/// Wykres czasu klatek: jeden słupek to najdłuższa klatka w odcinku czasu,
+/// zacięcia w kolorze ostrzeżenia, przerwy (ładowanie) wyszarzone.
+fn graph_view(ui: &mut egui::Ui, graph: &Graph) {
+    use egui::{pos2, vec2, Align2, CornerRadius, FontId, Rect, Sense, Stroke};
+    let n = graph.columns.len();
+    if n == 0 {
+        return;
+    }
+    let size = vec2(ui.available_width().clamp(300.0, 1100.0), 130.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(4), theme::well());
+    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, theme::card_edge().gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    let top = graph_top(graph);
+    // Pole słupków: margines na opisy osi po lewej i na dole.
+    let plot = Rect::from_min_max(pos2(rect.left() + 46.0, rect.top() + 8.0), pos2(rect.right() - 8.0, rect.bottom() - 18.0));
+    let font = FontId::proportional(11.0);
+    for (share, label) in [(1.0f32, format!("{top:.0} ms")), (0.5, format!("{:.0} ms", top / 2.0))] {
+        let y = plot.bottom() - plot.height() * share;
+        p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0_f32, theme::track()));
+        p.text(pos2(plot.left() - 6.0, y), Align2::RIGHT_CENTER, label, font.clone(), theme::muted());
+    }
+    p.text(pos2(plot.left(), rect.bottom() - 9.0), Align2::LEFT_CENTER, "0:00", font.clone(), theme::muted());
+    p.text(pos2(plot.right(), rect.bottom() - 9.0), Align2::RIGHT_CENTER, duration(graph.secs), font.clone(), theme::muted());
+
+    let step = plot.width() / n as f32;
+    for (i, c) in graph.columns.iter().enumerate() {
+        let x = plot.left() + step * i as f32;
+        if c.gap && c.ms == 0.0 {
+            p.rect_filled(Rect::from_min_max(pos2(x, plot.top()), pos2(x + step, plot.bottom())), 0, theme::track().gamma_multiply(0.5));
+            continue;
+        }
+        if c.ms <= 0.0 {
+            continue;
+        }
+        let height = (plot.height() * (c.ms / top).min(1.0)).max(1.0);
+        // Zacięcie ma co najmniej 2 piksele szerokości, żeby nie znikało.
+        let (color, width) = if c.hitch { (theme::warn(), step.max(2.0)) } else { (theme::accent(), step.max(1.0)) };
+        p.rect_filled(Rect::from_min_max(pos2(x, plot.bottom() - height), pos2(x + width, plot.bottom())), 0, color);
+    }
+
+    // Podpowiedź: chwila pomiaru i najdłuższa klatka w odcinku pod kursorem.
+    if let Some(pos) = response.hover_pos().filter(|pos| plot.contains(*pos)) {
+        let i = (((pos.x - plot.left()) / step) as usize).min(n - 1);
+        let c = graph.columns[i];
+        let at = duration(graph.secs * i as f32 / n as f32);
+        let text = if c.ms > 0.0 {
+            let kind = if c.hitch { tr("zacięcie", "hitch") } else { tr("najdłuższa klatka", "longest frame") };
+            format!("{at}  {kind}: {:.1} ms", c.ms)
+        } else if c.gap {
+            format!("{at}  {}", tr("przerwa (ładowanie albo inne okno)", "pause (loading or another window)"))
+        } else {
+            at
+        };
+        p.line_segment([pos2(pos.x, plot.top()), pos2(pos.x, plot.bottom())], Stroke::new(1.0_f32, theme::muted()));
+        response.on_hover_text_at_pointer(text);
+    }
+}
+
 /// Poprzedni pomiar tej samej gry (starszy wpis na liście).
 fn previous<'a>(runs: &'a [Run], index: usize) -> Option<&'a Run> {
     runs[index + 1..].iter().find(|r| r.game == runs[index].game)
@@ -187,6 +255,19 @@ impl Meter {
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
                     .on_hover_text(causes_hint(&live.causes));
             }
+            ui.add_space(6.0);
+            graph_view(ui, &live.graph);
+            ui.add_space(10.0);
+        } else if !self.last_graph().columns.is_empty() {
+            // Po zatrzymaniu: wykres zakończonego pomiaru, do następnego Start.
+            let (name, graph) = (self.last_name().to_owned(), self.last_graph().clone());
+            ui.label(RichText::new(crate::trf!("Czas klatek ostatniego pomiaru: {name}", "Frame times of the last measurement: {name}")).strong())
+                .on_hover_text(tr(
+                    "Jeden słupek to najdłuższa klatka w danym odcinku pomiaru. Zacięcia są wyróżnione kolorem, przerwy (ładowanie, inne okno) wyszarzone. Wykres znika po zamknięciu programu - w historii zostają liczby.",
+                    "One bar is the longest frame in that part of the measurement. Hitches are highlighted, pauses (loading, another window) are greyed out. The chart is gone when the program closes - the history keeps the numbers.",
+                ));
+            ui.add_space(4.0);
+            graph_view(ui, &graph);
             ui.add_space(10.0);
         }
 

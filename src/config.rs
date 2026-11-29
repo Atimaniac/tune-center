@@ -95,6 +95,9 @@ pub struct Config {
     /// W trakcie gry przypisywać ją do rdzeni P (procesory hybrydowe).
     #[serde(default)]
     pub game_p_cores: bool,
+    /// W trakcie gry czujniki są odczytywane co 3 s zamiast co sekundę.
+    #[serde(default = "yes")]
+    pub sensors_slow_in_game: bool,
     /// Kopie przypisań przerwań sprzed przeniesienia dźwięku na inny rdzeń.
     #[serde(default)]
     pub irq_backup: Vec<crate::irq::Backup>,
@@ -179,6 +182,7 @@ impl Default for Config {
             power_plan_idle: String::new(),
             gpu_core_awake: false,
             game_p_cores: false,
+            sensors_slow_in_game: true,
             irq_backup: Vec::new(),
             check_updates: true,
             nv_driver_check: true,

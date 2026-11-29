@@ -242,6 +242,17 @@ fn handle_snapshot(
     s.apply();
 }
 
+/// Działa gra i włączona jest opcja rzadszych odczytów (ustawia to wątek
+/// wykrywający gry).
+pub static SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Odstęp między odczytami czujników: co sekundę, a w trakcie gry co 3 s -
+/// odczyty płyty, pamięci i każdego rdzenia procesora zajmują wtedy trzy razy
+/// mniej czasu. Krzywe wentylatorów reagują odpowiednio wolniej.
+pub fn interval(slow: bool) -> Duration {
+    Duration::from_secs(if slow { 3 } else { 1 })
+}
+
 pub struct Backend {
     inner: Arc<Mutex<Inner>>,
 }
@@ -283,7 +294,15 @@ impl Backend {
                 };
                 handle_snapshot(&thread_inner, snap, &meter, &gpu, &board);
                 ctx.request_repaint();
-                std::thread::sleep(Duration::from_secs(1).saturating_sub(started.elapsed()));
+                // Czekanie w krótkich krokach: zamknięcie programu i koniec
+                // gry nie czekają na pełny, dłuższy odstęp.
+                loop {
+                    let left = interval(SLOW.load(std::sync::atomic::Ordering::Relaxed)).saturating_sub(started.elapsed());
+                    if left.is_zero() || thread_inner.lock().map(|s| s.quitting).unwrap_or(true) {
+                        break;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(250)));
+                }
             });
             // Błąd w odczycie albo sterowaniu: wentylatory wracają do płyty
             // (także przez "zatrutą" blokadę), a interfejs pokazuje błąd

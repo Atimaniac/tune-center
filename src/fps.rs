@@ -67,6 +67,54 @@ pub fn stats(frame_ms: &[f32]) -> Stats {
     }
 }
 
+/// Jeden słupek wykresu czasu klatek.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Column {
+    /// Najdłuższa klatka w tym odcinku czasu (ms); 0 - brak klatek.
+    pub ms: f32,
+    /// W odcinku było zacięcie.
+    pub hitch: bool,
+    /// Odcinek leży w przerwie (ekran ładowania, przełączenie okna).
+    pub gap: bool,
+}
+
+/// Wykres czasu klatek całego pomiaru: czas podzielony na równe odcinki.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Graph {
+    /// Czas od pierwszej do ostatniej klatki w sekundach.
+    pub secs: f32,
+    pub columns: Vec<Column>,
+}
+
+/// Układa czasy klatek (ms, po kolei) na osi czasu z `count` odcinków.
+/// Zacięcia są liczone tym samym progiem co w trakcie pomiaru.
+pub fn graph(frame_ms: &[f32], count: usize) -> Graph {
+    let total: f64 = frame_ms.iter().map(|v| *v as f64).sum();
+    if count == 0 || total <= 0.0 {
+        return Graph::default();
+    }
+    let mut columns = vec![Column::default(); count];
+    let index = |at: f64| ((at / total * count as f64) as usize).min(count - 1);
+    let mut pace = Pace::default();
+    let mut at = 0.0f64;
+    for ms in frame_ms {
+        let (from, to) = (index(at), index(at + *ms as f64));
+        at += *ms as f64;
+        if *ms >= GAP_MS {
+            for c in &mut columns[from..=to] {
+                c.gap = true;
+            }
+            continue;
+        }
+        // Klatka trafia do odcinka, w którym się skończyła.
+        let c = &mut columns[to];
+        c.ms = c.ms.max(*ms);
+        c.hitch |= *ms >= pace.hitch_ms();
+        pace.add(*ms);
+    }
+    Graph { secs: (total / 1000.0) as f32, columns }
+}
+
 /// Skąd pochodzi zdarzenie klatki.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -959,7 +1007,17 @@ pub struct Live {
     pub secs: f32,
     /// Prawdopodobne przyczyny zacięć, od najczęstszej.
     pub causes: Vec<CauseCount>,
+    /// Wykres czasu klatek całego pomiaru.
+    pub graph: Graph,
 }
+
+#[cfg(windows)]
+fn tr_sample() -> String {
+    crate::i18n::tr("przykładowe dane", "sample data").to_owned()
+}
+
+/// Liczba słupków wykresu czasu klatek.
+const GRAPH_COLUMNS: usize = 400;
 
 /// Pomiar klatek: start, stan na żywo, stop z zapisem do historii.
 pub struct Meter {
@@ -1011,6 +1069,33 @@ fn game_pids(games: &[(String, String)]) -> (Vec<u32>, Option<String>) {
 impl Meter {
     pub fn running(&self) -> bool {
         self.trace.is_some()
+    }
+
+    /// Wykres i nazwa programu z ostatniego odczytu (także po zatrzymaniu).
+    pub fn last_graph(&self) -> &Graph {
+        &self.live.graph
+    }
+
+    pub fn last_name(&self) -> &str {
+        &self.live.name
+    }
+
+    /// Przykładowy wykres (argument `--fps-sample`): ok. 3 minuty gry przy
+    /// 250 klatkach/s z kilkoma zacięciami i jednym ekranem ładowania.
+    pub fn sample(&mut self) {
+        let mut frames = Vec::with_capacity(45_000);
+        for i in 0..45_000u32 {
+            // Drobne wahania czasu klatki bez generatora losowego.
+            frames.push(match i {
+                9_000 => 6_000.0,
+                4_200 | 31_500 => 140.0,
+                15_300 | 15_340 | 15_390 => 38.0,
+                22_000 => 16.0,
+                38_800 => 72.0,
+                _ => 3.6 + ((i * 37) % 11) as f32 * 0.12,
+            });
+        }
+        self.live = Live { name: tr_sample(), graph: graph(&frames, GRAPH_COLUMNS), ..Default::default() };
     }
 
     pub fn start(&mut self) {
@@ -1071,6 +1156,7 @@ impl Meter {
                 // Zacięcia liczone progiem zależnym od tempa gry - te same,
                 // którym przypisywane są przyczyny.
                 live.stats.hitches = c.hitch_count(pid);
+                live.graph = graph(c.frames(pid), GRAPH_COLUMNS);
                 let modules = &self.modules;
                 live.causes = c.causes(pid, &|routine| crate::dpc::driver_of(modules, routine));
             }
@@ -1383,6 +1469,37 @@ mod cause_tests {
             c.add(7, Source::Api, t);
         }
         assert_eq!(c.hitch_count(7), 0);
+    }
+
+    #[test]
+    fn graph_columns() {
+        assert_eq!(graph(&[], 10), Graph::default());
+        // 100 klatek po 10 ms, w środku jedna 200 ms i przerwa 2 s: razem 3,2 s.
+        let mut f = vec![10.0f32; 50];
+        f.push(200.0);
+        f.push(2000.0);
+        f.extend([10.0f32; 50]);
+        let g = graph(&f, 32);
+        assert!((g.secs - 3.2).abs() < 0.001);
+        assert_eq!(g.columns.len(), 32);
+        // Odcinek ma 100 ms: zacięcie kończy się w 700. ms, czyli w odcinku 6 albo 7.
+        let hitches: Vec<usize> = g.columns.iter().enumerate().filter(|(_, c)| c.hitch).map(|(i, _)| i).collect();
+        assert_eq!(hitches.len(), 1);
+        assert!((6..=7).contains(&hitches[0]));
+        assert_eq!(g.columns[hitches[0]].ms, 200.0);
+        // Przerwa (700-2700 ms) jest zaznaczona, ale nie jest słupkiem ani zacięciem.
+        assert!(g.columns[10].gap && g.columns[20].gap && g.columns[10].ms == 0.0);
+        assert!(!g.columns[2].gap && g.columns[2].ms == 10.0 && !g.columns[2].hitch);
+        assert_eq!(g.columns[30].ms, 10.0);
+        // Liczba zacięć na wykresie zgadza się z licznikiem pomiaru.
+        let mut c = Collector::new(1.0);
+        let mut t = 0i64;
+        c.add(7, Source::Api, 0);
+        for ms in &f {
+            t += *ms as i64;
+            c.add(7, Source::Api, t);
+        }
+        assert_eq!(c.hitch_count(7), 1);
     }
 
     #[test]
