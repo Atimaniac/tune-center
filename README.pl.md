@@ -186,7 +186,16 @@ nieudokumentowanych. Działa niezależnie od trybu `--demo`.
   i kopią zapasową jak w "Ustawieniach 3D". Zmiany działają od następnego
   uruchomienia gry. Osobna sekcja **Smooth Motion**: generowanie klatek przez
   sterownik w grach bez DLSS Frame Generation (karty RTX 40 i 50) oraz
-  dozwolone API (DirectX 12, DirectX 11, Vulkan).
+  dozwolone API (DirectX 12, DirectX 11, Vulkan). **Wskaźnik DLSS**:
+  przełącznik napisu, który sterownik rysuje w grze (wersja DLSS, preset,
+  rozdzielczość renderowania) - tak widać, czy nadpisania działają. Na dole
+  strony tabela **wersji DLSS, FSR i XeSS w zainstalowanych grach** oraz
+  **podmiana biblioteki** w wybranej grze na inną wersję: z innej gry na tym
+  komputerze albo ze wskazanego pliku. Przyjmowany jest tylko plik o tej
+  samej nazwie z ważnym podpisem NVIDIA, AMD lub Intel; oryginał zostaje obok
+  jako kopia (`.tcbak`) i wraca przyciskiem "Przywróć oryginał". Przy grach z
+  anti-cheatem podmiana wymaga osobnego potwierdzenia ryzyka. Program niczego
+  nie pobiera z sieci.
 - **Ustawienia 3D** - jak "Zarządzaj ustawieniami 3D": V-Sync (także
   adaptacyjna i szybka), maks. klatek przygotowanych, limit FPS, osobny limit
   FPS dla gry w tle (po Alt+Tab), **RTX HDR** (włączenie, jasność szczytowa,
@@ -849,6 +858,34 @@ Ograniczenia: przyspiesza się tylko odczyt z dysku - rozpakowywanie danych
 na procesorze trwa tyle samo, więc na szybkim NVMe zysk jest mały, a
 największy na SATA i HDD. Gry z DirectStorage albo odczytem niebuforowanym
 omijają pamięć podręczną Windows i nie zyskują.
+
+## TUNE - OSD
+
+Własna nakładka z odczytami na ekranie gry. Pokazuje się sama, gdy działa gra
+z listy zainstalowanych gier, i znika po jej zamknięciu. To zwykłe okno
+Windows zawsze na wierzchu, przepuszczające kliknięcia - do gry nic nie jest
+wstrzykiwane. Działa w grach w oknie i w pełnym ekranie bez ramki; w wyłącznym
+pełnym ekranie (starsze gry) nie jest widoczna.
+
+- **Odczyty** (każdy można wyłączyć): FPS, 1% low (z ostatnich kilku minut
+  gry), liczba zacięć od uruchomienia gry, użycie rdzenia GPU, temperatura
+  GPU, zajęta pamięć GPU, temperatura CPU i wersja DLSS z pliku gry. FPS,
+  1% low i zacięcia pochodzą z tego samego pomiaru co strona FPS (wymaga
+  uprawnień administratora); pomiar uruchomiony przez nakładkę nie trafia do
+  historii.
+- **Układ**: kolumna (wiersze w rogu ekranu) albo pasek (jeden wiersz przy
+  krawędzi), cztery rogi ekranu, wielkość tekstu 12-36 px. Strona pokazuje
+  podgląd, a przycisk "Pokaż próbkę na ekranie" wyświetla nakładkę z
+  przykładowymi danymi na 5 sekund.
+- **Skróty klawiszowe** działające w całym systemie, także w grze i przy oknie
+  programu w zasobniku: pokaż / ukryj nakładkę oraz wskaźnik DLSS sterownika
+  NVIDIA. Litera lub cyfra wymaga Ctrl albo Alt; bez modyfikatora można użyć
+  F1-F12, Insert, Delete, Home, End, Page Up, Page Down. Gdy skrót zajął inny
+  program, strona to pokazuje.
+- **Wskaźnik DLSS sterownika** (wersja faktycznie działającego DLSS, preset,
+  rozdzielczość renderowania) rysuje sam sterownik. Zmiana wymaga uprawnień
+  administratora; gra może odczytywać to ustawienie tylko przy uruchomieniu -
+  wtedy zmiana jest widoczna po ponownym uruchomieniu gry.
 
 ## TUNE - Power plan
 

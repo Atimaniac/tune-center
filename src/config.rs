@@ -98,6 +98,9 @@ pub struct Config {
     /// W trakcie gry czujniki są odczytywane co 3 s zamiast co sekundę.
     #[serde(default = "yes")]
     pub sensors_slow_in_game: bool,
+    /// OSD: nakładka w grze i skróty klawiszowe.
+    #[serde(default)]
+    pub osd: crate::osd::Settings,
     /// Kopie przypisań przerwań sprzed przeniesienia dźwięku na inny rdzeń.
     #[serde(default)]
     pub irq_backup: Vec<crate::irq::Backup>,
@@ -183,6 +186,7 @@ impl Default for Config {
             gpu_core_awake: false,
             game_p_cores: false,
             sensors_slow_in_game: true,
+            osd: Default::default(),
             irq_backup: Vec::new(),
             check_updates: true,
             nv_driver_check: true,

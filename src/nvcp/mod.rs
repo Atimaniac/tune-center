@@ -23,6 +23,7 @@ pub mod catalog;
 pub mod display;
 pub mod drs;
 pub mod installed;
+pub mod upscalers;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -112,6 +113,8 @@ pub struct NvcpTab {
     /// Zainstalowane gry (wczytywane w tle) i ich profile sterownika.
     installed: installed::Loader,
     suggest: Option<Vec<installed::Suggestion>>,
+    /// Wskaźnik DLSS i wersje bibliotek skalowania w grach.
+    upscalers: upscalers::Panel,
     filter: String,
     /// Odczyty ustawień bieżącego profilu (klucz: identyfikator).
     values: HashMap<u32, Option<drs::Read>>,
@@ -179,6 +182,7 @@ impl NvcpTab {
             profiles: None,
             installed: installed::Loader::default(),
             suggest: None,
+            upscalers: Default::default(),
             filter: String::new(),
             values: HashMap::new(),
             defaults: HashMap::new(),
@@ -522,6 +526,7 @@ impl NvcpTab {
         );
         ui.add_space(6.0);
         if !self.scope_ui(ui, api) {
+            self.upscalers.ui(ui, true);
             return;
         }
         self.sections_ui(ui, api, catalog::DLSS_ITEMS, &catalog::Section::DLSS);
@@ -553,6 +558,7 @@ impl NvcpTab {
                 }
             }
         });
+        self.upscalers.ui(ui, true);
     }
 
     /// Sekcje z pozycjami katalogu dla bieżącego profilu.

@@ -53,6 +53,7 @@ mod fastload_trace;
 mod fastload_ui;
 mod fps;
 mod fps_ui;
+mod osd;
 mod whea;
 mod hw;
 mod hw_names;
@@ -370,6 +371,7 @@ struct App {
     /// Zakładka TUNE: pomiar klatek gry i historia pomiarów.
     fps: fps::Meter,
     whea: whea::Panel,
+    osd: osd::Osd,
     /// Zakładka BENCH (test wydajności i stress test).
     bench: bench_tab::BenchTab,
     /// Temperatura procesora z kafelków SENSORS (co sekundę).
@@ -497,6 +499,7 @@ impl App {
 
         let plan_settings = plan_settings(&fans.config, demo);
         let auto_load = fans.config.fast_load_auto.clone();
+        let osd_settings = fans.config.osd;
         let mut app = Self {
             tab: Tab::Nvidia,
             gpu: GpuTab::new(demo),
@@ -538,6 +541,10 @@ impl App {
             dpc: dpc::Dpc::new(),
             fps: fps::Meter::default(),
             whea: whea::Panel::default(),
+            osd: {
+                let ctx = cc.egui_ctx.clone();
+                osd::Osd::start(if demo { None } else { Some(osd_settings) }, move || ctx.request_repaint())
+            },
             power_plan: {
                 let ctx = cc.egui_ctx.clone();
                 power_plan::PowerPlan::start(plan_settings, demo, move || ctx.request_repaint())
@@ -658,6 +665,7 @@ impl App {
                 "fastload" => 2,
                 "powerplan" => 3,
                 "fps" => 4,
+                "osd" => 5,
                 _ => 0,
             };
             self.gpu.open_page(&page);
@@ -1228,6 +1236,19 @@ impl eframe::App for App {
         if let Ok(mut slot) = self.gpu_power.lock() {
             *slot = self.gpu.power().map(|p| (now, p));
         }
+        // OSD: nakładka w grze (odświeżana najwyżej dwa razy na sekundę).
+        {
+            let m = self.gpu.monitor();
+            let sensors = osd::Sensors {
+                gpu_usage: m.usage_pct,
+                gpu_temp: m.details.core_precise_c.or(m.temp_c.map(|t| t as f32)),
+                gpu_mem_mb: m.details.mem_used_mb,
+                cpu_temp: self.cpu_temp,
+            };
+            if self.osd.tick(&mut self.fans.config.osd, &mut self.fps, sensors, self.elevated) {
+                self.fans.config.save();
+            }
+        }
         // Bez procesu czujników licznik energii prowadzi sam interfejs,
         // z samego odczytu karty graficznej.
         if self.bridge.is_err() && now.duration_since(self.meter_tick) >= Duration::from_secs(1) {
@@ -1725,6 +1746,7 @@ impl eframe::App for App {
                             (4, Icon::Bench, "FPS"),
                             (2, Icon::Memory, "Fast Load (32GB RAM+)"),
                             (3, Icon::Power, "Power plan"),
+                            (5, Icon::Monitor, "OSD"),
                         ] {
                             if theme::sub_tab_icon(ui, Some(icon), label, self.tune_page == page).clicked() {
                                 self.tune_page = page;
@@ -1759,6 +1781,13 @@ impl eframe::App for App {
                                 setup.push(crate::i18n::tr("rdzeń karty", "GPU core awake"));
                             }
                             self.fps.ui(ui, self.elevated, &setup.join(", "));
+                        }
+                        5 => {
+                            let nvidia = !matches!(shaders::vendor(), Some(shaders::Vendor::Amd) | Some(shaders::Vendor::Intel));
+                            let c = &mut self.fans.config;
+                            if self.osd.ui(ui, &mut c.osd, nvidia, self.elevated) {
+                                c.save();
+                            }
                         }
                         3 => {
                             let c = &mut self.fans.config;

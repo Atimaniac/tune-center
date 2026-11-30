@@ -1016,6 +1016,17 @@ fn tr_sample() -> String {
     crate::i18n::tr("przykładowe dane", "sample data").to_owned()
 }
 
+/// Odczyt dla OSD.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Brief {
+    pub fps: f32,
+    pub low1: f32,
+    pub hitches: u32,
+}
+
+/// Z tylu ostatnich klatek liczony jest 1% low w OSD (kilka minut gry).
+pub const BRIEF_FRAMES: usize = 20_000;
+
 /// Liczba słupków wykresu czasu klatek.
 const GRAPH_COLUMNS: usize = 400;
 
@@ -1162,6 +1173,24 @@ impl Meter {
             }
         }
         self.live = live;
+    }
+
+    /// Kończy pomiar bez zapisu w historii (pomiar uruchomiony dla OSD).
+    pub fn cancel(&mut self) {
+        self.trace = None;
+        self.started = None;
+    }
+
+    /// Krótki odczyt dla OSD: FPS z ostatniej sekundy, 1% low z ostatnich
+    /// `BRIEF_FRAMES` klatek i liczba zacięć od startu pomiaru. Mierzony jest
+    /// proces z `pids`, który wyświetlił najwięcej klatek.
+    pub fn brief(&self, pids: &[u32]) -> Option<Brief> {
+        let trace = self.trace.as_ref()?;
+        let c = trace.collector.lock().ok()?;
+        let pid = c.counts().into_iter().filter(|(pid, n)| *n > 0 && pids.contains(pid)).max_by_key(|(_, n)| *n).map(|(pid, _)| pid)?;
+        let frames = c.frames(pid);
+        let tail = &frames[frames.len().saturating_sub(BRIEF_FRAMES)..];
+        Some(Brief { fps: c.recent_fps(pid, 1000.0), low1: stats(tail).low1, hitches: c.hitch_count(pid) })
     }
 
     /// Kończy pomiar i zapisuje go w historii (gdy zebrano klatki).

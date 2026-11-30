@@ -1,6 +1,6 @@
 [package]
 name = "tunecenter"
-version = "0.47.0"
+version = "0.48.0"
 edition = "2021"
 authors = ["Atimaniac"]
 license = "GPL-3.0-or-later"
@@ -33,6 +33,10 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
