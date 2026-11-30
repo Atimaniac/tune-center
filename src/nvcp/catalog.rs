@@ -811,6 +811,60 @@ pub const DLSS_ITEMS: &[Item] = &[
     },
 ];
 
+/// Czy karta o tej nazwie to RTX serii 20 lub 30 (albo ich odpowiednik do
+/// pracy: Quadro RTX, RTX A2000-A6000). Sterownik nie wykonuje na nich DLSS
+/// Frame Generation - wymaga ono serii 40 lub nowszej.
+pub fn no_frame_generation(gpu: &str) -> bool {
+    let n = gpu.to_ascii_lowercase();
+    // "RTX 2000 Ada" itp. to seria 40 mimo numeru.
+    if n.contains(" ada") {
+        return false;
+    }
+    if n.contains("quadro rtx") {
+        return true;
+    }
+    let Some(at) = n.find("rtx ") else { return false };
+    let model = n[at + 4..].split_whitespace().next().unwrap_or("");
+    if let Some(rest) = model.strip_prefix('a') {
+        return rest.len() == 4 && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    let digits: String = model.chars().take_while(|c| c.is_ascii_digit()).collect();
+    matches!(digits.parse::<u32>(), Ok(2000..=3999))
+}
+
+#[cfg(test)]
+mod frame_generation_tests {
+    use super::no_frame_generation;
+
+    #[test]
+    fn rtx_20_and_30_have_no_frame_generation() {
+        for name in [
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce RTX 2080 SUPER",
+            "NVIDIA GeForce RTX 3070 Ti Laptop GPU",
+            "NVIDIA GeForce RTX 3090",
+            "NVIDIA GeForce RTX 3050",
+            "NVIDIA Quadro RTX 5000",
+            "NVIDIA RTX A4000",
+        ] {
+            assert!(no_frame_generation(name), "{name}");
+        }
+        for name in [
+            "NVIDIA GeForce RTX 4060",
+            "NVIDIA GeForce RTX 4090 Laptop GPU",
+            "NVIDIA GeForce RTX 5070",
+            "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+            "NVIDIA RTX 2000 Ada Generation",
+            "NVIDIA RTX 4000 Ada Generation",
+            "NVIDIA GeForce GTX 1660 Ti",
+            "AMD Radeon RX 7800 XT",
+            "",
+        ] {
+            assert!(!no_frame_generation(name), "{name}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

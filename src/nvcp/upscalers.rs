@@ -76,6 +76,8 @@ pub struct Lib {
     /// Wersja z zasobów pliku; `None`, gdy plik jej nie podaje.
     pub version: Option<[u16; 4]>,
     pub path: String,
+    /// Plik włożony przez program (obok leży kopia oryginału).
+    pub replaced: bool,
 }
 
 /// Gra i jej biblioteki.
@@ -135,7 +137,7 @@ pub fn scan(dir: &Path) -> Vec<Lib> {
                     }
                 } else if let Some(kind) = kind(&name) {
                     let path = e.path();
-                    out.push(Lib { kind, version: sys::version(&path), path: path.to_string_lossy().into_owned() });
+                    out.push(Lib { kind, version: sys::version(&path), replaced: replaced(&path), path: path.to_string_lossy().into_owned() });
                 }
             }
         }
@@ -237,15 +239,26 @@ pub fn backup_path(target: &Path) -> PathBuf {
 /// Wydawca, którego podpis musi mieć plik danego rodzaju.
 pub fn publisher(kind: Kind) -> &'static str {
     match kind {
-        Kind::Dlss | Kind::DlssFg | Kind::DlssRr => "NVIDIA",
+        Kind::Dlss | Kind::DlssFg | Kind::DlssRr => "NVIDIA Corporation",
         Kind::Fsr | Kind::FsrLoader => "Advanced Micro Devices",
-        Kind::Xess | Kind::XessFg => "Intel",
+        Kind::Xess | Kind::XessFg => "Intel Corporation",
+    }
+}
+
+/// Czy nazwa z podpisu to dokładnie oczekiwany wydawca (z dopuszczalną
+/// końcówką formy prawnej, np. ", Inc."). Samo wystąpienie słowa w nazwie
+/// nie wystarcza - przeszłaby każda firma o podobnej nazwie.
+pub fn publisher_matches(name: &str, kind: Kind) -> bool {
+    let (n, wanted) = (name.trim().to_ascii_lowercase(), publisher(kind).to_ascii_lowercase());
+    match n.strip_prefix(&wanted) {
+        Some(rest) => rest.is_empty() || rest.starts_with(',') || rest.starts_with(" inc"),
+        None => false,
     }
 }
 
 /// Sprawdza plik zastępczy: ta sama nazwa co biblioteka gry i ważny podpis
-/// właściwego wydawcy (`signer` zwraca nazwę z podpisu pliku).
-pub fn check(target: &Path, source: &Path, signer: &dyn Fn(&Path) -> Result<String, String>) -> Result<(), String> {
+/// właściwego wydawcy na pliku `signed` (`signer` zwraca nazwę z podpisu).
+pub fn check(target: &Path, source: &Path, signed: &Path, signer: &dyn Fn(&Path) -> Result<String, String>) -> Result<(), String> {
     let (t, s) = (target.file_name().unwrap_or_default().to_string_lossy(), source.file_name().unwrap_or_default().to_string_lossy());
     if !t.eq_ignore_ascii_case(&s) {
         return Err(crate::trf!("plik musi nazywać się {t}, a nie {s}", "the file must be named {t}, not {s}"));
@@ -253,9 +266,9 @@ pub fn check(target: &Path, source: &Path, signer: &dyn Fn(&Path) -> Result<Stri
     let Some(kind) = kind(&t) else {
         return Err(tr("to nie jest biblioteka skalowania", "this is not an upscaler library").to_owned());
     };
-    let name = signer(source)?;
-    let wanted = publisher(kind);
-    if !name.to_ascii_lowercase().contains(&wanted.to_ascii_lowercase()) {
+    let name = signer(signed)?;
+    if !publisher_matches(&name, kind) {
+        let wanted = publisher(kind);
         return Err(crate::trf!(
             "plik podpisał \"{name}\", a nie {wanted} - nie podmieniam",
             "the file is signed by \"{name}\", not {wanted} - not replacing"
@@ -264,36 +277,93 @@ pub fn check(target: &Path, source: &Path, signer: &dyn Fn(&Path) -> Result<Stri
     Ok(())
 }
 
+/// Ścieżka obok biblioteki z dopisaną końcówką.
+fn beside(target: &Path, suffix: &str) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    target.with_file_name(name)
+}
+
+/// Znacznik podmiany: rozmiar pliku, który program włożył do gry.
+fn marker_path(target: &Path) -> PathBuf {
+    beside(target, ".tcbak.len")
+}
+
+/// Czy biblioteka gry to plik włożony przez program i jest do niej kopia
+/// oryginału. Po aktualizacji gry plik ma inny rozmiar niż zapisany w
+/// znaczniku - wtedy kopia jest nieaktualna.
+pub fn replaced(target: &Path) -> bool {
+    let size = std::fs::read_to_string(marker_path(target)).ok().and_then(|t| t.trim().parse::<u64>().ok());
+    backup_path(target).exists() && size.is_some() && size == std::fs::metadata(target).ok().map(|m| m.len())
+}
+
+/// Usuwa kopię i znacznik (nieaktualne albo po przywróceniu).
+fn forget(target: &Path) {
+    let _ = std::fs::remove_file(backup_path(target));
+    let _ = std::fs::remove_file(marker_path(target));
+}
+
 /// Podmienia bibliotekę gry plikiem `source`. Oryginał zostaje w kopii obok
 /// (tylko przy pierwszej podmianie, więc kopia to zawsze plik od gry).
 pub fn swap(target: &Path, source: &Path, signer: &dyn Fn(&Path) -> Result<String, String>) -> Result<(), String> {
-    check(target, source, signer)?;
     let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
-    let backup = backup_path(target);
-    if !backup.exists() {
-        std::fs::copy(target, &backup).map_err(|e| io(tr("kopia oryginału", "backing up the original"), e))?;
-    }
-    // Najpierw pełna kopia pod inną nazwą, potem zamiana jednym krokiem:
-    // przerwane kopiowanie nie zostawi gry z uciętym plikiem.
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(".tcnew");
-    let fresh = target.with_file_name(name);
-    let done = std::fs::copy(source, &fresh).and_then(|_| std::fs::rename(&fresh, target));
-    if let Err(e) = done {
+    // Najpierw pełna kopia pod inną nazwą, sprawdzenie podpisu właśnie tej
+    // kopii, potem zamiana jednym krokiem: przerwane kopiowanie nie zostawi
+    // gry z uciętym plikiem, a plik nie zmieni się między sprawdzeniem a
+    // użyciem.
+    let fresh = beside(target, ".tcnew");
+    let prepared = std::fs::copy(source, &fresh)
+        .map_err(|e| io(tr("kopiowanie nowej wersji", "copying the new version"), e))
+        .and_then(|_| check(target, source, &fresh, signer));
+    if let Err(e) = prepared {
         let _ = std::fs::remove_file(&fresh);
+        return Err(e);
+    }
+    // Kopia po wcześniejszej podmianie zostaje; nieaktualna (gra została
+    // zaktualizowana) albo niepełna jest zastępowana bieżącym plikiem gry.
+    let had_backup = replaced(target);
+    if !had_backup {
+        forget(target);
+        let part = beside(target, ".tcbak.tmp");
+        let saved = std::fs::copy(target, &part).and_then(|_| std::fs::rename(&part, backup_path(target)));
+        if let Err(e) = saved {
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&fresh);
+            return Err(io(tr("kopia oryginału", "backing up the original"), e));
+        }
+    }
+    let size = std::fs::metadata(&fresh).map(|m| m.len()).unwrap_or(0);
+    if let Err(e) = std::fs::rename(&fresh, target) {
+        let _ = std::fs::remove_file(&fresh);
+        if !had_backup {
+            // Plik gry nietknięty - świeża kopia nie może udawać podmiany.
+            forget(target);
+        }
         return Err(io(tr("podmiana (gra musi być zamknięta)", "replacing (the game must be closed)"), e));
     }
+    let _ = std::fs::write(marker_path(target), size.to_string());
     Ok(())
 }
 
 /// Przywraca oryginalną bibliotekę z kopii.
 pub fn restore(target: &Path) -> Result<(), String> {
-    let backup = backup_path(target);
-    if !backup.exists() {
+    if !backup_path(target).exists() {
         return Err(tr("nie ma kopii oryginału", "there is no backup of the original").to_owned());
     }
-    std::fs::rename(&backup, target)
-        .map_err(|e| format!("{}: {e}", tr("przywracanie (gra musi być zamknięta)", "restoring (the game must be closed)")))
+    if !replaced(target) {
+        // Gra podmieniła plik sama (aktualizacja): stara kopia cofnęłaby ją
+        // do wersji sprzed aktualizacji.
+        forget(target);
+        return Err(tr(
+            "gra została zaktualizowana od czasu podmiany - plik jest już od gry, stara kopia usunięta",
+            "the game was updated since the replacement - the file is already the game's own, old backup removed",
+        )
+        .to_owned());
+    }
+    std::fs::rename(backup_path(target), target)
+        .map_err(|e| format!("{}: {e}", tr("przywracanie (gra musi być zamknięta)", "restoring (the game must be closed)")))?;
+    let _ = std::fs::remove_file(marker_path(target));
+    Ok(())
 }
 
 /// Nazwa wydawcy z ważnego podpisu cyfrowego pliku.
@@ -324,14 +394,17 @@ pub mod indicator {
 /// Panel na stronie DLSS: wskaźnik i tabela wersji.
 #[derive(Default)]
 pub struct Panel {
-    rows: Arc<Mutex<Option<Vec<Row>>>>,
+    rows: Arc<Mutex<Option<Arc<Vec<Row>>>>>,
+    /// Wersje zastępcze dla bibliotek wybranej gry, liczone raz na wynik
+    /// przeglądania (klucz: adres listy gier i nazwa gry).
+    offers: Option<(usize, String, Vec<Vec<Candidate>>)>,
     scanning: bool,
     indicator: Option<Option<u32>>,
     error: Option<String>,
     /// Gra wybrana do podmiany bibliotek.
     open: Option<String>,
     /// Wybrana wersja zastępcza (klucz: ścieżka biblioteki gry).
-    pick: std::collections::HashMap<String, usize>,
+    pick: std::collections::HashMap<String, [u16; 4]>,
     /// Gry z anti-cheatem, dla których użytkownik przyjął ryzyko.
     risk: std::collections::HashSet<String>,
     message: Option<(String, bool)>,
@@ -348,7 +421,7 @@ impl Panel {
         crate::spawn("upscaler-scan", move || {
             let rows = scan_all();
             if let Ok(mut s) = slot.lock() {
-                *s = Some(rows);
+                *s = Some(Arc::new(rows));
             }
             ctx.request_repaint();
         });
@@ -417,7 +490,7 @@ impl Panel {
                     ui.label(RichText::new(k.title()).color(muted())).on_hover_text(k.hint());
                 }
                 ui.end_row();
-                for row in &rows {
+                for row in rows.iter() {
                     ui.label(&row.game);
                     for k in &kinds {
                         let text = cell(&row.libs, *k);
@@ -436,7 +509,7 @@ impl Panel {
                 ui.label(tr("Podmiana bibliotek w grze:", "Replace libraries in game:"));
                 let current = self.open.clone().unwrap_or_else(|| tr("wybierz grę", "choose a game").to_owned());
                 egui::ComboBox::from_id_salt("upscaler_game").selected_text(current).show_ui(ui, |ui| {
-                    for row in &rows {
+                    for row in rows.iter() {
                         if ui.selectable_label(self.open.as_deref() == Some(row.game.as_str()), &row.game).clicked() {
                             self.open = Some(row.game.clone());
                             self.message = None;
@@ -476,9 +549,16 @@ impl Panel {
                 allowed = accepted;
             }
             let mut act: Option<(String, Option<String>)> = None;
+            // Wersje zastępcze liczone raz na wynik przeglądania i wybraną grę.
+            let key = (Arc::as_ptr(&rows) as usize, row.game.clone());
+            if self.offers.as_ref().is_none_or(|(at, game, _)| (*at, game) != (key.0, &key.1)) {
+                let lists = row.libs.iter().map(|l| candidates(&rows, l)).collect();
+                self.offers = Some((key.0, key.1, lists));
+            }
+            let offers = self.offers.as_ref().map(|o| o.2.clone()).unwrap_or_default();
             egui::Grid::new("upscaler_swap").num_columns(4).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
-                for lib in row.libs.iter().filter(|l| l.kind != Kind::FsrLoader) {
-                    let backed = backup_path(Path::new(&lib.path)).exists();
+                for (lib, list) in row.libs.iter().zip(&offers).filter(|(l, _)| l.kind != Kind::FsrLoader) {
+                    let backed = lib.replaced;
                     ui.label(lib.kind.title()).on_hover_text(&lib.path);
                     let version = lib.version.map(text).unwrap_or_else(|| tr("bez wersji", "no version").to_owned());
                     if backed {
@@ -486,16 +566,17 @@ impl Panel {
                     } else {
                         ui.label(version);
                     }
-                    let list = candidates(&rows, lib);
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(allowed, |ui| {
                             if !list.is_empty() {
-                                let chosen = self.pick.get(&lib.path).copied().unwrap_or(0).min(list.len() - 1);
+                                // Wybór pamiętany jako wersja: po ponownym
+                                // przejrzeniu lista może mieć inną kolejność.
+                                let chosen = self.pick.get(&lib.path).and_then(|v| list.iter().position(|c| c.version == *v)).unwrap_or(0);
                                 let label = |c: &Candidate| format!("{} ({})", text(c.version), c.game);
                                 egui::ComboBox::from_id_salt(("upscaler_pick", &lib.path)).selected_text(label(&list[chosen])).show_ui(ui, |ui| {
                                     for (i, c) in list.iter().enumerate() {
                                         if ui.selectable_label(i == chosen, label(c)).clicked() {
-                                            self.pick.insert(lib.path.clone(), i);
+                                            self.pick.insert(lib.path.clone(), c.version);
                                         }
                                     }
                                 });
@@ -584,7 +665,7 @@ mod sys {
         use windows::Win32::Security::WinTrust::{
             WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
-            WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+            WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
         };
         let name = HSTRING::from(path.to_string_lossy().as_ref());
         let mut file = WINTRUST_FILE_INFO {
@@ -597,6 +678,9 @@ mod sys {
             cbStruct: size_of::<WINTRUST_DATA>() as u32,
             dwUIChoice: WTD_UI_NONE,
             fdwRevocationChecks: WTD_REVOKE_NONE,
+            // Bez pobierania czegokolwiek z sieci: sprawdzenie nie zawiesi
+            // okna, gdy komputer jest offline.
+            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
             dwUnionChoice: WTD_CHOICE_FILE,
             Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
             dwStateAction: WTD_STATEACTION_VERIFY,
@@ -723,7 +807,7 @@ mod tests {
 
     #[test]
     fn cells() {
-        let lib = |kind, version| Lib { kind, version, path: String::new() };
+        let lib = |kind, version| Lib { kind, version, path: String::new(), replaced: false };
         let libs = [
             lib(Kind::Dlss, Some([3, 5, 0, 0])),
             lib(Kind::Dlss, Some([310, 1, 0, 0])),
@@ -778,7 +862,7 @@ mod tests {
 
     #[test]
     fn candidate_list() {
-        let lib = |path: &str, v: [u16; 4]| Lib { kind: Kind::Dlss, version: Some(v), path: path.into() };
+        let lib = |path: &str, v: [u16; 4]| Lib { kind: Kind::Dlss, version: Some(v), path: path.into(), replaced: false };
         let rows = [
             Row { game: "A".into(), anticheat: None, libs: vec![lib("D:/a/nvngx_dlss.dll", [3, 5, 0, 0])] },
             Row {
@@ -791,6 +875,63 @@ mod tests {
         // Ten sam plik, inne wersje, od najnowszej, każda raz; inny plik pominięty.
         let found = candidates(&rows, &rows[0].libs[0]);
         assert_eq!(found.iter().map(|c| (c.version[0], c.game.as_str())).collect::<Vec<_>>(), vec![(310, "B"), (2, "C")]);
+    }
+
+    #[test]
+    fn publishers() {
+        assert!(publisher_matches("NVIDIA Corporation", Kind::Dlss));
+        assert!(publisher_matches("Nvidia Corporation", Kind::DlssFg));
+        assert!(publisher_matches("Advanced Micro Devices", Kind::Fsr));
+        assert!(publisher_matches("Advanced Micro Devices, Inc.", Kind::Fsr));
+        assert!(publisher_matches("Intel Corporation", Kind::Xess));
+        // Podobna nazwa innej firmy i zły wydawca dla rodzaju pliku.
+        assert!(!publisher_matches("Intelligent Systems Ltd", Kind::Xess));
+        assert!(!publisher_matches("NVIDIA Corporation Fan Club", Kind::Dlss));
+        assert!(!publisher_matches("Not NVIDIA Corporation", Kind::Dlss));
+        assert!(!publisher_matches("Intel Corporation", Kind::Dlss));
+        assert!(!publisher_matches("", Kind::Fsr));
+    }
+
+    #[test]
+    fn stale_and_failed_backups() {
+        let dir = std::env::temp_dir().join(format!("tc-upscaler-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("game")).unwrap();
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        let target = dir.join("game").join("nvngx_dlss.dll");
+        let source = dir.join("new").join("nvngx_dlss.dll");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::write(&source, b"new one").unwrap();
+        let nvidia = |_: &Path| Ok("NVIDIA Corporation".to_owned());
+
+        // Ucięta kopia po przerwanej wcześniejszej próbie (bez znacznika) nie
+        // jest brana za oryginał: powstaje nowa, pełna.
+        std::fs::write(backup_path(&target), b"ori").unwrap();
+        assert!(!replaced(&target));
+        swap(&target, &source, &nvidia).unwrap();
+        assert_eq!(std::fs::read(backup_path(&target)).unwrap(), b"original");
+        assert!(replaced(&target));
+
+        // Aktualizacja gry podmienia plik: kopia jest nieaktualna, przywrócenie
+        // nie cofa gry do starej wersji i sprząta po sobie.
+        std::fs::write(&target, b"updated by the store").unwrap();
+        assert!(!replaced(&target));
+        assert!(restore(&target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated by the store");
+        assert_eq!(std::fs::read_dir(dir.join("game")).unwrap().count(), 1);
+
+        // Kolejna podmiana zachowuje jako oryginał plik po aktualizacji.
+        swap(&target, &source, &nvidia).unwrap();
+        assert_eq!(std::fs::read(backup_path(&target)).unwrap(), b"updated by the store");
+        restore(&target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated by the store");
+        assert_eq!(std::fs::read_dir(dir.join("game")).unwrap().count(), 1);
+
+        // Odrzucony plik nie zostawia kopii ani plików tymczasowych.
+        let other = |_: &Path| Ok("Someone Else".to_owned());
+        assert!(swap(&target, &source, &other).is_err());
+        assert_eq!(std::fs::read_dir(dir.join("game")).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -823,7 +964,9 @@ mod tests {
         swap(&target, &dir.join("newer").join("NVNGX_DLSS.dll"), &nvidia).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"newer");
         assert_eq!(std::fs::read(backup_path(&target)).unwrap(), b"original");
-        assert_eq!(std::fs::read_dir(dir.join("game")).unwrap().count(), 2);
+        // Biblioteka, kopia oryginału i znacznik - bez plików tymczasowych.
+        assert_eq!(std::fs::read_dir(dir.join("game")).unwrap().count(), 3);
+        assert!(replaced(&target));
 
         restore(&target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"original");

@@ -181,7 +181,9 @@ nieudokumentowanych. Działa niezależnie od trybu `--demo`.
   po DLAA, własna skala renderowania 33-100%), Ray Reconstruction (to samo),
   Frame Generation (nadpisanie, model, tryb - także dynamiczny, mnożnik
   generowanych klatek, docelowy FPS) oraz DLAA, "Wydajność = Ultra
-  wydajność" i nadpisanie w grach ze Streamline. Wszystkie ustawienia są w
+  wydajność" i nadpisanie w grach ze Streamline. Na kartach RTX serii 20 i 30
+  sekcja Frame Generation pokazuje uwagę, że sterownik wykonuje je dopiero
+  od serii RTX 40. Wszystkie ustawienia są w
   publicznym `NvApiDriverSettings.h` (SDK R620); zapis z weryfikacją odczytem
   i kopią zapasową jak w "Ustawieniach 3D". Zmiany działają od następnego
   uruchomienia gry. Osobna sekcja **Smooth Motion**: generowanie klatek przez
@@ -692,7 +694,7 @@ pamięci, zbyt dużego obniżenia napięcia albo słabego połączenia karty. Pr
 tylko czyta dziennik; nie wymaga administratora i niczego nie zmienia.
 
 
-## TUNE - DPC (analizator)
+## TUNE - Stutter (analizator DPC)
 
 Druga strona zakładki TUNE: prosty odpowiednik LatencyMon bez własnego
 sterownika. Mierzy, jak długo sterowniki blokują procesor w procedurach DPC
@@ -719,7 +721,7 @@ razu po starcie.
 
 ### Rdzenie przerwań: karta graficzna i dźwięk
 
-Karta na stronie DPC pokazuje, który rdzeń procesora obsługuje kartę graficzną
+Karta na stronie Stutter pokazuje, który rdzeń procesora obsługuje kartę graficzną
 (zmierzony 2-sekundowym śledzeniem, z uprawnieniami administratora; bez nich
 odczyt z rejestru) i który obsługuje każde urządzenie dźwiękowe. Dla dźwięku
 przez USB liczy się kontroler USB, do którego podłączony jest DAC lub
@@ -865,7 +867,8 @@ Własna nakładka z odczytami na ekranie gry. Pokazuje się sama, gdy działa gr
 z listy zainstalowanych gier, i znika po jej zamknięciu. To zwykłe okno
 Windows zawsze na wierzchu, przepuszczające kliknięcia - do gry nic nie jest
 wstrzykiwane. Działa w grach w oknie i w pełnym ekranie bez ramki; w wyłącznym
-pełnym ekranie (starsze gry) nie jest widoczna.
+pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
+(Alt+Tab) nakładka znika i wraca razem z grą.
 
 - **Odczyty** (każdy można wyłączyć): FPS, 1% low (z ostatnich kilku minut
   gry), liczba zacięć od uruchomienia gry, użycie rdzenia GPU, temperatura

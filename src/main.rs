@@ -661,7 +661,7 @@ impl App {
         if let Some(page) = value("--page") {
             self.nvcp.open_page(&page);
             self.tune_page = match page.as_str() {
-                "dpc" => 1,
+                "dpc" | "stutter" => 1,
                 "fastload" => 2,
                 "powerplan" => 3,
                 "fps" => 4,
@@ -1742,7 +1742,7 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         for (page, icon, label) in [
                             (0u8, Icon::Options, "System"),
-                            (1, Icon::Gauge, "DPC"),
+                            (1, Icon::Gauge, "Stutter"),
                             (4, Icon::Bench, "FPS"),
                             (2, Icon::Memory, "Fast Load (32GB RAM+)"),
                             (3, Icon::Power, "Power plan"),
@@ -1816,8 +1816,8 @@ impl eframe::App for App {
                                         "While a game runs, keep the processor core that serves the graphics card awake",
                                     );
                                     let hover = crate::i18n::tr(
-                                        "Sterownik karty graficznej wykonuje swoje procedury DPC na jednym rdzeniu procesora. Gdy ten rdzeń zasypia między przerwaniami, po wybudzeniu działa wolniej i te same procedury trwają kilka razy dłużej. Po uruchomieniu gry program sprawdza, który to rdzeń (2 s, wymaga administratora), i uruchamia na nim pustą pętlę o najniższym priorytecie, dopóki gra działa. Gra i inne programy mają przed nią pierwszeństwo. Koszt: ten jeden rdzeń pokazuje 100 % użycia i pobiera więcej energii. W pomiarach na i7-13850HX z RTX 5070 najdłuższe DPC sterownika pod obciążeniem spadło z 229-280 µs do 113-144 µs. Sprawdź u siebie na stronie DPC.",
-                                        "The graphics driver runs its DPC routines on one processor core. When that core sleeps between interrupts, it runs slower after waking and the same routines take several times longer. When a game starts, the program finds that core (2 s, needs administrator rights) and runs an empty loop on it at the lowest priority while the game runs. The game and other programs take precedence over it. Cost: that one core shows 100 % usage and draws more power. Measured on an i7-13850HX with an RTX 5070, the driver's longest DPC under load fell from 229-280 µs to 113-144 µs. Check on your PC on the DPC page.",
+                                        "Sterownik karty graficznej wykonuje swoje procedury DPC na jednym rdzeniu procesora. Gdy ten rdzeń zasypia między przerwaniami, po wybudzeniu działa wolniej i te same procedury trwają kilka razy dłużej. Po uruchomieniu gry program sprawdza, który to rdzeń (2 s, wymaga administratora), i uruchamia na nim pustą pętlę o najniższym priorytecie, dopóki gra działa. Gra i inne programy mają przed nią pierwszeństwo. Koszt: ten jeden rdzeń pokazuje 100 % użycia i pobiera więcej energii. W pomiarach na i7-13850HX z RTX 5070 najdłuższe DPC sterownika pod obciążeniem spadło z 229-280 µs do 113-144 µs. Sprawdź u siebie na stronie Stutter.",
+                                        "The graphics driver runs its DPC routines on one processor core. When that core sleeps between interrupts, it runs slower after waking and the same routines take several times longer. When a game starts, the program finds that core (2 s, needs administrator rights) and runs an empty loop on it at the lowest priority while the game runs. The game and other programs take precedence over it. Cost: that one core shows 100 % usage and draws more power. Measured on an i7-13850HX with an RTX 5070, the driver's longest DPC under load fell from 229-280 µs to 113-144 µs. Check on your PC on the Stutter page.",
                                     );
                                     if ui.checkbox(&mut c.gpu_core_awake, label).on_hover_text(hover).changed() {
                                         c.save();
@@ -1829,7 +1829,7 @@ impl eframe::App for App {
                                                 {
                                                     let core = irq::core_label(irq::classes(), cpu);
                                                     if irq::core_kind(irq::classes(), cpu) == Some('E') {
-                                                        crate::trf!("aktywne: {g}, rdzeń {core} - przenieś kartę na rdzeń P na stronie DPC", "active: {g}, core {core} - move the card to a P core on the DPC page")
+                                                        crate::trf!("aktywne: {g}, rdzeń {core} - przenieś kartę na rdzeń P na stronie Stutter", "active: {g}, core {core} - move the card to a P core on the Stutter page")
                                                     } else {
                                                         crate::trf!("aktywne: {g}, rdzeń {core}", "active: {g}, core {core}")
                                                     }

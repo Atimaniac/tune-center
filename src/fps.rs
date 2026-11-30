@@ -194,6 +194,8 @@ impl Proc {
 pub struct Collector {
     procs: HashMap<u32, Proc>,
     ms_per_tick: f64,
+    /// Najwyżej tyle ostatnich klatek procesu jest pamiętanych.
+    cap: usize,
     /// Zdarzenia tła do wyjaśniania zacięć.
     pub context: Context,
 }
@@ -467,7 +469,12 @@ pub fn summarize(causes: impl Iterator<Item = Cause>) -> Vec<CauseCount> {
 
 impl Collector {
     pub fn new(ms_per_tick: f64) -> Self {
-        Self { procs: HashMap::new(), ms_per_tick, context: Context::default() }
+        Self::with_cap(ms_per_tick, FRAME_CAP)
+    }
+
+    /// Zbieracz pamiętający najwyżej `cap` ostatnich klatek procesu.
+    pub fn with_cap(ms_per_tick: f64, cap: usize) -> Self {
+        Self { procs: HashMap::new(), ms_per_tick, cap: cap.max(2), context: Context::default() }
     }
 
     pub fn add(&mut self, pid: u32, source: Source, timestamp: i64) {
@@ -478,8 +485,12 @@ impl Collector {
         };
         if let Some(prev) = *last {
             let ms = ((timestamp - prev) as f64 * self.ms_per_tick) as f32;
-            // Do 8 godzin przy 300 klatkach/s; dalej tylko najnowsze.
-            if ms > 0.0 && list.len() < 9_000_000 {
+            if ms > 0.0 {
+                // Po dojściu do limitu znika starsza połowa: pomiar zawsze
+                // ma najnowsze klatki i nie rośnie bez końca.
+                if list.len() >= self.cap {
+                    list.drain(..self.cap / 2);
+                }
                 list.push(ms);
                 if ms < GAP_MS {
                     if ms >= pace.hitch_ms() && hitches.len() < 100_000 {
@@ -717,6 +728,13 @@ mod sys {
     const FRAMES: Session = Session { name: "TuneCenterFps", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654360), kernel: false };
     const KERNEL: Session =
         Session { name: "TuneCenterFpsKernel", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654361), kernel: true };
+    /// Sesja OSD: same klatki, bez plików, DPC i pozostałych źródeł.
+    const LIGHT: Session = Session { name: "TuneCenterOsd", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654362), kernel: false };
+    /// Słowa kluczowe DxgKrnl potrzebne do samych klatek.
+    const DXGKRNL_PRESENT_KEYWORDS: u64 = 0x0800_0000 | 0x1;
+    /// Milisekundy na takt licznika (bity f64) - do odrzucania krótkich DPC
+    /// bez brania blokady zbieracza.
+    static MS_PER_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     #[repr(C)]
     struct Props {
@@ -875,9 +893,10 @@ mod sys {
             if let (Some(initial), Some(routine)) = (u64_at(data, 0), u64_at(data, 8)) {
                 let ticks = h.TimeStamp - initial as i64;
                 // Krótkie procedury odrzucamy przed wzięciem blokady - jest ich tysiące na sekundę.
-                if ticks > 0 {
+                let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+                let ms = (ticks as f64 * per_tick) as f32;
+                if ms >= 0.25 {
                     if let Ok(mut c) = collector.lock() {
-                        let ms = (ticks as f64 * c.ms_per_tick) as f32;
                         c.context.dpc(h.TimeStamp, ms, routine);
                     }
                 }
@@ -896,6 +915,7 @@ mod sys {
     pub fn stop_stale() {
         stop_session(CONTROLTRACE_HANDLE::default(), FRAMES);
         stop_session(CONTROLTRACE_HANDLE::default(), KERNEL);
+        stop_session(CONTROLTRACE_HANDLE::default(), LIGHT);
     }
 
     /// Uruchamia sesję i wątek odbierający jej zdarzenia.
@@ -915,7 +935,16 @@ mod sys {
             5 => return Err(crate::i18n::tr("wymaga uprawnień administratora", "needs administrator rights").to_owned()),
             c => return Err(format!("StartTrace: {c}")),
         }
-        if !s.kernel {
+        if s.name == LIGHT.name {
+            for (provider, keywords) in [(DXGI, 0u64), (D3D9, 0), (DXGKRNL, DXGKRNL_PRESENT_KEYWORDS)] {
+                let code =
+                    unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, keywords, 0, 0, None) }.0;
+                if code != 0 {
+                    stop_session(handle, s);
+                    return Err(format!("EnableTrace: {code}"));
+                }
+            }
+        } else if !s.kernel {
             for (provider, keywords) in [(DXGI, 0u64), (D3D9, 0), (DXGKRNL, DXGKRNL_KEYWORDS), (KERNEL_FILE, FILE_KEYWORDS)] {
                 let code =
                     unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, keywords, 0, 0, None) }.0;
@@ -969,7 +998,9 @@ mod sys {
         pub fn start() -> Result<Self, String> {
             let mut freq = 0i64;
             unsafe { QueryPerformanceFrequency(&mut freq) };
-            let collector = Arc::new(Mutex::new(Collector::new(1000.0 / freq.max(1) as f64)));
+            let per_tick = 1000.0 / freq.max(1) as f64;
+            MS_PER_TICK.store(per_tick.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            let collector = Arc::new(Mutex::new(Collector::new(per_tick)));
             let mut trace = Self { collector, sessions: Vec::new() };
             let (handle, consumer) = open(FRAMES, &trace.collector)?;
             trace.sessions.push((FRAMES, handle, consumer));
@@ -978,6 +1009,18 @@ mod sys {
             if let Ok((handle, consumer)) = open(KERNEL, &trace.collector) {
                 trace.sessions.push((KERNEL, handle, consumer));
             }
+            Ok(trace)
+        }
+
+        /// Lekki pomiar dla OSD: tylko zdarzenia o wyświetlonych klatkach i
+        /// pamięć na ostatnie kilka minut gry. Działa obok pełnego pomiaru.
+        pub fn start_light() -> Result<Self, String> {
+            let mut freq = 0i64;
+            unsafe { QueryPerformanceFrequency(&mut freq) };
+            let collector = Arc::new(Mutex::new(Collector::with_cap(1000.0 / freq.max(1) as f64, 2 * super::BRIEF_FRAMES)));
+            let mut trace = Self { collector, sessions: Vec::new() };
+            let (handle, consumer) = open(LIGHT, &trace.collector)?;
+            trace.sessions.push((LIGHT, handle, consumer));
             Ok(trace)
         }
     }
@@ -1014,6 +1057,18 @@ pub struct Live {
 #[cfg(windows)]
 fn tr_sample() -> String {
     crate::i18n::tr("przykładowe dane", "sample data").to_owned()
+}
+
+/// Tyle klatek procesu pamięta pełny pomiar (8 godzin przy 300 klatkach/s).
+pub const FRAME_CAP: usize = 9_000_000;
+
+/// Odczyt dla OSD z danych zbieracza: proces z `pids`, który wyświetlił
+/// najwięcej klatek.
+pub fn brief_of(c: &Collector, pids: &[u32]) -> Option<Brief> {
+    let pid = c.counts().into_iter().filter(|(pid, n)| *n > 0 && pids.contains(pid)).max_by_key(|(_, n)| *n).map(|(pid, _)| pid)?;
+    let frames = c.frames(pid);
+    let tail = &frames[frames.len().saturating_sub(BRIEF_FRAMES)..];
+    Some(Brief { fps: c.recent_fps(pid, 1000.0), low1: stats(tail).low1, hitches: c.hitch_count(pid) })
 }
 
 /// Odczyt dla OSD.
@@ -1175,22 +1230,13 @@ impl Meter {
         self.live = live;
     }
 
-    /// Kończy pomiar bez zapisu w historii (pomiar uruchomiony dla OSD).
-    pub fn cancel(&mut self) {
-        self.trace = None;
-        self.started = None;
-    }
-
     /// Krótki odczyt dla OSD: FPS z ostatniej sekundy, 1% low z ostatnich
     /// `BRIEF_FRAMES` klatek i liczba zacięć od startu pomiaru. Mierzony jest
     /// proces z `pids`, który wyświetlił najwięcej klatek.
     pub fn brief(&self, pids: &[u32]) -> Option<Brief> {
         let trace = self.trace.as_ref()?;
         let c = trace.collector.lock().ok()?;
-        let pid = c.counts().into_iter().filter(|(pid, n)| *n > 0 && pids.contains(pid)).max_by_key(|(_, n)| *n).map(|(pid, _)| pid)?;
-        let frames = c.frames(pid);
-        let tail = &frames[frames.len().saturating_sub(BRIEF_FRAMES)..];
-        Some(Brief { fps: c.recent_fps(pid, 1000.0), low1: stats(tail).low1, hitches: c.hitch_count(pid) })
+        brief_of(&c, pids)
     }
 
     /// Kończy pomiar i zapisuje go w historii (gdy zebrano klatki).
@@ -1261,6 +1307,54 @@ fn local_time() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lekki pomiar OSD: uruchamia się obok pełnego pomiaru i sprząta po
+    /// sobie (wymaga uprawnień administratora):
+    /// `cargo test fps_light_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn fps_light_live() {
+        let light = Trace::start_light().expect("light trace");
+        let full = Trace::start().expect("full trace next to the light one");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let counts = |t: &Trace| t.collector.lock().unwrap().counts().iter().map(|(_, n)| *n).sum::<usize>();
+        eprintln!("frames in 3 s: light {}, full {}", counts(&light), counts(&full));
+        let raw = light.collector.lock().unwrap().context.raw;
+        // Lekka sesja nie dostaje żadnych zdarzeń poza klatkami.
+        assert_eq!(raw, [0; 4]);
+        drop(full);
+        drop(light);
+        // Ponowny start działa, czyli sesja została zamknięta.
+        drop(Trace::start_light().expect("restart"));
+    }
+
+    #[test]
+    fn frame_cap_keeps_the_newest_frames() {
+        // Limit 100 klatek: po przepełnieniu znika starsza połowa, a pomiar
+        // dalej przyjmuje nowe klatki i liczy zacięcia.
+        let mut c = Collector::with_cap(1.0, 100);
+        let mut t = 0i64;
+        for _ in 0..=1000 {
+            t += 10;
+            c.add(7, Source::Api, t);
+        }
+        assert!(c.frames(7).len() <= 100 && c.frames(7).len() >= 50);
+        // Długa klatka po przepełnieniu jest widoczna jako ostatnia i jako zacięcie.
+        let before = c.hitch_count(7);
+        t += 200;
+        c.add(7, Source::Api, t);
+        assert_eq!(*c.frames(7).last().unwrap(), 200.0);
+        assert_eq!(c.hitch_count(7), before + 1);
+        // Odczyt dla OSD: tylko proces z listy.
+        for _ in 0..200 {
+            t += 10;
+            c.add(7, Source::Api, t);
+        }
+        let b = brief_of(&c, &[7]).unwrap();
+        assert!((b.fps - 100.0).abs() < 1.0 && b.low1 > 0.0 && b.hitches == before + 1);
+        assert_eq!(brief_of(&c, &[8]), None);
+    }
 
     #[test]
     fn stats_math() {

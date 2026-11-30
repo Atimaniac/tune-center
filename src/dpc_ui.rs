@@ -1,4 +1,4 @@
-//! Strona DPC w zakładce TUNE: pomiar czasu DPC i ISR sterowników.
+//! Strona Stutter w zakładce TUNE: pomiar czasu DPC i ISR sterowników.
 
 use eframe::egui::{self, RichText};
 
@@ -439,10 +439,10 @@ impl Dpc {
         changed
     }
 
-    /// Strona DPC. Zwraca `true`, gdy zmieniły się `backups` (do zapisania).
+    /// Strona Stutter. Zwraca `true`, gdy zmieniły się `backups` (do zapisania).
     pub fn ui(&mut self, ui: &mut egui::Ui, elevated: bool, backups: &mut Vec<crate::irq::Backup>) -> bool {
         let state = self.state();
-        theme::heading(ui, Icon::Gauge, "DPC");
+        theme::heading(ui, Icon::Gauge, "Stutter");
         theme::info(
             ui,
             tr(

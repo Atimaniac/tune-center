@@ -103,6 +103,8 @@ struct Pending {
 pub struct NvcpTab {
     api: Option<Result<Arc<Api>, String>>,
     driver: Option<String>,
+    /// Nazwa karty NVIDIA (do uwag zależnych od serii karty).
+    gpu_name: Option<String>,
     drs: Option<Result<Drs, String>>,
     page: Page,
     status: Option<(String, bool)>,
@@ -175,6 +177,7 @@ impl NvcpTab {
         Self {
             api: None,
             driver: None,
+            gpu_name: None,
             drs: None,
             page: Page::Overclock,
             status: None,
@@ -279,6 +282,9 @@ impl NvcpTab {
         let api = self.api().ok();
         let amd = amd();
         let intel = intel();
+        if self.gpu_name.is_none() {
+            self.gpu_name = gpu.nvidia_name();
+        }
         // Karta AMD i Intel: bez podzakładek zależnych od NVAPI.
         if amd
             && !matches!(
@@ -578,6 +584,17 @@ impl NvcpTab {
             }
             ui.add_space(8.0);
             ui.label(RichText::new(section.title()).strong().color(accent()));
+            if section == catalog::Section::DlssFg {
+                if let Some(name) = self.gpu_name.as_deref().filter(|n| catalog::no_frame_generation(n)) {
+                    ui.label(
+                        RichText::new(crate::trf!(
+                            "Twoja karta ({name}) nie obsługuje DLSS Frame Generation - sterownik wykonuje je dopiero na serii RTX 40 i nowszych. Ustawienia poniżej zapiszą się w profilu, ale w grze nic nie zmienią.",
+                            "Your card ({name}) does not support DLSS Frame Generation - the driver runs it only on the RTX 40 series and newer. The settings below are saved to the profile but change nothing in the game."
+                        ))
+                        .color(warn()),
+                    );
+                }
+            }
             egui::Grid::new(("nvcp_items", section as u8))
                 .num_columns(2)
                 .min_col_width(360.0)

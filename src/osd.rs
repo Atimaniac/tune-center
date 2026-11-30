@@ -310,6 +310,9 @@ struct Frame {
     corner: Corner,
     size: i32,
     groups: Vec<Group>,
+    /// Procesy gry: nakładka jest widoczna tylko wtedy, gdy aktywne okno
+    /// należy do jednego z nich. Pusta lista - zawsze (podgląd).
+    pids: Vec<u32>,
 }
 
 /// Stan skrótu w systemie.
@@ -366,19 +369,36 @@ fn dlss_version(dir: &std::path::Path) -> Option<String> {
 /// Wątek szukający działającej gry: co 3 s porównuje procesy z folderami
 /// zainstalowanych gier. Nic nie robi, gdy nakładka jest wyłączona.
 fn watch(shared: &Mutex<Shared>) {
-    let mut games: Option<Vec<(String, std::path::PathBuf)>> = None;
+    // Lista gier: foldery z końcowym "\" małymi literami; odnawiana co 10
+    // minut, żeby świeżo zainstalowana gra też była rozpoznana.
+    let mut games: Option<(Instant, Vec<(String, std::path::PathBuf)>)> = None;
     let mut seen: Option<(String, Option<String>)> = None;
+    let mut was_on = false;
     loop {
-        std::thread::sleep(Duration::from_secs(3));
-        if !shared.lock().map(|s| s.watch).unwrap_or(false) {
+        // Włączenie nakładki (np. skrótem) zauważane w pół sekundy.
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(500));
+            if shared.lock().map(|s| s.watch).unwrap_or(false) != was_on {
+                break;
+            }
+        }
+        was_on = shared.lock().map(|s| s.watch).unwrap_or(false);
+        if !was_on {
+            seen = None;
             continue;
         }
-        let list = games.get_or_insert_with(|| {
-            crate::shaders::games::find_all().into_iter().map(|g| (g.dir.to_string_lossy().to_lowercase(), g.dir)).collect()
-        });
+        if games.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(600)) {
+            let list = crate::shaders::games::find_all()
+                .into_iter()
+                .map(|g| (format!("{}\\", g.dir.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\')), g.dir))
+                .collect();
+            games = Some((Instant::now(), list));
+        }
+        let list = &games.as_ref().unwrap().1;
         let mut found: Option<(usize, Vec<u32>)> = None;
         for (pid, path) in crate::game_watch::process_list() {
-            if let Some(i) = list.iter().position(|(dir, _)| crate::game_watch::matches(dir, &path)) {
+            let path = path.to_lowercase().replace('/', "\\");
+            if let Some(i) = list.iter().position(|(dir, _)| path.starts_with(dir.as_str())) {
                 match &mut found {
                     Some((game, pids)) if *game == i => pids.push(pid),
                     Some(_) => {}
@@ -394,6 +414,11 @@ fn watch(shared: &Mutex<Shared>) {
             }
             Game { pids, dlss: seen.as_ref().and_then(|s| s.1.clone()) }
         });
+        if game.is_none() {
+            // Po zamknięciu gry jej folder zostanie przejrzany od nowa
+            // (wersja DLSS mogła się zmienić po podmianie biblioteki).
+            seen = None;
+        }
         if let Ok(mut s) = shared.lock() {
             s.game = game;
         }
@@ -406,9 +431,18 @@ pub struct Osd {
     /// Skrót, który właśnie jest wybierany (czekamy na naciśnięcie klawisza).
     capturing: Option<usize>,
     note: Option<String>,
-    /// Pomiar klatek uruchomiony przez OSD (kończony bez zapisu w historii).
-    started_meter: bool,
+    /// Własny lekki pomiar klatek (same klatki, bez historii), używany, gdy
+    /// nie działa pomiar ze strony FPS.
+    trace: Option<crate::fps::Trace>,
+    /// Kiedy wolno ponowić nieudane uruchomienie pomiaru.
+    trace_retry: Option<Instant>,
     ticked: Option<Instant>,
+    /// Kiedy ostatnio rysowano stronę OSD (porzucone wybieranie skrótu).
+    ui_seen: Option<Instant>,
+    /// Stan wskaźnika DLSS z rejestru, odczytywany najwyżej raz na sekundę.
+    indicator: Option<(Instant, bool)>,
+    /// Zmiana ustawień czekająca na zapis (do puszczenia suwaka).
+    dirty: bool,
     /// Do kiedy nakładka pokazuje przykładowe dane (przycisk "Pokaż próbkę").
     preview: Option<Instant>,
     /// Tryb `--demo`: nic nie trafia do systemu.
@@ -443,13 +477,13 @@ impl Osd {
         crate::spawn("osd-window", move || sys::run(&window, &repaint));
         let watcher = shared.clone();
         crate::spawn("osd-games", move || watch(&watcher));
-        Self { shared, capturing: None, note: None, started_meter: false, ticked: None, preview: None, disabled }
+        Self { shared, capturing: None, note: None, trace: None, trace_retry: None, ticked: None, ui_seen: None, indicator: None, dirty: false, preview: None, disabled }
     }
 
     /// Wołane z pętli programu (także przy oknie w zasobniku): odświeża
     /// nakładkę najwyżej dwa razy na sekundę. `true` - ustawienia zmienione
     /// skrótem i trzeba je zapisać.
-    pub fn tick(&mut self, s: &mut Settings, meter: &mut crate::fps::Meter, sensors: Sensors, elevated: bool) -> bool {
+    pub fn tick(&mut self, s: &mut Settings, meter: &crate::fps::Meter, sensors: Sensors, elevated: bool) -> bool {
         if self.disabled {
             return false;
         }
@@ -467,24 +501,29 @@ impl Osd {
         }
         let game = self.shared.lock().ok().and_then(|sh| sh.game.clone()).filter(|_| s.enabled);
         let wants_frames = s.items.fps || s.items.low || s.items.hitches;
-        match &game {
-            Some(_) if wants_frames && elevated && !meter.running() => {
-                meter.start();
-                self.started_meter = meter.running();
+        // Porzucone wybieranie skrótu (strona OSD zamknięta): skróty wracają.
+        if self.capturing.is_some() && self.ui_seen.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.capturing = None;
+        }
+        // Klatki: z pomiaru strony FPS, gdy działa; inaczej własny lekki
+        // pomiar samych klatek, tylko na czas gry.
+        let own = game.is_some() && wants_frames && elevated && !meter.running();
+        if !own {
+            self.trace = None;
+        } else if self.trace.is_none() && self.trace_retry.is_none_or(|at| Instant::now() >= at) {
+            match crate::fps::Trace::start_light() {
+                Ok(t) => self.trace = Some(t),
+                // Nieudany start ponawiany co pół minuty, nie co odświeżenie.
+                Err(_) => self.trace_retry = Some(Instant::now() + Duration::from_secs(30)),
             }
-            None if self.started_meter => {
-                // Gra zamknięta albo nakładka wyłączona: pomiar OSD kończy
-                // się bez wpisu w historii.
-                if meter.running() {
-                    meter.cancel();
-                }
-                self.started_meter = false;
-            }
-            _ => {}
         }
         let data = match &game {
             Some(g) => {
-                let brief = meter.brief(&g.pids);
+                let brief = match &self.trace {
+                    Some(t) => t.collector.lock().ok().and_then(|c| crate::fps::brief_of(&c, &g.pids)),
+                    None => meter.brief(&g.pids),
+                }
+                .filter(|_| wants_frames);
                 Some(Data {
                     fps: brief.map(|b| b.fps),
                     low: brief.map(|b| b.low1).filter(|v| *v > 0.0),
@@ -500,7 +539,14 @@ impl Osd {
             None => None,
         };
         let frame = match data {
-            Some(d) => Frame { visible: true, layout: s.layout, corner: s.corner, size: s.size.clamp(10, 48) as i32, groups: groups(&s.items, &d) },
+            Some(d) => Frame {
+                visible: true,
+                layout: s.layout,
+                corner: s.corner,
+                size: s.size.clamp(10, 48) as i32,
+                groups: groups(&s.items, &d),
+                pids: game.as_ref().map(|g| g.pids.clone()).unwrap_or_default(),
+            },
             None => Frame::default(),
         };
         if let Ok(mut sh) = self.shared.lock() {
@@ -580,6 +626,7 @@ impl Osd {
     /// Rysuje stronę; `true`, gdy ustawienia się zmieniły i trzeba je zapisać.
     pub fn ui(&mut self, ui: &mut egui::Ui, s: &mut Settings, nvidia: bool, elevated: bool) -> bool {
         let before = *s;
+        self.ui_seen = Some(Instant::now());
         ui.label(RichText::new(tr("OSD - informacje na ekranie gry", "OSD - information on the game screen")).strong().color(accent()));
         ui.label(
             RichText::new(tr(
@@ -698,9 +745,16 @@ impl Osd {
                 .small()
                 .color(muted()),
             );
-            let mut on = indicator::enabled(indicator::read());
-            if ui.checkbox(&mut on, tr("Wskaźnik DLSS włączony", "DLSS indicator on")).changed() {
+            // Rejestr czytany najwyżej raz na sekundę, nie w każdej klatce.
+            let fresh = self.indicator.filter(|(at, _)| at.elapsed() < Duration::from_secs(1));
+            let mut on = fresh.map(|(_, on)| on).unwrap_or_else(|| indicator::enabled(indicator::read()));
+            if fresh.is_none() {
+                self.indicator = Some((Instant::now(), on));
+            }
+            // W trybie demo nic nie trafia do systemu.
+            if ui.add_enabled(!self.disabled, egui::Checkbox::new(&mut on, tr("Wskaźnik DLSS włączony", "DLSS indicator on"))).changed() {
                 self.note = indicator::set(on).err();
+                self.indicator = None;
             }
             changed |= self.hotkey_row(ui, DLSS, tr("Skrót wskaźnika DLSS:", "DLSS indicator shortcut:"), &mut s.hotkey_dlss);
             match self.shared.lock().ok().and_then(|sh| sh.last.clone()) {
@@ -717,7 +771,13 @@ impl Osd {
         if let Some(n) = &self.note {
             ui.label(RichText::new(n).color(warn()));
         }
-        changed || *s != before
+        // Zapis po puszczeniu suwaka, nie w każdej klatce przeciągania.
+        self.dirty |= changed || *s != before;
+        if self.dirty && !ui.input(|i| i.pointer.any_down()) {
+            self.dirty = false;
+            return true;
+        }
+        false
     }
 }
 
@@ -808,6 +868,7 @@ mod sys {
         fn GetDC(hwnd: isize) -> isize;
         fn ReleaseDC(hwnd: isize, dc: isize) -> i32;
         fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
         fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
     }
@@ -943,6 +1004,22 @@ mod sys {
         unsafe fn hide(&self) {
             ShowWindow(self.hwnd, SW_HIDE);
         }
+
+        /// Odnawia pozycję "zawsze na wierzchu" bez rysowania.
+        unsafe fn raise(&self) {
+            // NOSIZE | NOMOVE | NOACTIVATE
+            SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Czy aktywne okno należy do jednego z procesów gry (pusta lista - tak).
+    unsafe fn game_in_front(pids: &[u32]) -> bool {
+        if pids.is_empty() {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        pids.contains(&pid)
     }
 
     /// Pętla wątku OSD: skróty klawiszowe i okno nakładki. Zmianę skrótu lub
@@ -958,6 +1035,7 @@ mod sys {
             Window::create()
         };
         let mut visible = false;
+        let mut drawn = Frame::default();
         loop {
             let (want, frame) = shared.lock().map(|s| (s.hotkeys, s.frame.clone())).unwrap_or_default();
             for id in 0..2 {
@@ -982,24 +1060,32 @@ mod sys {
                 repaint();
             }
             if let Some(w) = &window {
-                // SAFETY: okno żyje do końca wątku. Rysowanie przy każdym
-                // obiegu odnawia też pozycję "zawsze na wierzchu" nad grą.
+                // SAFETY: okno żyje do końca wątku.
                 unsafe {
-                    if frame.visible {
+                    // Nakładka tylko nad grą: po przejściu do innego okna znika.
+                    let wanted = frame.visible && game_in_front(&frame.pids);
+                    if wanted && (!visible || frame != drawn) {
+                        // Rysowanie tylko po zmianie treści.
                         w.show(&frame);
+                        drawn = frame.clone();
+                    } else if wanted {
+                        w.raise();
                     } else if visible {
                         w.hide();
                     }
+                    visible = wanted;
                 }
-                visible = frame.visible;
             }
-            if visible {
+            if frame.visible {
                 // Program w zasobniku budzi się po świeże odczyty.
                 repaint();
             }
+            // Przy nakładce dwa obiegi na sekundę (tak często zmieniają się
+            // odczyty), bez niej jeden.
+            let wait = if frame.visible { 500 } else { 1000 };
             // SAFETY: struktura komunikatu żyje przez całe wywołanie.
             unsafe {
-                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 250, QS_ALLINPUT);
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait, QS_ALLINPUT);
                 let mut msg: Msg = std::mem::zeroed();
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                     if msg.message == WM_HOTKEY && msg.hwnd == 0 {
@@ -1185,7 +1271,7 @@ mod tests {
         let osd = Osd::start(Some(Settings::default()), || {});
         for (layout, corner) in [(Layout::Column, Corner::TopRight), (Layout::Bar, Corner::BottomLeft)] {
             let active = unsafe { GetForegroundWindow() };
-            osd.shared.lock().unwrap().frame = Frame { visible: true, layout, corner, size: 18, groups: groups(&Items::default(), &sample()) };
+            osd.shared.lock().unwrap().frame = Frame { visible: true, layout, corner, size: 18, groups: groups(&Items::default(), &sample()), pids: Vec::new() };
             std::thread::sleep(Duration::from_millis(700));
             let (rect, visible, white, green, black) = unsafe {
                 let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());

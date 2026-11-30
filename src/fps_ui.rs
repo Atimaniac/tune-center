@@ -60,8 +60,8 @@ fn cause_hint(cause: &Cause) -> &'static str {
             "At the time of this frame firmware was limiting processor speed (Windows reports it afterwards) - usually because of temperature or a power limit. Check processor cooling and the temperatures on the SENSORS page.",
         ),
         Cause::Driver(_) => tr(
-            "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie DPC.",
-            "During the long frame this driver's DPC/ISR routines held a processor for at least 2 ms and 20 % of the frame time. A measurement on the DPC page shows the details.",
+            "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",
+            "During the long frame this driver's DPC/ISR routines held a processor for at least 2 ms and 20 % of the frame time. A measurement on the Stutter page shows the details.",
         ),
         Cause::Paging => tr(
             "W trakcie długiej klatki system doczytywał z dysku co najmniej 30 stron pamięci - zwykle brakuje pamięci RAM albo gra dopiero wczytuje swoje dane.",

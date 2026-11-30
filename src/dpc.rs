@@ -639,7 +639,7 @@ impl Dpc {
     pub fn start(&self, _: impl Fn() + Send + 'static) {}
 }
 
-/// Karta "Rdzenie przerwań" na stronie DPC: urządzenia, zmierzony rdzeń karty
+/// Karta "Rdzenie przerwań" na stronie Stutter: urządzenia, zmierzony rdzeń karty
 /// graficznej i komunikat ostatniej operacji.
 #[derive(Default)]
 pub struct IrqPanel {
