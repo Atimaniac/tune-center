@@ -123,6 +123,8 @@ pub struct Settings {
     pub p_cores: bool,
     /// W trakcie gry czujniki są odczytywane rzadziej.
     pub slow_sensors: bool,
+    /// W trakcie gry zdejmować z niej tryb wydajności Windows (EcoQoS).
+    pub no_eco: bool,
 }
 
 #[derive(Default)]
@@ -138,6 +140,8 @@ struct Shared {
     awake_error: Option<String>,
     /// Procesy gry przypisane do rdzeni P: (udane, odrzucone).
     p_cores: Option<(usize, usize)>,
+    /// Ile razy w tej grze zdjęto z jej procesu tryb wydajności.
+    eco_cleared: u32,
     quit: bool,
 }
 
@@ -160,6 +164,129 @@ fn running_game(games: &[(String, String)]) -> Option<(String, Vec<u32>)> {
 }
 
 /// Przypisanie procesów gry do rdzeni P (zestawy procesorów Windows).
+/// Tryb wydajności Windows 11 (Efficiency Mode, EcoQoS) na procesie: system
+/// obniża mu priorytet i taktowanie. Gra nie powinna go mieć.
+#[cfg(windows)]
+pub mod eco {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Throttling {
+        version: u32,
+        control: u32,
+        state: u32,
+    }
+
+    const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    /// Klasa informacji ProcessPowerThrottling.
+    const POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
+    const IDLE_PRIORITY: u32 = 0x40;
+    const NORMAL_PRIORITY: u32 = 0x20;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn GetProcessInformation(process: isize, class: i32, info: *mut c_void, size: u32) -> i32;
+        fn SetProcessInformation(process: isize, class: i32, info: *const c_void, size: u32) -> i32;
+        fn GetPriorityClass(process: isize) -> u32;
+        fn SetPriorityClass(process: isize, class: u32) -> i32;
+    }
+
+    fn open(pid: u32, write: bool) -> Option<isize> {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | if write { PROCESS_SET_INFORMATION } else { 0 };
+        // SAFETY: zwykłe otwarcie procesu; uchwyt zamyka wywołujący.
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        (h != 0).then_some(h)
+    }
+
+    fn write(h: isize, on: bool) -> bool {
+        let t = Throttling { version: 1, control: EXECUTION_SPEED, state: if on { EXECUTION_SPEED } else { 0 } };
+        // SAFETY: struktura o podanym rozmiarze żyje przez całe wywołanie.
+        unsafe { SetProcessInformation(h, POWER_THROTTLING, (&t as *const Throttling).cast(), size_of::<Throttling>() as u32) != 0 }
+    }
+
+    /// Czy proces ma włączony tryb wydajności; `None` - nie da się odczytać
+    /// (proces chroniony albo starszy Windows).
+    pub fn throttled(pid: u32) -> Option<bool> {
+        let h = open(pid, false)?;
+        let mut t = Throttling { version: 1, ..Default::default() };
+        // SAFETY: jak wyżej.
+        let ok = unsafe { GetProcessInformation(h, POWER_THROTTLING, (&mut t as *mut Throttling).cast(), size_of::<Throttling>() as u32) != 0 };
+        unsafe { CloseHandle(h) };
+        ok.then_some(t.control & EXECUTION_SPEED != 0 && t.state & EXECUTION_SPEED != 0)
+    }
+
+    /// Zdejmuje tryb wydajności z procesu i przywraca zwykły priorytet, gdy
+    /// tryb obniżył go do najniższego. `true` - zdjęty.
+    pub fn clear(pid: u32) -> bool {
+        let Some(h) = open(pid, true) else { return false };
+        let ok = write(h, false);
+        // SAFETY: uchwyt jest ważny do CloseHandle.
+        unsafe {
+            if ok && GetPriorityClass(h) == IDLE_PRIORITY {
+                SetPriorityClass(h, NORMAL_PRIORITY);
+            }
+            CloseHandle(h);
+        }
+        ok
+    }
+
+    /// Włącza tryb wydajności tak jak Menedżer zadań (do testu).
+    #[cfg(test)]
+    pub fn apply(pid: u32) -> bool {
+        let Some(h) = open(pid, true) else { return false };
+        let ok = write(h, true);
+        // SAFETY: jak wyżej.
+        unsafe {
+            SetPriorityClass(h, IDLE_PRIORITY);
+            CloseHandle(h);
+        }
+        ok
+    }
+
+    /// Klasa priorytetu procesu (do testu).
+    #[cfg(test)]
+    pub fn priority(pid: u32) -> u32 {
+        let Some(h) = open(pid, false) else { return 0 };
+        // SAFETY: jak wyżej.
+        unsafe {
+            let p = GetPriorityClass(h);
+            CloseHandle(h);
+            p
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Tryb wydajności na własnym procesie pomocniczym: włączony jak z
+        /// Menedżera zadań, wykryty i zdjęty.
+        /// `cargo test eco_live -- --ignored --nocapture`.
+        #[test]
+        #[ignore]
+        fn eco_live() {
+            let mut child = std::process::Command::new("ping").args(["-n", "20", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let pid = child.id();
+            assert_eq!(throttled(pid), Some(false));
+            assert!(apply(pid));
+            assert_eq!(throttled(pid), Some(true));
+            assert_eq!(priority(pid), IDLE_PRIORITY);
+            assert!(clear(pid));
+            assert_eq!(throttled(pid), Some(false));
+            assert_eq!(priority(pid), NORMAL_PRIORITY);
+            let _ = child.kill();
+            // Proces, którego nie ma.
+            assert_eq!(throttled(0xFFFF_FFF0), None);
+            assert!(!clear(0xFFFF_FFF0));
+        }
+    }
+}
+
 #[cfg(windows)]
 mod cores {
     #[link(name = "kernel32")]
@@ -205,6 +332,8 @@ impl PowerPlan {
             // Procesy gry przypisane do rdzeni P i czy się to udało.
             #[cfg(windows)]
             let mut pinned: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+            // Ile razy w bieżącej grze zdjęto tryb wydajności.
+            let mut eco_cleared = 0u32;
             loop {
                 let (settings, quit) = match s.lock() {
                     Ok(g) => (g.settings.clone(), g.quit),
@@ -214,7 +343,7 @@ impl PowerPlan {
                     crate::bridge::SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors {
+                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco {
                     // Lista gier odświeżana co 5 minut (nowo zainstalowane gry).
                     if listed.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
                         listed = Some(Instant::now());
@@ -231,6 +360,19 @@ impl PowerPlan {
                 let now = found.map(|f| f.0);
                 // Czujniki: rzadsze odczyty, dopóki działa gra.
                 crate::bridge::SLOW.store(settings.slow_sensors && now.is_some(), std::sync::atomic::Ordering::Relaxed);
+                // Tryb wydajności: Windows 11 potrafi nałożyć go na proces gry
+                // (albo zrobi to użytkownik w Menedżerze zadań) - zdejmujemy.
+                #[cfg(windows)]
+                if settings.no_eco {
+                    for pid in &game_pids {
+                        if eco::throttled(*pid) == Some(true) && eco::clear(*pid) {
+                            eco_cleared += 1;
+                        }
+                    }
+                }
+                if now.is_none() {
+                    eco_cleared = 0;
+                }
                 // Rdzenie P: każdy nowy proces gry dostaje zestawy procesorów
                 // rdzeni P; po wyłączeniu opcji ograniczenie jest zdejmowane.
                 #[cfg(windows)]
@@ -299,8 +441,13 @@ impl PowerPlan {
                     None
                 };
                 if let Ok(mut g) = s.lock() {
-                    let changed = g.running != now || g.awake_cpu != awake_cpu || awake_error.is_some() || g.p_cores != p_cores_state;
+                    let changed = g.running != now
+                        || g.awake_cpu != awake_cpu
+                        || awake_error.is_some()
+                        || g.p_cores != p_cores_state
+                        || g.eco_cleared != eco_cleared;
                     g.p_cores = p_cores_state;
+                    g.eco_cleared = eco_cleared;
                     if let Some(r) = &result {
                         g.error = r.as_ref().err().cloned();
                     }
@@ -336,12 +483,18 @@ impl PowerPlan {
         self.shared.lock().ok().and_then(|s| s.p_cores)
     }
 
+    /// Ile razy w bieżącej grze zdjęto z niej tryb wydajności.
+    pub fn eco_cleared(&self) -> u32 {
+        self.shared.lock().map(|s| s.eco_cleared).unwrap_or(0)
+    }
+
     pub fn set(&self, mut settings: Settings) {
         // Tryb demonstracyjny: nic nie trafia do systemu.
         if self.dry {
             settings.enabled = false;
             settings.keep_awake = false;
             settings.p_cores = false;
+            settings.no_eco = false;
         }
         if let Ok(mut s) = self.shared.lock() {
             s.settings = settings;
@@ -398,6 +551,16 @@ impl PowerPlan {
                     }
                     None => {}
                 }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut settings.no_eco, tr("W trakcie gry zdejmuj z niej tryb wydajności Windows", "While a game runs, remove Windows efficiency mode from it")).on_hover_text(tr(
+                "Tryb wydajności (Efficiency Mode, zielony listek w Menedżerze zadań) obniża procesowi priorytet do najniższego, kieruje go na rdzenie energooszczędne i najniższe taktowanie. Windows 11 lub użytkownik może nałożyć go także na proces gry. Program sprawdza procesy uruchomionej gry i zdejmuje z nich ten tryb, przywracając zwykły priorytet. Używa udokumentowanej funkcji Windows; nie zmienia niczego na stałe. Gra chroniona przez anticheat może nie pozwolić na odczyt - wtedy nic się nie dzieje.",
+                "Efficiency mode (the green leaf in Task Manager) drops a process to the lowest priority and steers it to efficient cores and the lowest clock speed. Windows 11 or the user can put a game's process into it too. The program checks the running game's processes and removes this mode, restoring normal priority. It uses a documented Windows function and changes nothing permanently. A game protected by anti-cheat may not allow reading its state - then nothing happens.",
+            ));
+            let n = self.eco_cleared();
+            if settings.no_eco && n > 0 {
+                ui.label(RichText::new(crate::trf!("zdjęto w tej grze: {n}", "removed in this game: {n}")).size(12.5).color(theme::ok()));
             }
         });
         ui.add_space(6.0);

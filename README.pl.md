@@ -651,7 +651,20 @@ Do przetestowania na własnym sprzęcie (porównaj LatencyMon przed i po):
 - Tryb MSI przerwań dla karty graficznej, sieci, audio i USB.
 - Kompresja pamięci wyłączona (przy 16 GB RAM i więcej).
 - Fault Tolerant Heap wyłączony, szybkie uruchamianie wyłączone.
-- `Win32PrioritySeparation` = 0x26, `SystemResponsiveness` = 10.
+- `Win32PrioritySeparation` = 0x26. Pozycja `SystemResponsiveness` została
+  wycofana (brak pomiarów korzyści); zmianę zrobioną starszą wersją cofa
+  "Przywróć ustawienia Windows" albo naprawa poniżej.
+- Dysk NVMe: tolerancja opóźnień 0 ms (dwie pozycje) - dysk po chwili
+  bezczynności nie przechodzi w stan oszczędzania, z którego wraca do 15 lub
+  100 ms. Opisane w dokumentacji Microsoftu; pomiarów w grach nie ma.
+- **Naprawa po programach do "optymalizacji"** (przycisk "Sprawdź"): wykrywa
+  ustawienia zmienione przez popularne paczki poprawek, które według
+  dokumentacji Microsoftu szkodzą, nic nie robią albo służą do debugowania -
+  opcje rozruchu zegara (`useplatformclock`, `useplatformtick`,
+  `disabledynamictick`, `tscsyncpolicy`), `NetworkThrottlingIndex`,
+  `SystemResponsiveness`, nietypowe `Win32PrioritySeparation`, wyłączone
+  zabezpieczenia procesora, wyłączone IPv6 i strojenie TCP. Przywraca wartości
+  domyślne dopiero po kliknięciu; poprzednie zapisuje w `repair-backup.json`.
 - Multi-Plane Overlay (MPO) wyłączone (`OverlayTestMode` = 5, jak w poprawce
   NVIDIA) - przy migotaniu i przycięciach w grach w oknie bez ramki i przy
   kilku monitorach; nowsze Windows 11 mogą to ignorować; działa po restarcie.
@@ -891,6 +904,8 @@ pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
   wtedy zmiana jest widoczna po ponownym uruchomieniu gry.
 
 ## TUNE - Power plan
+
+**Tryb wydajności Windows zdejmowany z gry** (strona Power plan, domyślnie włączone): Windows 11 albo użytkownik może nałożyć na proces gry tryb wydajności (Efficiency Mode, zielony listek w Menedżerze zadań), który obniża priorytet do najniższego i kieruje proces na rdzenie energooszczędne. Program sprawdza procesy działającej gry i zdejmuje z nich ten tryb udokumentowaną funkcją Windows, przywracając zwykły priorytet. Niczego nie zmienia na stałe.
 
 Czwarta strona zakładki TUNE. Gdy działa gra (proces uruchomiony z folderu
 gry wykrytej w sklepach), program włącza wybrany plan zasilania Windows, np.

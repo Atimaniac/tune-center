@@ -95,6 +95,9 @@ pub struct Config {
     /// W trakcie gry przypisywać ją do rdzeni P (procesory hybrydowe).
     #[serde(default)]
     pub game_p_cores: bool,
+    /// W trakcie gry zdejmować z niej tryb wydajności Windows (EcoQoS).
+    #[serde(default = "yes")]
+    pub game_no_eco: bool,
     /// W trakcie gry czujniki są odczytywane co 3 s zamiast co sekundę.
     #[serde(default = "yes")]
     pub sensors_slow_in_game: bool,
@@ -185,6 +188,7 @@ impl Default for Config {
             power_plan_idle: String::new(),
             gpu_core_awake: false,
             game_p_cores: false,
+            game_no_eco: true,
             sensors_slow_in_game: true,
             osd: Default::default(),
             irq_backup: Vec::new(),

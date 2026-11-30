@@ -10,7 +10,8 @@
 //! Efficient Ethernet), plan zasilania (USB Selective Suspend, PCIe Link State
 //! Power Management, Ultimate Performance), tryb gry. Grupa B (do sprawdzenia
 //! na własnym sprzęcie): tryb MSI przerwań urządzeń, globalna rozdzielczość
-//! timera, Win32PrioritySeparation, SystemResponsiveness.
+//! timera, Win32PrioritySeparation. Wycofane: SystemResponsiveness (brak
+//! pomiarów korzyści; zmianę zrobioną starszą wersją cofa "Przywróć").
 //! Celowo pominięte: `bcdedit useplatformclock/disabledynamictick` (sprzeczne
 //! wyniki, problemy z myszą) i `NetworkThrottlingIndex` (więcej przerwań).
 
@@ -519,7 +520,7 @@ fn remember(key: &str, value: serde_json::Value) {
     save_backup(&b);
 }
 
-fn forget(key: &str) {
+pub(crate) fn forget(key: &str) {
     let mut b = load_backup();
     if b.values.remove(key).is_some() {
         save_backup(&b);
@@ -698,6 +699,13 @@ fn reg_state(t: &RegTweak, path: &str) -> State {
 fn power_text(key: &str, v: u32) -> String {
     if key == "cpu_perfcheck" {
         return crate::trf!("co {v} ms", "every {v} ms");
+    }
+    if key.starts_with("nvme_latency") {
+        return if v == 0 {
+            crate::i18n::tr("0 ms - bez stanów oszczędzania z opóźnionym powrotem", "0 ms - no power saving states with a delayed return").to_owned()
+        } else {
+            crate::trf!("do {v} ms na powrót ze stanu oszczędzania", "up to {v} ms to return from a power saving state")
+        };
     }
     if key.starts_with("cpu_parking") {
         return if v >= 100 {
@@ -1303,7 +1311,7 @@ mod devices {
 // ---- karta sieciowa (PowerShell NetAdapter)
 
 #[cfg(windows)]
-fn powershell(script: &str) -> Result<String, String> {
+pub(crate) fn powershell(script: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("powershell.exe")
         .args([
@@ -1814,6 +1822,22 @@ const POWER_TWEAKS: &[(&str, &str, &str, u32, u32)] = &[
         1,
         30,
     ),
+    // Dysk NVMe: najdłuższy dopuszczalny czas powrotu ze stanu oszczędzania
+    // energii (ms). 0 = dysk nie wchodzi w stany, z których wraca z opóźnieniem.
+    (
+        "nvme_latency",
+        "0012ee47-9041-4b5d-9b77-535fba8b1442",
+        "fc95af4d-40e7-4b6d-835a-56d131dbc80e",
+        0,
+        15,
+    ),
+    (
+        "nvme_latency2",
+        "0012ee47-9041-4b5d-9b77-535fba8b1442",
+        "dbc9e238-6de9-49e3-92cd-8c2b4946b472",
+        0,
+        100,
+    ),
 ];
 
 /// Plan "Ultimate Performance" (ukryty wzorzec Windows).
@@ -1976,6 +2000,20 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
                 crate::i18n::tr(
                     "Windows co ten odstęp ocenia obciążenie i decyduje o taktowaniu oraz o tym, które rdzenie dostają wątki (domyślnie co 30 ms). Krótszy odstęp ma szybciej reagować na nagłe obciążenie. Zgłaszane przez graczy CS2 na procesorach z rdzeniami P i E jako poprawa 1% low; nie ma niezależnych pomiarów, więc zmierz na stronie FPS przed i po. Nieco wyższy pobór mocy. Dotyczy aktywnego planu zasilania.",
                     "At this interval Windows evaluates the load and decides on clock speed and on which cores get threads (default every 30 ms). A shorter interval should react faster to sudden load. Reported by CS2 players on processors with P and E cores as a 1% low improvement; there are no independent measurements, so measure on the FPS page before and after. Slightly higher power draw. Applies to the active power plan.",
+                ),
+            ),
+            "nvme_latency" => (
+                text("Dysk NVMe: bez opóźnień po bezczynności (krótka)", "NVMe drive: no delay after idle (short)"),
+                crate::i18n::tr(
+                    "W planie Zrównoważony dysk NVMe po 0,2 s bezczynności może przejść w stan oszczędzania energii, z którego wraca do 15 ms. Wartość 0 ms to wyklucza, więc pierwszy odczyt po przerwie (np. doczytanie tekstur) nie czeka na dysk. Opisane w dokumentacji Microsoftu; pomiarów w grach nie ma. Dysk w spoczynku pobiera nieco więcej energii i jest cieplejszy. Dotyczy aktywnego planu zasilania (zasilanie sieciowe).",
+                    "In the Balanced plan an NVMe drive may enter a power saving state after 0.2 s of idle, and returning from it takes up to 15 ms. A value of 0 ms rules that out, so the first read after a pause (e.g. streaming textures) does not wait for the drive. Described in Microsoft's documentation; there are no in-game measurements. The idle drive draws a little more power and runs warmer. Applies to the active power plan (AC power).",
+                ),
+            ),
+            "nvme_latency2" => (
+                text("Dysk NVMe: bez opóźnień po bezczynności (długa)", "NVMe drive: no delay after idle (long)"),
+                crate::i18n::tr(
+                    "To samo dla drugiego progu: po 2 s bezczynności dysk może przejść w głębszy stan, z którego wraca do 100 ms. Wartość 0 ms to wyklucza. Dotyczy aktywnego planu zasilania (zasilanie sieciowe).",
+                    "The same for the second threshold: after 2 s of idle the drive may enter a deeper state, and returning from it takes up to 100 ms. A value of 0 ms rules that out. Applies to the active power plan (AC power).",
                 ),
             ),
             _ => (
@@ -2309,7 +2347,9 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
 /// zmiany zrobione wcześniejszą wersją programu.
 #[cfg(windows)]
 fn user_registry_item(key: &str) -> bool {
+    // SystemResponsiveness: pozycja wycofana - brak pomiarów korzyści.
     key == "windowed_games"
+        || key == "responsiveness"
         || REG_TWEAKS
             .iter()
             .any(|t| t.key == key && t.root == reg::HKCU)

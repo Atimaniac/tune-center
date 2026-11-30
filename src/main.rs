@@ -54,6 +54,7 @@ mod fastload_ui;
 mod fps;
 mod fps_ui;
 mod osd;
+mod repair;
 mod whea;
 mod hw;
 mod hw_names;
@@ -372,6 +373,7 @@ struct App {
     fps: fps::Meter,
     whea: whea::Panel,
     osd: osd::Osd,
+    repair: repair::Panel,
     /// Zakładka BENCH (test wydajności i stress test).
     bench: bench_tab::BenchTab,
     /// Temperatura procesora z kafelków SENSORS (co sekundę).
@@ -541,6 +543,7 @@ impl App {
             dpc: dpc::Dpc::new(),
             fps: fps::Meter::default(),
             whea: whea::Panel::default(),
+            repair: Default::default(),
             osd: {
                 let ctx = cc.egui_ctx.clone();
                 osd::Osd::start(if demo { None } else { Some(osd_settings) }, move || ctx.request_repaint())
@@ -1797,6 +1800,7 @@ impl eframe::App for App {
                                 c.power_plan_game = s.game;
                                 c.power_plan_idle = s.idle;
                                 c.game_p_cores = s.p_cores;
+                                c.game_no_eco = s.no_eco;
                                 c.save();
                             }
                         }
@@ -1804,6 +1808,7 @@ impl eframe::App for App {
                             let (elevated, c, plan) = (self.elevated, &mut self.fans.config, &self.power_plan);
                             let irq_panel = &mut self.dpc.irq;
                             let whea = &mut self.whea;
+                            let repair = &mut self.repair;
                             self.tune.ui(ui, elevated, &mut |ui| {
                                 // Rdzeń obsługujący kartę graficzną nie zasypia w trakcie gry.
                                 let (game, cpu, error) = plan.awake();
@@ -1891,6 +1896,8 @@ impl eframe::App for App {
                                 ui.add_space(4.0);
                                 // Błędy sprzętowe z dziennika Windows.
                                 whea.ui(ui);
+                                // Ustawienia zmienione przez cudze paczki poprawek.
+                                repair.ui(ui, elevated);
                                 ui.add_space(6.0);
                             });
                         }
@@ -2091,6 +2098,7 @@ fn plan_settings(c: &config::Config, demo: bool) -> power_plan::Settings {
         idle: c.power_plan_idle.clone(),
         keep_awake: c.gpu_core_awake && !demo,
         p_cores: c.game_p_cores && !demo,
+        no_eco: c.game_no_eco && !demo,
         slow_sensors: c.sensors_slow_in_game && !demo,
     }
 }
