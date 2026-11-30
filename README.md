@@ -5,7 +5,7 @@
 # Tune Center
 
 **One window to tune and monitor your Windows gaming PC.**<br>
-GPU overclocking and V/F curve, NVIDIA driver settings and DLSS overrides, CPU power limits and undervolting, fan curves, sensors, power draw and Windows latency tweaks – in a single lightweight app.
+GPU overclocking and V/F curve, NVIDIA driver settings and DLSS overrides, CPU power limits and undervolting, fan curves, sensors, power draw, an in-game overlay, FPS and stutter analysis and Windows latency tweaks – in a single lightweight app.
 
 [![Latest release](https://img.shields.io/github/v/release/Atimaniac/tune-center?style=for-the-badge&color=38b6ff&label=release)](https://github.com/Atimaniac/tune-center/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Atimaniac/tune-center/total?style=for-the-badge&color=1f6fb2)](https://github.com/Atimaniac/tune-center/releases)
@@ -26,13 +26,14 @@ GPU overclocking and V/F curve, NVIDIA driver settings and DLSS overrides, CPU p
 Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Master, FanControl, HWiNFO and a handful of registry tweaks. Tune Center puts the everyday parts of all of them into **one native app** (Rust, ~10 MB) that starts with Windows, sits in the tray and gets out of your way.
 
 - 🎮 **GPU** – core/memory clock offsets, a drag-and-drop **V/F curve editor** for undervolting, 5 profiles, apply on startup.
-- 🟢 **NVIDIA control panel** – 3D settings (global and per game), **DLSS overrides like the NVIDIA App** (presets, mode, Frame Generation), display, color/HDR, G-SYNC – using only the public NVAPI SDK.
+- 🟢 **NVIDIA control panel** – 3D settings (global and per game), **DLSS overrides like the NVIDIA App** (presets, mode, Frame Generation), Smooth Motion, RTX HDR and RTX Dynamic Vibrance, the DLSS indicator, **DLSS / FSR / XeSS versions in installed games** with library replacement and a backup of the original, display, color/HDR, G-SYNC.
 - 🔴🔵 **RADEON and INTEL** – AMD cards get 3D settings, FSR and FreeSync; Intel Xe and Arc get 3D settings, ARC SYNC and display; older Intel graphics get a basic panel with Windows display and graphics settings.
 - ⚡ **Shader pre-compilation** – compile a game's shaders ahead of time, from the game files alone (Unity, Unreal Engine DX11 and DX12, Dagor, Source 2, REDengine 3, RAGE, ForzaTech, Santa Monica, Northlight, Luminous, Frostbite, CRYENGINE, Snowdrop, Nixxes, Stingray, Tank, Zouna, Dawn, DirectX 12 games whose shaders carry their root signature and other DirectX 11 games) so the first match doesn't stutter, and clean the shader cache with one click.
 - 🧠 **CPU** – Intel PL1/PL2, voltage offsets, IccMax and turbo ratios with an XTU-style live monitor; AMD Ryzen Curve Optimizer per core and PBO limits.
 - 🌀 **Fans** – motherboard and GPU fans: auto, fixed or temperature curve, with profiles that switch automatically while a game runs.
 - 🌡️ **Sensors & power** – key temperatures and CPU/GPU power with 2-minute charts, session energy and its cost.
-- 🛠️ **TUNE** – Windows latency and DPC settings with a backup of the original values and one-click restore.
+- 🛠️ **TUNE** – Windows latency and DPC settings with a backup of the original values and one-click restore, a repair for settings left behind by "optimizer" programs, a **Stutter** analyzer (DPC and ISR time per driver), **FPS measurement** with 1% low, a frame-time chart and likely hitch causes, Fast Load (games in RAM) and a per-game power plan.
+- 📊 **OSD** – the program's own in-game overlay: FPS, 1% low, hitch count, GPU usage, temperature and memory, CPU temperature and the game's DLSS version, as a column or a bar, switched with a keyboard shortcut. An ordinary click-through window – nothing is injected into the game.
 - ⏱️ **BENCH** – CPU-Z-style single-thread and multi-thread score, a CPU stress test that verifies every calculation (catches unstable undervolts) and stops at a temperature limit, and a 2-minute graphics card stability test with a result window, clock/temperature/power charts and a comparable score.
 - 💡 **RGB** – one tab for all lighting: one color (with brightness), hardware effects (breathing, flashing, color cycle, rainbow wave – whatever the device supports) with speed, or off, on every device or per device, or leave it to the device. RAM with an ENE controller (G.Skill Trident Z RGB and others, Intel and AMD chipsets), Corsair RAM (Vengeance RGB PRO), Skydimo LED strips, Logitech G keyboards and mice (HID++), NVIDIA cards with lighting zones in the driver, and – not yet tested on real hardware – ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro and MSI Mystic Light. Nothing is written to device memory.
 - 🔄 **Auto-update** – checks GitHub every 15 minutes and updates silently with one click; also notifies you about new NVIDIA Game Ready drivers and installs just the driver with one click.

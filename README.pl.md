@@ -26,8 +26,13 @@ przełącza się przyciskami w nagłówku, obok logo:
   oraz licznik energii zużytej w bieżącej sesji; rozładowująca się bateria
   laptopa pokazuje pobór całego komputera.
 - **TUNE** - ustawienia Windows wpływające na opóźnienia i DPC (z kopią
-  oryginalnych wartości i przywracaniem), Fast Load (gry w pamięci RAM,
-  gotowość do DirectStorage) i plan zasilania przełączany dla gier.
+  oryginalnych wartości i przywracaniem), naprawa po programach do
+  "optymalizacji", Stutter (czasy DPC i ISR sterowników), pomiar FPS z
+  1% low, wykresem czasu klatek i przyczynami zacięć, Fast Load (gry w
+  pamięci RAM, gotowość do DirectStorage), plan zasilania przełączany dla
+  gier oraz OSD - własna nakładka w grze (FPS, 1% low, zacięcia, odczyty
+  karty i procesora, wersja DLSS) włączana skrótem klawiszowym, bez
+  wstrzykiwania czegokolwiek do gry.
 - **RGB** - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart
   NVIDIA i (nietestowane) ASUS Aura, Gigabyte RGB Fusion 2, Corsair i MSI
   Mystic Light: jeden kolor, wyłączenie albo efekt urządzenia.
