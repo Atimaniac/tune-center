@@ -2070,6 +2070,9 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+/// Nazwa programu: tytuł okna, ikona w zasobniku, blokada jednej kopii.
+pub const APP_TITLE: &str = "Tune Center";
+
 /// Wątek z nazwą (widoczną w narzędziach diagnostycznych i przy pomiarach CPU).
 pub fn spawn<F, T>(name: &str, f: F) -> std::thread::JoinHandle<T>
 where

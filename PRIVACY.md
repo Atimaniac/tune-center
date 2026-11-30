@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 23 November 2026
+Last updated: 30 November 2026
 
 Tune Center is a free, open-source Windows program published by Atimaniac at
 https://github.com/Atimaniac/tune-center. This policy describes what the
@@ -30,6 +30,12 @@ The program saves these files in its own folder:
 | `tunecenter-config.json`, `gpu-*.json` | Your settings and profiles, including the folders of games you assigned profiles to |
 | `tunecenter-crash.log` | Crash reports: program version, time, error code and the module that failed |
 | `tunecenter-diagnostics.txt` | The compatibility report, created only when you run the compatibility check |
+| `tunecache-config.json` | Settings of the separate Tune Cache program, including excluded folders |
+| `tunecache-state.json` | Tune Cache: paths of files read from the watched drives and the numbers of their fragments (no file contents) |
+
+Tune Cache (the separate `tunecache.exe` program) watches file reads only
+while it is running, makes no internet connections and sends nothing. The
+"Clear learned data" button deletes the learned data.
 
 Sensor history shown in the charts covers the last 120 seconds and is kept
 only in memory.

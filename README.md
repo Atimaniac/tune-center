@@ -34,6 +34,7 @@ Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Ma
 - 🌡️ **Sensors & power** – key temperatures and CPU/GPU power with 2-minute charts, session energy and its cost.
 - 🛠️ **TUNE** – Windows latency and DPC settings with a backup of the original values and one-click restore.
 - ⏱️ **BENCH** – CPU-Z-style single-thread and multi-thread score, a CPU stress test that verifies every calculation (catches unstable undervolts) and stops at a temperature limit, and a 2-minute graphics card stability test with a result window, clock/temperature/power charts and a comparable score.
+- 💾 **Tune Cache** – a separate program (`tunecache.exe`) that uses RAM as a read cache for your drives, modelled on PrimoCache but without a driver: it learns what is read often and keeps it in memory, also after a reboot.
 - 💡 **RGB** – one tab for all lighting: one color (with brightness), hardware effects (breathing, flashing, color cycle, rainbow wave – whatever the device supports) with speed, or off, on every device or per device, or leave it to the device. RAM with an ENE controller (G.Skill Trident Z RGB and others, Intel and AMD chipsets), Corsair RAM (Vengeance RGB PRO), Skydimo LED strips, Logitech G keyboards and mice (HID++), NVIDIA cards with lighting zones in the driver, and – not yet tested on real hardware – ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro and MSI Mystic Light. Nothing is written to device memory.
 - 🔄 **Auto-update** – checks GitHub every 15 minutes and updates silently with one click; also notifies you about new NVIDIA Game Ready drivers and installs just the driver with one click.
 
@@ -110,6 +111,20 @@ Windows and driver settings recommended by Microsoft, NVIDIA and hardware vendor
 
 **OSD** – the program's own overlay with readings on the game screen. It appears by itself when a game from the installed games list runs and disappears when it closes. It is an ordinary always-on-top Windows window that lets clicks through – nothing is injected into the game. It works in windowed and borderless fullscreen games; in exclusive fullscreen (older games) it is not visible. It hides when you switch to another window and returns with the game. Readings, each of which can be turned off: FPS, 1% low (from the last few minutes of play), hitch count since the game started, GPU core usage, GPU temperature, GPU memory in use, CPU temperature and the DLSS version from the game's file. FPS, 1% low and hitches come from the same measurement as the FPS page (administrator rights needed); a measurement started by the overlay is not added to the history. Layout: a column in a screen corner or a one-row bar, any of the four corners, text size 12–36 px, with a preview on the page and a button that shows a sample on screen for 5 seconds. Two system-wide keyboard shortcuts, working in a game and with the program window in the tray: show / hide the overlay, and the NVIDIA driver's own **DLSS indicator** (the DLSS version really in use, preset and render resolution). A letter or digit needs Ctrl or Alt; F1–F12, Insert, Delete, Home, End, Page Up and Page Down also work alone. Changing the driver indicator needs administrator rights, and a game may read it only at start.
 
+### Tune Cache – RAM cache for your drives (separate program)
+
+<img src="docs/screenshots/tunecache.png" width="700" alt="Tune Cache">
+
+`tunecache.exe` is a separate program installed next to Tune Center (its own Start menu shortcut and tray icon). It does what the RAM read cache in PrimoCache does: data that is often read from a drive is kept in RAM, so programs get it from memory instead of the drive – also after a reboot. It works for every program, not only games.
+
+- **Learning** (administrator) – watches which parts of files are read from the chosen drives using Windows ETW (Microsoft-Windows-Kernel-File provider). Observation only; it stores the file path and 1 MB fragment numbers, never the contents.
+- **Choosing** – every fragment has a score that grows with each 10 minutes of use in which it was read and halves after about 83 hours of computer use without a read. The highest scores go into memory, up to the limit (a quarter of RAM by default).
+- **Keeping in memory** – the chosen fragments are read with an ordinary file read, so Windows keeps them in its cache, and are read again every few minutes (5 by default) so that Windows does not drop them as long unused. A refresh of data already in memory takes a moment and does not touch the drive.
+- **After a reboot** – the learned data is saved (`tunecache-state.json`); with *Start with Windows* it is loaded back into memory a minute after the system starts.
+- **Safe by design** – no driver is installed and writes go to the drive exactly as before. Files are opened read-only with full sharing, so other programs can write, move and delete them. The memory is not reserved: it stays in the Windows cache, which the system hands back to programs when they need it, and the program keeps less when memory is short. Cloud-only files (OneDrive) are skipped.
+
+How it differs from PrimoCache: PrimoCache is a kernel driver that intercepts every block read and write. Tune Cache has no driver and relies on the Windows cache, so it does **not** help programs that bypass that cache (unbuffered reads, DirectStorage games, some databases and virtual machines), has **no deferred write** (holding writes in RAM needs a driver and risks data loss on a power cut) and no SSD second level. The gain is largest on hard drives and SATA SSDs and small on a fast NVMe drive. The program has not yet been checked on many computers.
+
 ### BENCH
 Single-thread and multi-thread CPU score (10 s each, own scale for before/after comparisons on the same PC) with a history of the last 10 results. Stress test on all threads (AVX2 + FMA when available) for 5–60 minutes or until stopped: live CPU temperature and power charts, automatic stop at 85/90/95 °C, and a count of calculation errors – any error means the CPU settings are unstable.
 
@@ -144,7 +159,7 @@ Tune Center changes clocks, voltages, power limits, fan speeds and system settin
 
 ```powershell
 # Rust (stable, MSVC), Inno Setup 6
-.\build.ps1             # cargo build --release, PawnIO modules -> dist\
+.\build.ps1             # cargo build --release (tunecenter.exe, tunecache.exe), PawnIO modules -> dist\
 .\build-installer.ps1   # installer -> installer-output\TuneCenter-Setup.exe
 ```
 

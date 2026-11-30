@@ -22,6 +22,9 @@
 #define AppVersion "0.48.1"
 #define AppGuid "2F9C1B7A-4D3E-4E8B-B1C6-7A5D0E9F3C42"
 #define AppExe "tunecenter.exe"
+; Tune Cache - osobny program instalowany razem z Tune Center.
+#define CacheName "Tune Cache"
+#define CacheExe "tunecache.exe"
 
 [Setup]
 AppId={{{#AppGuid}}
@@ -111,10 +114,11 @@ Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:Gro
 
 [Files]
 ; Wlasnych ustawien i plikow debugowania nie pakujemy do instalatora.
-Source: "dist\*"; DestDir: "{app}"; Excludes: "*.pdb,*crash*.log,tunecenter-config.json,pctune-config.json,gpu-profile.json,gpu-profiles.json,gpu-settings.json,gpu-autoapply.pending,default-language.txt,oled-fix.json,tunecenter-diagnostics*.txt,tunecenter-fastload.json,tunecenter-fps.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\*"; DestDir: "{app}"; Excludes: "*.pdb,*crash*.log,tunecenter-config.json,pctune-config.json,gpu-profile.json,gpu-profiles.json,gpu-settings.json,gpu-autoapply.pending,default-language.txt,oled-fix.json,tunecenter-diagnostics*.txt,tunecenter-fastload.json,tunecenter-fps.json,tunecache-config.json,tunecache-state.json,tunecache-state.json.tmp"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
+Name: "{group}\{#CacheName}"; Filename: "{app}\{#CacheExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
@@ -128,6 +132,8 @@ Filename: "{cmd}"; Parameters: "/C winget upgrade --id namazso.PawnIO --exact --
 Filename: "{app}\{#AppExe}"; Description: "{cm:RunApp}"; Flags: nowait postinstall skipifsilent
 ; Po cichej aktualizacji (przycisk "Zainstaluj" w programie) program wraca sam.
 Filename: "{app}\{#AppExe}"; Flags: nowait; Check: SilentUpgrade
+; Tune Cache dzialal przed aktualizacja - wraca zminimalizowany.
+Filename: "{app}\{#CacheExe}"; Parameters: "--minimized"; Flags: nowait; Check: CacheWasRunning
 
 [InstallDelete]
 ; Pozostalosc po procesie czujnikow na .NET 8 (w .NET 11 ta biblioteka jest wbudowana).
@@ -151,6 +157,7 @@ Type: filesandordirs; Name: "{app}\es-ES"
 [UninstallRun]
 ; Usuwa zadanie autostartu utworzone przez opcje "Uruchamiaj z systemem".
 Filename: "schtasks"; Parameters: "/Delete /TN TuneCenter /F"; Flags: runhidden; RunOnceId: "RemoveAutostart"
+Filename: "schtasks"; Parameters: "/Delete /TN TuneCache /F"; Flags: runhidden; RunOnceId: "RemoveCacheAutostart"
 
 [UninstallDelete]
 Type: files; Name: "{app}\tunecenter-config.json"
@@ -159,6 +166,8 @@ Type: files; Name: "{app}\gpu-profiles.json"
 Type: files; Name: "{app}\gpu-settings.json"
 Type: files; Name: "{app}\gpu-autoapply.pending"
 Type: files; Name: "{app}\default-language.txt"
+Type: files; Name: "{app}\tunecache-config.json"
+Type: files; Name: "{app}\tunecache-state.json"
 
 [Code]
 const
@@ -167,6 +176,13 @@ const
 var
   { Wersja juz zainstalowanego programu; pusta przy pierwszej instalacji. }
   InstalledVersion: String;
+  { Tune Cache dzialal, gdy instalator go zamykal. }
+  CacheRunning: Boolean;
+
+function CacheWasRunning: Boolean;
+begin
+  Result := CacheRunning;
+end;
 
 function IsUpgrade: Boolean;
 begin
@@ -268,6 +284,14 @@ begin
   Sleep(2500);
   Exec(TaskKill, '/IM sensor-bridge.exe /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(500);
+  { Tune Cache: prosba o zamkniecie (zapisuje poznane dane), potem na sile. }
+  CacheRunning := Exec(TaskKill, '/IM {#CacheExe}', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if CacheRunning then
+  begin
+    Sleep(2000);
+    Exec(TaskKill, '/IM {#CacheExe} /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Sleep(500);
+  end;
 end;
 
 function NeedsPawnIO: Boolean;

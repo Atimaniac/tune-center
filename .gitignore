@@ -12,6 +12,8 @@ gpu-settings.json
 gpu-autoapply.pending
 tunecenter-fastload.json
 tunecenter-fps.json
+tunecache-config.json
+tunecache-state.json
 
 # Notatki robocze (tylko lokalnie)
 /CLAUDE.md

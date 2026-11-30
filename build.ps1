@@ -7,6 +7,9 @@ New-Item -ItemType Directory -Force -Path dist | Out-Null
 Write-Host "== Krok 1/2: Rust (cargo build) =="
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build nie powiodl sie (kod $LASTEXITCODE). Blad jest powyzej." }
+# Tune Cache - osobny program (pamiec RAM jako pamiec podreczna odczytow z dysku).
+cargo build --release -p tunecache
+if ($LASTEXITCODE -ne 0) { throw "cargo build -p tunecache nie powiodl sie (kod $LASTEXITCODE). Blad jest powyzej." }
 
 # Pozostalosci dawnego procesu czujnikow (.NET, LibreHardwareMonitor) z
 # poprzednich budowan - program od 0.42.0 czyta czujniki sam.
@@ -16,6 +19,7 @@ $old = @("sensor-bridge.*", "LibreHardwareMonitorLib.dll", "BlackSharp.Core.dll"
 foreach ($o in $old) { Remove-Item "dist\$o" -Recurse -Force -ErrorAction SilentlyContinue }
 
 Copy-Item target\release\tunecenter.exe dist\ -Force
+Copy-Item target\release\tunecache.exe dist\ -Force
 Copy-Item THIRD-PARTY.md dist\ -Force
 Copy-Item LICENSE, PRIVACY.md, PRIVACY.pl.md dist\ -Force
 
@@ -69,3 +73,4 @@ try {
 
 Write-Host ""
 Write-Host "Gotowe. Uruchom dist\tunecenter.exe (CPU, czujniki procesora i LED wymagaja administratora)."
+Write-Host "Tune Cache: dist\tunecache.exe (sledzenie odczytow wymaga administratora)."

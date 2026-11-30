@@ -1,6 +1,6 @@
 # Polityka prywatności
 
-Ostatnia aktualizacja: 23 listopada 2026
+Ostatnia aktualizacja: 30 listopada 2026
 
 Tune Center to darmowy program o otwartym kodzie dla systemu Windows,
 publikowany przez Atimaniac pod adresem
@@ -31,6 +31,12 @@ Program zapisuje w swoim folderze następujące pliki:
 | `tunecenter-config.json`, `gpu-*.json` | Twoje ustawienia i profile, w tym foldery gier, którym przypisałeś profil |
 | `tunecenter-crash.log` | Raporty awarii: wersja programu, czas, kod błędu i moduł, który zawiódł |
 | `tunecenter-diagnostics.txt` | Raport zgodności, tworzony tylko po uruchomieniu diagnostyki zgodności |
+| `tunecache-config.json` | Ustawienia osobnego programu Tune Cache, w tym wyłączone foldery |
+| `tunecache-state.json` | Tune Cache: ścieżki plików czytanych z obserwowanych dysków i numery ich fragmentów (bez zawartości plików) |
+
+Tune Cache (osobny program `tunecache.exe`) obserwuje odczyty plików tylko
+wtedy, gdy jest uruchomiony, nie łączy się z internetem i niczego nie wysyła.
+Poznane dane usuwa przycisk "Wyczyść poznane dane".
 
 Historia odczytów na wykresach obejmuje ostatnie 120 sekund i jest trzymana
 wyłącznie w pamięci.

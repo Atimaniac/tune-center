@@ -9,7 +9,9 @@
 //! ukrycie okna ich nie zatrzymuje.
 
 /// Tytuł głównego okna; po nim wyszukujemy okno do ukrycia i przywrócenia.
-pub const WINDOW_TITLE: &str = "Tune Center";
+/// Moduł jest wspólny dla Tune Center i Tune Cache - każdy program podaje
+/// swoją nazwę w `APP_TITLE`.
+pub const WINDOW_TITLE: &str = crate::APP_TITLE;
 
 #[cfg(windows)]
 mod imp {
@@ -64,6 +66,11 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// Nazwa programu bez spacji ("TuneCenter") - do nazw obiektów systemu.
+    fn app_id() -> String {
+        WINDOW_TITLE.replace(' ', "")
+    }
+
     /// Czy działa obszar powiadomień (zasobnik) powłoki. Explorer i powłoki,
     /// które go zastępują, tworzą okno klasy `Shell_TrayWnd` - do niego trafiają
     /// ikony z `Shell_NotifyIcon`. Bez niego ikony nie widać, więc okna nie
@@ -105,7 +112,7 @@ mod imp {
             .unwrap_or_default()
             .to_lowercase()
             .replace(['\\', ':'], "/");
-        let name = wide(&format!("Local\\TuneCenter.Instance.{dir}"));
+        let name = wide(&format!("Local\\{}.Instance.{dir}", app_id()));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             // Uchwyt zostaje otwarty do końca procesu (celowo nie zamykamy).
@@ -292,7 +299,7 @@ mod imp {
     /// Menu pod prawym przyciskiem: Pokaż / Zakończ.
     unsafe fn popup_menu(hwnd: Hwnd) {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let show: Vec<u16> = wide(crate::i18n::tr("Pokaż Tune Center", "Show Tune Center"));
+        let show: Vec<u16> = wide(&crate::trf!("Pokaż {}", "Show {}", WINDOW_TITLE));
         let quit: Vec<u16> = wide(crate::i18n::tr("Zakończ", "Quit"));
         let _ = AppendMenuW(menu, MF_STRING, ID_SHOW, PCWSTR(show.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, PCWSTR(quit.as_ptr()));
@@ -424,7 +431,7 @@ mod imp {
     fn tray_thread(rgba: Vec<u8>, w: u32, h: u32, visible: bool, ready: std::sync::mpsc::Sender<Result<isize, String>>) {
         // SAFETY: okno i ikona tworzone i niszczone w tym wątku.
         unsafe {
-            let class = wide("TuneCenter.Tray");
+            let class = wide(&format!("{}.Tray", app_id()));
             let Ok(module) = GetModuleHandleW(None) else {
                 let _ = ready.send(Err("GetModuleHandleW".into()));
                 return;

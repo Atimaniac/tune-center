@@ -3102,6 +3102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunecache"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "serde",
+ "serde_json",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "tunecenter"
 version = "0.48.1"
 dependencies = [

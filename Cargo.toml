@@ -7,6 +7,10 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/Atimaniac/tune-center"
 description = "Tune Center: karta graficzna (Nvidia, AMD), wentylatory, czujniki i pobor mocy w jednym oknie (Windows)"
 
+# Tune Cache (tunecache.exe) - osobny program w tym samym repozytorium.
+[workspace]
+members = ["tunecache"]
+
 [dependencies]
 # Renderer glow (OpenGL), jak do wersji 0.29; bez wgpu (domyślnego od 0.30).
 eframe = { version = "0.37", default-features = false, features = [

@@ -28,6 +28,8 @@ przełącza się przyciskami w nagłówku, obok logo:
 - **TUNE** - ustawienia Windows wpływające na opóźnienia i DPC (z kopią
   oryginalnych wartości i przywracaniem), Fast Load (gry w pamięci RAM,
   gotowość do DirectStorage) i plan zasilania przełączany dla gier.
+- **Tune Cache** (osobny program `tunecache.exe`) - pamięć RAM jako pamięć
+  podręczna odczytów z dysku, na wzór PrimoCache, bez sterownika.
 - **RGB** - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart
   NVIDIA i (nietestowane) ASUS Aura, Gigabyte RGB Fusion 2, Corsair i MSI
   Mystic Light: jeden kolor, wyłączenie albo efekt urządzenia.
@@ -67,8 +69,8 @@ W PowerShell, w katalogu projektu:
 
     .\build.ps1
 
-Gotowy program trafia do `dist\` (`tunecenter.exe` i moduły PawnIO w
-`modules\`). Uruchom `dist\tunecenter.exe`. Program działa bez uprawnień
+Gotowy program trafia do `dist\` (`tunecenter.exe`, osobny program
+`tunecache.exe` i moduły PawnIO w `modules\`). Uruchom `dist\tunecenter.exe`. Program działa bez uprawnień
 administratora (karta graficzna, panel Nvidia, kompilacja shaderów, dyski);
 administrator jest potrzebny do zakładki CPU, temperatury i mocy procesora,
 wentylatorów płyty głównej, zmiany HAGS i autostartu - przycisk "Uruchom
@@ -860,6 +862,77 @@ Ograniczenia: przyspiesza się tylko odczyt z dysku - rozpakowywanie danych
 na procesorze trwa tyle samo, więc na szybkim NVMe zysk jest mały, a
 największy na SATA i HDD. Gry z DirectStorage albo odczytem niebuforowanym
 omijają pamięć podręczną Windows i nie zyskują.
+
+## Tune Cache - pamięć RAM dla dysków (osobny program)
+
+`tunecache.exe` to osobny program instalowany razem z Tune Center (własny
+skrót w menu Start, własna ikona w zasobniku). Robi to, co pamięć podręczna
+odczytów w PrimoCache: dane często czytane z dysku trzyma w pamięci RAM, więc
+programy dostają je z pamięci zamiast z dysku - także po ponownym
+uruchomieniu komputera. Działa dla wszystkich programów, nie tylko gier.
+
+Jak to działa:
+
+1. **Poznawanie** (wymaga administratora): program obserwuje, które fragmenty
+   plików są czytane z wybranych dysków - systemowym śledzeniem ETW (dostawca
+   Microsoft-Windows-Kernel-File), sama obserwacja, nic nie jest wstrzykiwane
+   do innych programów. Zapamiętuje ścieżkę pliku i numery fragmentów po
+   1 MB, bez zawartości.
+2. **Wybór**: każdy fragment ma wynik - rośnie o 1 za każde 10 minut pracy,
+   w których był czytany, i spada o połowę po ok. 83 godzinach pracy
+   komputera bez odczytu. Do pamięci trafiają fragmenty o najwyższych
+   wynikach, do ustawionego limitu.
+3. **Trzymanie w pamięci**: wybrane fragmenty są czytane zwykłym odczytem
+   pliku - Windows zostawia je w swojej pamięci podręcznej. Co kilka minut
+   (domyślnie 5) program czyta je ponownie; trwa to chwilę, bo dane są już w
+   pamięci, a Windows dzięki temu nie usuwa ich jako dawno nieużywanych.
+4. **Po restarcie**: poznane dane są zapisane w pliku
+   `tunecache-state.json`. Z opcją *Uruchamiaj z Windows* program minutę po
+   starcie systemu wczytuje je do pamięci, zanim będą potrzebne.
+
+Okno pokazuje: ile danych jest w pamięci i jaki jest limit, jaka część
+odczytów programów pochodziła z trzymanych fragmentów, ile danych program
+poznał, pamięć RAM, czas i szybkość ostatniego odświeżenia (kilka GB/s
+oznacza, że dane były w pamięci) oraz najczęściej czytane pliki. Ustawienia:
+dyski (HDD / SATA SSD / NVMe), wyłączone foldery, limit (domyślnie ćwierć
+RAM), odstęp odświeżania, start z Windows, minimalizowanie do zasobnika,
+wstrzymanie i wyczyszczenie poznanych danych.
+
+Bezpieczeństwo danych i pamięci:
+
+- Program **nie instaluje sterownika** i nie zmienia sposobu, w jaki Windows
+  zapisuje dane. Pliki są otwierane tylko do odczytu, z pełnym
+  współdzieleniem - inne programy mogą je w tym czasie zapisywać, przenosić
+  i usuwać.
+- Pamięć nie jest zarezerwowana na stałe. Dane leżą w pamięci podręcznej
+  Windows, którą system sam oddaje programom, gdy jej potrzebują. Program
+  zostawia zapas (1/8 RAM, od 2 do 8 GB) i przy braku pamięci trzyma mniej.
+- Pliki dostępne tylko w chmurze (OneDrive) są pomijane - odczyt ściągnąłby
+  je z powrotem na dysk.
+
+Czym różni się od PrimoCache (uczciwie):
+
+- PrimoCache to sterownik jądra, który przechwytuje każdy odczyt i zapis na
+  poziomie bloków dysku. Tune Cache działa bez sterownika, na pamięci
+  podręcznej Windows - dlatego nie pomaga programom, które ją omijają
+  (odczyt niebuforowany, gry z DirectStorage, część baz danych i maszyn
+  wirtualnych).
+- **Nie ma opóźnionego zapisu** (Defer-Write). Wstrzymywanie zapisów w RAM
+  wymaga sterownika i grozi utratą danych przy zaniku zasilania; zapisy idą
+  na dysk tak jak zwykle.
+- Nie ma drugiego poziomu na SSD (L2) - jest tylko pamięć RAM.
+- Odczyty są poznawane od chwili uruchomienia programu; plik otwarty
+  wcześniej przez działający program jest widoczny dopiero po ponownym
+  otwarciu.
+
+Największy zysk jest na dyskach talerzowych (HDD) i SATA SSD; na szybkim
+NVMe jest mały. Parametry: `--minimized` (start zminimalizowany, używa go
+autostart), `--demo` (przykładowe dane w oknie, do zrzutów ekranu).
+Ustawienia są w `tunecache-config.json` obok programu.
+
+Program nie był jeszcze sprawdzony na wielu komputerach - po pierwszym
+uruchomieniu warto zajrzeć, czy *Śledzenie odczytów* pokazuje "działa", a
+*Ostatnie odświeżenie* kilka GB/s.
 
 ## TUNE - OSD
 
