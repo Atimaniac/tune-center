@@ -12,7 +12,10 @@
 //!   "exe": "TuneMark.exe" }
 //! ```
 //!
-//! Paczka to archiwum ZIP; `exe` to ścieżka programu wewnątrz archiwum.
+//! Paczka to archiwum TAR (`.tar`, `.tar.gz`, `.tgz`) albo ZIP; `exe` to
+//! ścieżka programu wewnątrz archiwum. Rozpakowuje je `tar.exe` z Windows,
+//! który sam rozpoznaje format (kompresje xz i zstd zna dopiero w Windows 11,
+//! dlatego ich nie przyjmujemy).
 //! Program przyjmuje tylko adresy HTTPS z wydań własnego repozytorium,
 //! sprawdza SHA-256 pobranego pliku i dopiero wtedy rozpakowuje go do
 //! `%LOCALAPPDATA%\TuneCenter\TuneMark\app`. Wydanie `tunemark` musi być
@@ -43,6 +46,8 @@ pub const MANIFEST_URL: &str = "https://github.com/Atimaniac/tune-center/release
 const TRUSTED_PREFIX: &str = "https://github.com/atimaniac/tune-center/releases/download/";
 const RESULT_ARG: &str = "-TuneCenterResult=";
 const POLL: Duration = Duration::from_millis(250);
+/// Rozszerzenia paczek, które rozpakuje `tar.exe` z Windows 10 i 11.
+const ARCHIVES: [&str; 4] = [".tar", ".tar.gz", ".tgz", ".zip"];
 
 /// Opis paczki z hostingu.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -64,7 +69,7 @@ pub fn parse_manifest(json: &str) -> Result<Manifest, String> {
     let name = url.strip_prefix(TRUSTED_PREFIX).unwrap_or("");
     let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     let trusted = match name.split_once('/') {
-        Some((tag, file)) => plain(tag) && plain(file) && !file.contains("..") && file.ends_with(".zip"),
+        Some((tag, file)) => plain(tag) && plain(file) && !file.contains("..") && ARCHIVES.iter().any(|ext| file.ends_with(ext)),
         None => false,
     };
     if !trusted {
@@ -417,7 +422,8 @@ fn install(state: &Arc<Mutex<State>>, stop: &AtomicBool, wake: &(impl Fn() + Sen
     let manifest = fetch_manifest()?;
     let dir = dir().ok_or_else(|| tr("brak folderu danych programu", "no program data folder").to_owned())?;
     std::fs::create_dir_all(&dir).map_err(io)?;
-    let zip = dir.join("download.zip");
+    // Nazwa bez znaczenia: tar rozpoznaje format po zawartości.
+    let zip = dir.join("download.pkg");
     let _ = std::fs::remove_file(&zip);
 
     TuneMark::set(state, Phase::Downloading { done: 0, total: manifest.size });
@@ -458,7 +464,7 @@ fn install(state: &Arc<Mutex<State>>, stop: &AtomicBool, wake: &(impl Fn() + Sen
     let _ = std::fs::remove_file(dir.join("installed.json"));
     let _ = std::fs::remove_dir_all(&app);
     std::fs::create_dir_all(&app).map_err(io)?;
-    // tar.exe (bsdtar) jest częścią Windows 10 i 11 i rozpakowuje ZIP.
+    // tar.exe (bsdtar) jest częścią Windows 10 i 11; rozpakowuje TAR i ZIP.
     let mut child = hidden("tar.exe")
         .arg("-xf")
         .arg(&zip)
@@ -518,6 +524,10 @@ mod tests {
     fn accepts_a_package_from_our_releases() {
         let m = parse_manifest(&manifest("https://github.com/Atimaniac/tune-center/releases/download/tunemark/TuneMark-1.2.0.zip", SUM, "TuneMark.exe")).unwrap();
         assert_eq!((m.version.as_str(), m.size, m.exe.as_str()), ("1.2.0", 10, "TuneMark.exe"));
+        for file in ["TuneMark-1.2.0.tar", "TuneMark-1.2.0.tar.gz", "TuneMark-1.2.0.tgz"] {
+            let url = format!("https://github.com/Atimaniac/tune-center/releases/download/tunemark/{file}");
+            assert!(parse_manifest(&manifest(&url, SUM, "TuneMark.exe")).is_ok(), "{file}");
+        }
         // Program w podfolderze paczki.
         assert!(parse_manifest(&manifest("https://github.com/Atimaniac/tune-center/releases/download/tunemark/a.zip", SUM, "TuneMark/Binaries/Win64/TuneMark.exe")).is_ok());
     }
@@ -529,6 +539,8 @@ mod tests {
             "https://github.com/Other/tune-center/releases/download/tunemark/a.zip",
             "https://github.com.evil.com/Atimaniac/tune-center/releases/download/tunemark/a.zip",
             "https://github.com/Atimaniac/tune-center/releases/download/tunemark/a.exe",
+            "https://github.com/Atimaniac/tune-center/releases/download/tunemark/a.tar.zst",
+            "https://github.com/Atimaniac/tune-center/releases/download/tunemark/a.tar.xz",
             "https://github.com/Atimaniac/tune-center/releases/download/../x/a.zip",
             "https://github.com/Atimaniac/tune-center/releases/download/tunemark/a.zip?x=1",
             "https://github.com/Atimaniac/tune-center/releases/download/tunemark/b/a.zip",

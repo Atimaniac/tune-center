@@ -961,7 +961,7 @@ nie jest cofana. Przy zamykaniu programu w trakcie gry wraca plan "po grze".
   administrator).
 - **GPU Benchmark (Tune Mark)**: test karty graficznej to osobny program
   w Unreal Engine 5 i nie jest dołączony do Tune Center. Przycisk "Pobierz
-  test GPU" pobiera go z wydań tego repozytorium (tylko HTTPS, przed
+  test GPU" pobiera go (paczka TAR albo ZIP) z wydań tego repozytorium (tylko HTTPS, przed
   rozpakowaniem sprawdzana jest suma SHA-256 pliku) do
   `%LOCALAPPDATA%\TuneCenter\TuneMark`; potem przycisk zmienia się w "Uruchom
   test GPU". Test działa we własnym oknie i oddaje wynik (Score) oraz średnie
