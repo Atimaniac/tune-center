@@ -40,6 +40,7 @@ wyłącznie w pamięci.
 | Kiedy | Dokąd | Co jest wysyłane |
 | --- | --- | --- |
 | Sprawdzanie aktualizacji programu: przy starcie i co 15 minut działania programu | `api.github.com` | Zapytanie o najnowsze wydanie tego repozytorium z nagłówkiem `User-Agent: TuneCenter` |
+| Pobranie testu karty graficznej: po kliknięciu "Pobierz test GPU" w BENCH | `github.com` | Żądanie pliku z opisem testu i paczki testu z nagłówkiem `User-Agent: TuneCenter` |
 | Pobranie aktualizacji programu: po kliknięciu instalacji | `github.com` | Żądanie pliku instalatora |
 | Sprawdzanie sterownika NVIDIA: około 30 sekund po starcie i co 6 godzin | `www.nvidia.com`, `gfwsl.geforce.com` | Zapytanie o listę produktów NVIDIA, a potem identyfikator modelu Twojej karty graficznej i rodzina wersji Windows |
 | Pobranie sterownika NVIDIA: po kliknięciu instalacji | `download.nvidia.com` | Żądanie paczki sterownika |

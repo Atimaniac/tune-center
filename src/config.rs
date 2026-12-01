@@ -133,9 +133,10 @@ pub struct Config {
     /// Historia wyników zakładki BENCH (najnowszy pierwszy).
     #[serde(default)]
     pub bench_history: Vec<crate::bench::Record>,
-    /// Historia testów karty graficznej (BENCH).
+    /// Historia testów karty graficznej Tune Mark (BENCH). Wyniki dawnego
+    /// testu (`gpu_bench_history`) mają inną skalę i nie są wczytywane.
     #[serde(default)]
-    pub gpu_bench_history: Vec<crate::gpu_bench::Record>,
+    pub tunemark_history: Vec<crate::tunemark::Record>,
     /// Cena energii za kWh do kosztu sesji w zakładce POWER (0 = nie pokazuj).
     #[serde(default = "default_price")]
     pub energy_price: f32,
@@ -201,7 +202,7 @@ impl Default for Config {
             skydimo_color: white(),
             skydimo_brightness: full(),
             bench_history: Vec::new(),
-            gpu_bench_history: Vec::new(),
+            tunemark_history: Vec::new(),
             energy_price: default_price(),
             energy_currency: default_currency(),
             active: String::new(),

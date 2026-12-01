@@ -40,6 +40,7 @@ only in memory.
 | --- | --- | --- |
 | Program update check: at startup and every 15 minutes while the program runs | `api.github.com` | A request for the latest release of this repository, with the header `User-Agent: TuneCenter` |
 | Program update download: when you click install | `github.com` | A request for the installer file |
+| GPU benchmark download: when you click *Download GPU test* in BENCH | `github.com` | A request for the benchmark's description file and package, with the header `User-Agent: TuneCenter` |
 | NVIDIA driver check: about 30 seconds after startup and every 6 hours | `www.nvidia.com`, `gfwsl.geforce.com` | A request for the list of NVIDIA products, then the product identifier of your graphics card model and the Windows version family |
 | NVIDIA driver download: when you click install | `download.nvidia.com` | A request for the driver package |
 | Installation, only for missing components | Microsoft `winget` sources | Requests to install or update PawnIO, if you select it |

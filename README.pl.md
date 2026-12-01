@@ -951,15 +951,14 @@ nie jest cofana. Przy zamykaniu programu w trakcie gry wraca plan "po grze".
   komputerze, np. przed i po undervoltingu. Obok wyniku: najwyższa
   temperatura i moc procesora w trakcie testu (wymagają odczytu przez PawnIO,
   administrator).
-- **Stabilność karty graficznej**: 2 minuty pełnego obciążenia przez
-  Direct3D 11 - obliczenia FP32 na całym rdzeniu, przebieg mieszany
-  (pamięć + obliczenia, największy pobór mocy) i zapis/odczyt 512 MB pamięci
-  karty. Każdy wynik obliczeń i każdy odczyt pamięci jest sprawdzany - błędy
-  oznaczają niestabilne podkręcenie albo undervolting. Po teście pokazuje się
-  okno z wynikiem (GFLOPS FP32 i GB/s pamięci), oceną STABILNA/NIESTABILNA,
-  porównaniem z najlepszym wynikiem oraz średnią/min./maks. i wykresami z
-  2 minut: zegar rdzenia, zegar pamięci, temperatura, pobór mocy. Wyniki
-  pełnych testów trafiają do historii.
+- **GPU Benchmark (Tune Mark)**: test karty graficznej to osobny program
+  w Unreal Engine 5 i nie jest dołączony do Tune Center. Przycisk "Pobierz
+  test GPU" pobiera go z wydań tego repozytorium (tylko HTTPS, przed
+  rozpakowaniem sprawdzana jest suma SHA-256 pliku) do
+  `%LOCALAPPDATA%\TuneCenter\TuneMark`; potem przycisk zmienia się w "Uruchom
+  test GPU". Test działa we własnym oknie i oddaje wynik (Score) oraz średnie
+  FPS, a Tune Center w tym czasie zapisuje najwyższą temperaturę i średni
+  pobór mocy karty. Zamknięcie okna testu przed końcem nie zapisuje wyniku.
 - **Historia**: procesor i karta mają osobne listy 10 ostatnich wyników,
   każdą czyści się osobno.
 

@@ -44,7 +44,6 @@ mod fans;
 mod file_dialog;
 mod game_watch;
 mod gpu;
-mod gpu_bench;
 mod gpu_fans;
 mod gsp;
 mod hags;
@@ -81,6 +80,7 @@ mod shaders;
 mod theme;
 mod tray;
 mod tune;
+mod tunemark;
 mod update;
 mod zstd;
 
@@ -570,12 +570,6 @@ impl App {
             power_hist: history::History::default(),
         };
         app.open_from_args();
-        // Weryfikacja bez klikania: test karty od razu po starcie.
-        if std::env::args().any(|a| a == "--bench-gpu") {
-            app.tab = Tab::Bench;
-            let ctx = cc.egui_ctx.clone();
-            app.bench.start_gpu(move || ctx.request_repaint());
-        }
         app
     }
 
@@ -1105,7 +1099,7 @@ impl App {
                     crate::i18n::tr("SENSORS i POWER - najważniejsze temperatury oraz pobór mocy procesora i karty z licznikiem energii i kosztem; zasilacz z USB (Corsair HXi/RMi, MSI Ai) i bateria laptopa pokazują pobór całego komputera.", "SENSORS and POWER - key temperatures and CPU and card power draw with an energy counter and cost; a USB power supply (Corsair HXi/RMi, MSI Ai) and a laptop battery show the whole computer's power draw."),
                     crate::i18n::tr("TUNE - ustawienia Windows wpływające na opóźnienia i DPC (przełączniki ON/OFF z kopią oryginałów), naprawa po programach do \"optymalizacji\", odczyt błędów sprzętowych WHEA, Stutter (czasy DPC i ISR sterowników, rdzenie przerwań), pomiar FPS z 1% low, wykresem czasu klatek, przyczynami zacięć i historią pomiarów, Fast Load (wczytanie gry do pamięci RAM, profil odczytów gry, gotowość do DirectStorage), plan zasilania przełączany na czas gry (z rdzeniami P i zdejmowaniem trybu wydajności z gry) oraz OSD - własna nakładka w grze z FPS, 1% low, zacięciami, odczytami karty i procesora, włączana skrótem klawiszowym.", "TUNE - Windows settings that affect latency and DPC (ON/OFF switches with a backup of the originals), repair after \"optimizer\" programs, WHEA hardware error readout, Stutter (DPC and ISR times per driver, interrupt cores), FPS measurement with 1% low, a frame-time chart, hitch causes and a run history, Fast Load (loading a game into RAM, per-game read profile, DirectStorage readiness), a power plan switched while a game runs (with P cores and efficiency mode removed from the game) and OSD - the program's own in-game overlay with FPS, 1% low, hitches, graphics card and processor readings, switched with a keyboard shortcut."),
                     crate::i18n::tr("RGB - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart NVIDIA, płyt ASUS, Gigabyte i MSI oraz kontrolerów Corsair: kolor z jasnością, efekty (oddychanie, miganie, cykl kolorów, tęcza - tyle, ile ma dane urządzenie) z szybkością albo wyłączenie.", "RGB - lighting of RAM, Skydimo strips, Logitech G devices, NVIDIA cards, ASUS, Gigabyte and MSI boards and Corsair controllers: color with brightness, effects (breathing, flashing, color cycle, rainbow - as many as the device has) with speed, or off."),
-                    crate::i18n::tr("BENCH - test wydajności procesora i test stabilności karty graficznej.", "BENCH - CPU performance test and graphics card stability test."),
+                    crate::i18n::tr("BENCH - test wydajności procesora i test karty graficznej Tune Mark (pobierany osobno).", "BENCH - CPU performance test and the Tune Mark graphics card benchmark (downloaded separately)."),
                     crate::i18n::tr("OPTIONS - język, autostart, zasobnik, motywy (Tune, Neon Green, Neon City, Crimson) i diagnostyka zgodności ze zgłaszaniem na GitHubie.", "OPTIONS - language, autostart, tray, themes (Tune, Neon Green, Neon City, Crimson) and a compatibility check with GitHub reporting."),
                 ],
             );
@@ -1286,15 +1280,8 @@ impl eframe::App for App {
                     .map(|r| r.watts)
             });
             let m = self.gpu.monitor();
-            let gpu = gpu_bench::Sample {
-                core_mhz: m.core_mhz,
-                mem_mhz: m.mem_mhz,
-                temp: m.details.core_precise_c.or(m.temp_c.map(|t| t as f32)),
-                watts: m.power_w,
-            };
-            let limit = m.details.limit.clone();
-            self.bench
-                .observe(self.cpu_temp, cpu_w, gpu, limit.as_deref());
+            let gpu_temp = m.details.core_precise_c.or(m.temp_c.map(|t| t as f32));
+            self.bench.observe(self.cpu_temp, cpu_w, gpu_temp, m.power_w);
             if let Ok(m) = self.meter.lock() {
                 let mut values: Vec<(String, f32)> = m
                     .rows()
@@ -1910,7 +1897,7 @@ impl eframe::App for App {
                         ui,
                         bench_tab::Histories {
                             cpu: &mut self.fans.config.bench_history,
-                            gpu: &mut self.fans.config.gpu_bench_history,
+                            gpu: &mut self.fans.config.tunemark_history,
                         },
                     ) {
                         self.fans.config.save();

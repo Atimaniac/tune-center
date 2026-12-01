@@ -1,6 +1,6 @@
-//! Zakładka BENCH ("Tune Mark"): test wydajności procesora, test
-//! stabilności karty graficznej (2 min, okno z wynikiem i wykresami) oraz
-//! osobne historie wyników.
+//! Zakładka BENCH ("Tune Mark"): test wydajności procesora, test karty
+//! graficznej (osobny program pobierany na żądanie - `tunemark`) oraz osobne
+//! historie wyników.
 //!
 //! Układ: baner, pod nim dwa wiersze po dwie karty o równej szerokości -
 //! testy (procesor | karta) i historie (procesor | karta). Przy wąskim oknie
@@ -11,7 +11,7 @@ use std::time::Duration;
 use eframe::egui::{self, vec2, Color32, CornerRadius, RichText, Sense};
 
 use crate::bench::{self, Phase, Record};
-use crate::gpu_bench::{self, GpuBench};
+use crate::tunemark::{self, TuneMark};
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme::{self, accent, muted, warn};
@@ -30,56 +30,35 @@ const BANNER_MAX_H: f32 = 181.0;
 
 pub struct BenchTab {
     bench: bench::Bench,
-    gpu: GpuBench,
+    gpu: TuneMark,
     /// Wynik już zapisany do historii (żeby nie dopisywać co klatkę).
     saved: bool,
     gpu_saved: bool,
-    /// Okno z wynikiem testu karty (stan z chwili zakończenia).
-    popup: Option<gpu_bench::State>,
-    /// Wynik ostatniego testu jest pierwszy w historii - porównania z najlepszym
-    /// pomijają go (inaczej test porównywałby się sam ze sobą).
-    just_saved: bool,
     cpu: crate::cpu::CpuInfo,
     banner: Option<egui::TextureHandle>,
 }
 
 pub struct Histories<'a> {
     pub cpu: &'a mut Vec<Record>,
-    pub gpu: &'a mut Vec<gpu_bench::Record>,
+    pub gpu: &'a mut Vec<tunemark::Record>,
 }
 
 impl BenchTab {
     pub fn new() -> Self {
         Self {
             bench: bench::Bench::new(),
-            gpu: GpuBench::new(),
+            gpu: TuneMark::new(),
             saved: true,
             gpu_saved: true,
-            popup: None,
-            just_saved: false,
             cpu: crate::cpu::cpu_info(),
             banner: None,
         }
     }
 
     /// Co sekundę z `App::logic`: odczyty procesora i karty.
-    pub fn observe(
-        &mut self,
-        temp: Option<f32>,
-        watts: Option<f32>,
-        gpu: gpu_bench::Sample,
-        gpu_limit: Option<&str>,
-    ) {
+    pub fn observe(&mut self, temp: Option<f32>, watts: Option<f32>, gpu_temp: Option<f32>, gpu_watts: Option<f32>) {
         self.bench.observe(temp, watts);
-        self.gpu.observe(gpu, gpu_limit);
-    }
-
-    /// Start testu karty (argument `--bench-gpu`).
-    pub fn start_gpu(&mut self, wake: impl Fn() + Send + Sync + 'static) {
-        self.gpu_saved = false;
-        self.popup = None;
-        self.just_saved = false;
-        self.gpu.start(wake);
+        self.gpu.observe(gpu_temp, gpu_watts);
     }
 
     /// Baner na całą szerokość, z zachowaniem proporcji i zaokrąglonymi rogami.
@@ -110,7 +89,7 @@ impl BenchTab {
         let state = self.bench.state();
         let gstate = self.gpu.state();
         let mut changed = false;
-        if state.running() || gstate.running() {
+        if state.running() || gstate.busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         // Zakończony test procesora trafia do historii (raz).
@@ -134,24 +113,24 @@ impl BenchTab {
             self.saved = true;
             changed = true;
         }
-        // Zakończony test karty: historia (tylko pełne 2 min) i okno z wynikiem.
-        // Przy resecie sterownika (TDR) okno też się pokazuje - to wynik testu.
-        if !self.gpu_saved
-            && matches!(
-                gstate.phase,
-                gpu_bench::Phase::Done(_) | gpu_bench::Phase::Failed(_)
-            )
-        {
+        // Zakończony test karty trafia do historii (raz).
+        if let (tunemark::Phase::Done, Some(r), false) = (&gstate.phase, &gstate.result, self.gpu_saved) {
+            h.gpu.insert(
+                0,
+                tunemark::Record {
+                    when: bench::now_text(),
+                    gpu: crate::hw_names::gpu_label().unwrap_or_default().to_owned(),
+                    version: r.version.clone().or(gstate.version.clone()).unwrap_or_default(),
+                    score: r.score,
+                    avg_fps: r.avg_fps,
+                    low1_fps: r.low1_fps,
+                    temp_max: gstate.temp_max,
+                    watts_avg: gstate.watts_avg(),
+                },
+            );
+            h.gpu.truncate(HISTORY);
             self.gpu_saved = true;
-            if gstate.phase == gpu_bench::Phase::Done(true) {
-                if let Some(r) = gpu_record(&gstate) {
-                    h.gpu.insert(0, r);
-                    self.just_saved = true;
-                    h.gpu.truncate(HISTORY);
-                    changed = true;
-                }
-            }
-            self.popup = Some(gstate.clone());
+            changed = true;
         }
 
         egui::ScrollArea::vertical()
@@ -164,12 +143,11 @@ impl BenchTab {
                 let two = full >= 980.0;
                 // Szerokość treści karty (bez marginesów i obwódki).
                 let w = if two { (full - GAP) / 2.0 } else { full } - 2.0 * PAD - 4.0;
-                let best = best_gflops(&h.gpu[usize::from(self.just_saved).min(h.gpu.len())..]);
                 if two {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         ui.vertical(|ui| self.cpu_card(ui, &state, w, ROW1_H));
-                        ui.vertical(|ui| self.gpu_card(ui, &gstate, best, w, ROW1_H));
+                        ui.vertical(|ui| self.gpu_card(ui, &gstate, w, ROW1_H));
                     });
                     ui.add_space(GAP);
                     ui.horizontal_top(|ui| {
@@ -180,7 +158,7 @@ impl BenchTab {
                 } else {
                     self.cpu_card(ui, &state, w, 0.0);
                     ui.add_space(GAP);
-                    self.gpu_card(ui, &gstate, best, w, 0.0);
+                    self.gpu_card(ui, &gstate, w, 0.0);
                     ui.add_space(GAP);
                     changed |= cpu_history(ui, h.cpu, w, 0.0);
                     ui.add_space(GAP);
@@ -188,8 +166,6 @@ impl BenchTab {
                 }
             });
 
-        let skip = usize::from(self.just_saved).min(h.gpu.len());
-        self.popup_ui(ui.ctx(), best_gpu(&h.gpu[skip..]));
         changed
     }
 
@@ -244,7 +220,7 @@ impl BenchTab {
                     if theme::primary_button(ui, None, tr("Zatrzymaj", "Stop"), true).clicked() {
                         self.bench.stop();
                     }
-                } else if theme::primary_button(ui, Some(Icon::Bench), tr("Uruchom test CPU", "Run CPU test"), !self.gpu.state().running()).clicked() {
+                } else if theme::primary_button(ui, Some(Icon::Bench), tr("Uruchom test CPU", "Run CPU test"), !self.gpu.state().busy()).clicked() {
                     self.saved = false;
                     let ctx = ui.ctx().clone();
                     self.bench.start_bench(move || ctx.request_repaint());
@@ -253,235 +229,82 @@ impl BenchTab {
         });
     }
 
-    fn gpu_card(&mut self, ui: &mut egui::Ui, s: &gpu_bench::State, best: f64, w: f32, h: f32) {
+    fn gpu_card(&mut self, ui: &mut egui::Ui, s: &tunemark::State, w: f32, h: f32) {
+        use tunemark::Phase as P;
         theme::card(10, PAD as i8).show(ui, |ui| {
             ui.set_width(w);
             ui.set_min_height(h);
-            let adapter = if s.adapter.is_empty() { String::new() } else { format!("{} - ", s.adapter) };
             card_header(
                 ui,
                 Icon::Gpu,
                 "GPU Benchmark",
-                &crate::trf!(
-                    "{}2 minuty pełnego obciążenia: obliczenia FP32 na całym rdzeniu i zapis/odczyt 512 MB pamięci. Każdy wynik jest sprawdzany - błąd oznacza niestabilne zegary. Po teście pokaże się okno z wynikiem i wykresami.",
-                    "{}2 minutes of full load: FP32 math on the whole GPU and 512 MB memory write/read. Every result is verified - an error means unstable clocks. A window with the result and charts opens after the test.",
-                    adapter
-                ),
-            );
-            let progress = if s.started.is_some() {
-                (s.elapsed().as_secs_f32() / gpu_bench::TEST_TIME.as_secs_f32()).min(1.0)
-            } else {
-                0.0
-            };
-            progress_bar(ui, w, progress);
-            let status = match &s.phase {
-                gpu_bench::Phase::Idle => tr("Gotowy.", "Ready.").to_owned(),
-                gpu_bench::Phase::Starting => tr("Przygotowanie (shadery, dobór obciążenia)...", "Preparing (shaders, load tuning)...").to_owned(),
-                gpu_bench::Phase::Running => {
-                    let left = gpu_bench::TEST_TIME.saturating_sub(s.elapsed()).as_secs();
-                    crate::trf!("Test trwa - zostało {left} s", "Running - {left} s left")
-                }
-                gpu_bench::Phase::Done(true) => match s.gflops.filter(|_| best > 0.0) {
-                    Some(g) => crate::trf!("Zakończony: {:+.1}% od najlepszego wyniku.", "Finished: {:+.1}% vs the best result.", (g / best - 1.0) * 100.0),
-                    None => tr("Zakończony.", "Finished.").to_owned(),
+                &match &s.version {
+                    Some(v) => crate::trf!(
+                        "Tune Mark {v} - test karty graficznej w osobnym oknie (Unreal Engine 5). W trakcie testu program zbiera temperaturę i pobór mocy karty.",
+                        "Tune Mark {v} - a graphics card test in its own window (Unreal Engine 5). During the test the program records the card's temperature and power draw."
+                    ),
+                    None => tr(
+                        "Test karty graficznej w osobnym oknie (Unreal Engine 5). Nie jest dołączony do programu - pobierz go, żeby uruchomić.",
+                        "A graphics card test in its own window (Unreal Engine 5). It is not bundled with the program - download it to run it.",
+                    )
+                    .to_owned(),
                 },
-                gpu_bench::Phase::Done(false) => tr("Zatrzymany przed czasem - wynik nie trafia do historii.", "Stopped early - the result is not saved.").to_owned(),
-                gpu_bench::Phase::Failed(e) => crate::trf!("Błąd: {e}", "Error: {e}"),
+            );
+            progress_bar(ui, w, s.progress());
+            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let status = match &s.phase {
+                P::Missing => tr("Test nie jest pobrany.", "The benchmark is not downloaded.").to_owned(),
+                P::Fetching => tr("Sprawdzanie dostępnej wersji...", "Checking the available version...").to_owned(),
+                P::Downloading { done, total } if *total > 0 => crate::trf!("Pobieranie: {:.0} z {:.0} MB", "Downloading: {:.0} of {:.0} MB", mb(*done), mb(*total)),
+                P::Downloading { done, .. } => crate::trf!("Pobieranie: {:.0} MB", "Downloading: {:.0} MB", mb(*done)),
+                P::Verifying => tr("Sprawdzanie sumy kontrolnej pobranego pliku...", "Verifying the downloaded file's checksum...").to_owned(),
+                P::Unpacking => tr("Rozpakowywanie...", "Unpacking...").to_owned(),
+                P::Ready => tr("Gotowy.", "Ready.").to_owned(),
+                P::Running => tr("Test trwa w osobnym oknie. Nie używaj komputera w trakcie testu.", "The test is running in its own window. Don't use the PC during the test.").to_owned(),
+                P::Done => tr("Zakończony.", "Finished.").to_owned(),
+                P::Failed(e) => crate::trf!("Błąd: {e}", "Error: {e}"),
             };
-            let color = if matches!(s.phase, gpu_bench::Phase::Failed(_)) { theme::hot() } else { muted() };
+            let color = match s.phase {
+                P::Failed(_) => theme::hot(),
+                P::Running => warn(),
+                _ => muted(),
+            };
             ui.label(RichText::new(status).size(12.0).color(color));
             ui.add_space(8.0);
 
+            let number = |v: Option<f64>, decimals: usize| v.map_or("-".to_owned(), |v| format!("{v:.decimals$}"));
             let reading = |v: Option<f32>, unit: &str| v.map_or("-".to_owned(), |v| format!("{v:.0} {unit}"));
-            let (err_text, err_color) = if s.started.is_none() {
-                ("-".to_owned(), theme::text())
-            } else if s.errors() == 0 {
-                ("0".to_owned(), theme::ok())
-            } else {
-                (s.errors().to_string(), theme::hot())
-            };
+            let r = s.result.as_ref();
             tiles(
                 ui,
                 w,
                 &[
-                    (tr("Wynik (GFLOPS)", "Score (GFLOPS)"), s.gflops.map_or("-".to_owned(), |g| format!("{g:.0}")), theme::text()),
-                    (tr("Pamięć", "Memory"), s.bandwidth.map_or("-".to_owned(), |b| format!("{b:.0} GB/s")), theme::text()),
-                    (tr("Maks. temp.", "Max temp."), reading(s.stats(|x| x.temp).map(|v| v.2), "°C"), theme::text()),
-                    (tr("Pobór mocy", "Power draw"), reading(s.stats(|x| x.watts).map(|v| v.0), "W"), theme::text()),
-                    (tr("Błędy", "Errors"), err_text, err_color),
+                    (tr("Wynik (Score)", "Score"), number(r.map(|r| r.score), 0), theme::text()),
+                    (tr("Średnie FPS", "Average FPS"), number(r.and_then(|r| r.avg_fps), 1), theme::text()),
+                    (tr("Maks. temp.", "Max temp."), reading(s.temp_max, "°C"), theme::text()),
+                    (tr("Pobór mocy", "Power draw"), reading(s.watts_avg(), "W"), theme::text()),
                 ],
             );
             ui.add_space(14.0);
             ui.vertical_centered(|ui| {
-                if s.running() {
-                    if theme::primary_button(ui, None, tr("Zatrzymaj", "Stop"), true).clicked() {
+                let ctx = ui.ctx().clone();
+                if s.busy() {
+                    let label = if s.running() { tr("Zamknij test", "Close the test") } else { tr("Przerwij pobieranie", "Cancel the download") };
+                    if theme::primary_button(ui, None, label, true).clicked() {
                         self.gpu.stop();
                     }
-                } else {
+                } else if s.installed() {
                     let cpu_busy = self.bench.state().running();
                     if theme::primary_button(ui, Some(Icon::Bench), tr("Uruchom test GPU", "Run GPU test"), !cpu_busy).clicked() {
                         self.gpu_saved = false;
-                        self.popup = None;
-                        self.just_saved = false;
-                        let ctx = ui.ctx().clone();
-                        self.gpu.start(move || ctx.request_repaint());
+                        self.gpu.run(move || ctx.request_repaint());
                     }
-                    if matches!(s.phase, gpu_bench::Phase::Done(_)) && ui.button(tr("Pokaż wynik", "Show result")).clicked() {
-                        self.popup = Some(s.clone());
-                    }
+                } else if theme::primary_button(ui, Some(Icon::Download), tr("Pobierz test GPU", "Download GPU test"), true).clicked() {
+                    self.gpu.download(move || ctx.request_repaint());
                 }
             });
         });
     }
-
-    /// Okno z wynikiem testu karty: wynik, zegary, temperatura, moc i wykresy z 2 minut.
-    fn popup_ui(&mut self, ctx: &egui::Context, best: Option<gpu_bench::Record>) {
-        let Some(s) = &self.popup else { return };
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new(tr("Wynik testu karty graficznej", "Graphics card test result"))
-            .collapsible(false)
-            .resizable(false)
-            .default_width(640.0)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let w = 620.0;
-                ui.set_width(w);
-                ui.label(RichText::new(&s.adapter).color(muted()));
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let score = s.gflops.map_or("-".to_owned(), |g| format!("{g:.0}"));
-                    ui.label(RichText::new(score).size(34.0).strong().color(theme::text()));
-                    ui.label(RichText::new("GFLOPS FP32").color(muted()));
-                    if let Some(bw) = s.bandwidth {
-                        theme::vsep(ui, 26.0);
-                        ui.label(RichText::new(format!("{bw:.0} GB/s")).size(20.0).color(theme::text()));
-                        ui.label(RichText::new(tr("pamięć", "memory")).color(muted()));
-                    }
-                });
-                let (verdict, color) = if let gpu_bench::Phase::Failed(e) = &s.phase {
-                    (crate::trf!("PRZERWANY - {e}", "ABORTED - {e}"), theme::hot())
-                } else if s.errors() == 0 {
-                    (
-                        tr("STABILNA - bez błędów obliczeń i pamięci", "STABLE - no calculation or memory errors").to_owned(),
-                        theme::ok(),
-                    )
-                } else {
-                    (
-                        crate::trf!(
-                            "NIESTABILNA - błędy obliczeń: {}, pamięci: {}. Zmniejsz podkręcenie.",
-                            "UNSTABLE - calculation errors: {}, memory errors: {}. Reduce the overclock.",
-                            s.alu_errors,
-                            s.mem_errors
-                        ),
-                        theme::hot(),
-                    )
-                };
-                crate::history::badge(ui, &verdict, color);
-                if let (Some(b), Some(g)) = (&best, s.gflops) {
-                    ui.label(
-                        RichText::new(crate::trf!(
-                            "Najlepszy wynik: {:.0} GFLOPS ({}) - ten test {:+.1}%",
-                            "Best result: {:.0} GFLOPS ({}) - this test {:+.1}%",
-                            b.gflops,
-                            b.when,
-                            (g / b.gflops - 1.0) * 100.0
-                        ))
-                        .size(12.0)
-                        .color(muted()),
-                    );
-                }
-                if matches!(s.phase, gpu_bench::Phase::Done(false)) {
-                    ui.label(RichText::new(tr("Test zatrzymany przed czasem.", "Test stopped early.")).size(12.0).color(warn()));
-                }
-                ui.add_space(10.0);
-
-                // Wiersze: nazwa | średnio / min / maks. | wykres z 2 minut.
-                let rows: [(&str, &str, Color32, crate::history::Scale, fn(&gpu_bench::Sample) -> Option<f32>); 4] = [
-                    (tr("Zegar rdzenia", "Core clock"), "MHz", accent(), crate::history::Scale::Around(100.0), |x| x.core_mhz),
-                    (tr("Zegar pamięci", "Memory clock"), "MHz", Color32::from_rgb(170, 120, 255), crate::history::Scale::Around(100.0), |x| x.mem_mhz),
-                    (tr("Temperatura", "Temperature"), "°C", theme::hot(), crate::history::Scale::Around(10.0), |x| x.temp),
-                    (tr("Pobór mocy", "Power draw"), "W", warn(), crate::history::Scale::FromZero(50.0), |x| x.watts),
-                ];
-                for (name, unit, color, scale, get) in rows {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(170.0);
-                            ui.label(RichText::new(name).color(theme::text()));
-                            match s.stats(get) {
-                                Some((avg, min, max)) => {
-                                    ui.label(RichText::new(format!("{avg:.0} {unit}")).size(20.0).strong().color(color));
-                                    ui.label(
-                                        RichText::new(crate::trf!("min. {:.0} / maks. {:.0}", "min {:.0} / max {:.0}", min, max))
-                                            .size(11.5)
-                                            .color(muted()),
-                                    );
-                                }
-                                None => {
-                                    ui.label(RichText::new(tr("brak odczytu", "no reading")).color(muted()));
-                                }
-                            }
-                        });
-                        let series: Vec<Option<f32>> = s.samples.iter().map(get).collect();
-                        let u = unit.to_owned();
-                        crate::history::chart(ui, vec2(w - 182.0, 64.0), &series, color, scale, &move |v| format!("{v:.0} {u}"));
-                    });
-                    ui.add_space(6.0);
-                }
-                if let Some((avg, min, _)) = s.stats(|x| x.core_mhz) {
-                    ui.label(
-                        RichText::new(crate::trf!(
-                            "Stałość zegara rdzenia: najniższy {:.1}% średniego.",
-                            "Core clock consistency: lowest {:.1}% of the average.",
-                            min / avg * 100.0
-                        ))
-                        .size(12.0)
-                        .color(muted()),
-                    );
-                }
-                if !s.limits.is_empty() {
-                    ui.label(
-                        RichText::new(crate::trf!(
-                            "Ograniczenia zegarów w teście: {}",
-                            "Clock limits during the test: {}",
-                            s.limits.join(", ")
-                        ))
-                        .size(12.0)
-                        .color(muted()),
-                    );
-                }
-                ui.add_space(8.0);
-                ui.vertical_centered(|ui| {
-                    if theme::primary_button(ui, None, tr("Zamknij", "Close"), true).clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if !open || close {
-            self.popup = None;
-        }
-    }
-}
-
-fn best_gpu(list: &[gpu_bench::Record]) -> Option<gpu_bench::Record> {
-    list.iter()
-        .max_by(|a, b| a.gflops.total_cmp(&b.gflops))
-        .cloned()
-}
-
-fn gpu_record(s: &gpu_bench::State) -> Option<gpu_bench::Record> {
-    Some(gpu_bench::Record {
-        when: bench::now_text(),
-        gpu: s.adapter.clone(),
-        gflops: s.gflops?,
-        bandwidth: s.bandwidth.unwrap_or(0.0),
-        errors: s.errors(),
-        core_avg: s.stats(|x| x.core_mhz).map_or(0.0, |v| v.0),
-        mem_avg: s.stats(|x| x.mem_mhz).map_or(0.0, |v| v.0),
-        temp_max: s.stats(|x| x.temp).map_or(0.0, |v| v.2),
-        watts_avg: s.stats(|x| x.watts).map_or(0.0, |v| v.0),
-    })
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {
@@ -510,10 +333,6 @@ fn stats_row(ui: &mut egui::Ui, w: f32, items: &[(&str, String, Color32)]) {
     });
 }
 
-
-fn best_gflops(list: &[gpu_bench::Record]) -> f64 {
-    list.iter().map(|r| r.gflops).fold(0.0, f64::max)
-}
 
 /// Nagłówek karty testu: duża ikona, tytuł kursywą i opis.
 fn card_header(ui: &mut egui::Ui, icon: Icon, title: &str, text: &str) {
@@ -601,7 +420,7 @@ fn cpu_history(ui: &mut egui::Ui, list: &mut Vec<Record>, w: f32, min_h: f32) ->
 }
 
 /// Historia wyników karty; zwraca `true`, gdy wyczyszczono.
-fn gpu_history(ui: &mut egui::Ui, list: &mut Vec<gpu_bench::Record>, w: f32, min_h: f32) -> bool {
+fn gpu_history(ui: &mut egui::Ui, list: &mut Vec<tunemark::Record>, w: f32, min_h: f32) -> bool {
     let mut cleared = false;
     theme::card(10, PAD as i8).show(ui, |ui| {
         ui.set_width(w);
@@ -614,18 +433,16 @@ fn gpu_history(ui: &mut egui::Ui, list: &mut Vec<gpu_bench::Record>, w: f32, min
             note(ui, tr("Brak wyników.", "No results yet."));
             return;
         }
-        let best = best_gflops(list);
+        let best = list.iter().map(|r| r.score).fold(0.0, f64::max);
         egui::ScrollArea::vertical().id_salt("bench_gpu_history_scroll").max_height((min_h - 60.0).max(160.0)).show(ui, |ui| {
-            egui::Grid::new("bench_gpu_history").num_columns(6).spacing([22.0, 5.0]).striped(true).show(ui, |ui| {
-                column_titles(ui, &[tr("Data", "Date"), tr("Wynik (GFLOPS)", "Score (GFLOPS)"), "GB/s", tr("Maks. temp.", "Max temp."), tr("Moc", "Power"), tr("Błędy", "Errors")]);
+            egui::Grid::new("bench_gpu_history").num_columns(5).spacing([24.0, 5.0]).striped(true).show(ui, |ui| {
+                column_titles(ui, &[tr("Data", "Date"), tr("Wynik (Score)", "Score"), tr("Średnie FPS", "Average FPS"), tr("Maks. temp.", "Max temp."), tr("Moc", "Power")]);
                 for r in list.iter() {
-                    ui.label(RichText::new(&r.when).size(12.5));
-                    ui.label(best_mark(r.gflops, best));
-                    ui.label(RichText::new(format!("{:.0}", r.bandwidth)).size(12.5));
-                    ui.label(RichText::new(format!("{:.0} °C", r.temp_max)).size(12.5));
-                    ui.label(RichText::new(format!("{:.0} W", r.watts_avg)).size(12.5));
-                    let color = if r.errors == 0 { theme::ok() } else { theme::hot() };
-                    ui.label(RichText::new(r.errors.to_string()).size(12.5).color(color));
+                    ui.label(RichText::new(&r.when).size(12.5)).on_hover_text(format!("{} - Tune Mark {}", r.gpu, r.version));
+                    ui.label(best_mark(r.score, best));
+                    ui.label(RichText::new(r.avg_fps.map_or("-".to_owned(), |v| format!("{v:.1}"))).size(12.5));
+                    ui.label(RichText::new(r.temp_max.map_or("-".to_owned(), |t| format!("{t:.0} °C"))).size(12.5));
+                    ui.label(RichText::new(r.watts_avg.map_or("-".to_owned(), |v| format!("{v:.0} W"))).size(12.5));
                     ui.end_row();
                 }
             });

@@ -34,7 +34,7 @@ Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Ma
 - 🌡️ **Sensors & power** – key temperatures and CPU/GPU power with 2-minute charts, session energy and its cost.
 - 🛠️ **TUNE** – Windows latency and DPC settings with a backup of the original values and one-click restore, a repair for settings left behind by "optimizer" programs, a **Stutter** analyzer (DPC and ISR time per driver), **FPS measurement** with 1% low, a frame-time chart and likely hitch causes, Fast Load (games in RAM) and a per-game power plan.
 - 📊 **OSD** – the program's own in-game overlay: FPS, 1% low, hitch count, GPU usage, temperature and memory, CPU temperature and the game's DLSS version, as a column or a bar, switched with a keyboard shortcut. An ordinary click-through window – nothing is injected into the game.
-- ⏱️ **BENCH** – "Tune Mark": a CPU-Z-style single-thread and multi-thread score with the highest temperature and power during the test, and a 2-minute graphics card stability test with a result window, clock/temperature/power charts and a comparable score.
+- ⏱️ **BENCH** – "Tune Mark": a CPU-Z-style single-thread and multi-thread score with the highest temperature and power during the test, and a graphics card benchmark made in Unreal Engine 5 that is downloaded on demand and reports its score and average FPS back to the tab.
 - 💡 **RGB** – one tab for all lighting: one color (with brightness), hardware effects (breathing, flashing, color cycle, rainbow wave – whatever the device supports) with speed, or off, on every device or per device, or leave it to the device. RAM with an ENE controller (G.Skill Trident Z RGB and others, Intel and AMD chipsets), Corsair RAM (Vengeance RGB PRO), Skydimo LED strips, Logitech G keyboards and mice (HID++), NVIDIA cards with lighting zones in the driver, and – not yet tested on real hardware – ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro, MSI Mystic Light, ASRock Polychrome (USB) and Lian Li UNI FAN AL V2 hubs. Nothing is written to device memory.
 - 🔄 **Auto-update** – checks GitHub every 15 minutes and updates silently with one click; also notifies you about new NVIDIA Game Ready drivers and installs just the driver with one click.
 
@@ -58,7 +58,7 @@ Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Ma
 <td><img src="docs/screenshots/rgb.png" alt="RGB"><br><b>RGB</b> – one tab for RAM, LED strips, peripherals and the graphics card</td>
 </tr>
 <tr>
-<td colspan="2" align="center"><img src="docs/screenshots/bench.png" width="50%" alt="Bench"><br><b>BENCH</b> – CPU score and graphics card stability test</td>
+<td colspan="2" align="center"><img src="docs/screenshots/bench.png" width="50%" alt="Bench"><br><b>BENCH</b> – CPU score and graphics card benchmark</td>
 </tr>
 </table>
 
@@ -117,7 +117,7 @@ Windows and driver settings recommended by Microsoft, NVIDIA and hardware vendor
 ### BENCH
 Single-thread and multi-thread CPU score (10 s each, own scale for before/after comparisons on the same PC) with the highest CPU temperature and power during the test. The CPU and the graphics card each have their own history of the last 10 results.
 
-**Graphics card stability** – 2 minutes of full load through Direct3D 11: FP32 math on the whole GPU, a power-heavy mixed memory + math pass and write/read checks of 512 MB of video memory. Every calculation and memory read is verified, so an unstable overclock or undervolt shows up as errors. When the test ends, a window shows the score (GFLOPS FP32 and memory GB/s), STABLE / UNSTABLE, the comparison with your best result, and average/min/max with 2-minute charts of core clock, memory clock, temperature and power draw. Results are kept in the history.
+**GPU Benchmark (Tune Mark)** – the graphics card test is a separate Unreal Engine 5 program and is not bundled. *Download GPU test* fetches it from this repository's releases (HTTPS only, the file's SHA-256 is checked before unpacking) into `%LOCALAPPDATA%\TuneCenter\TuneMark`; the button then becomes *Run GPU test*. The test runs in its own window and returns its score and average FPS; Tune Center records the card's highest temperature and average power draw during the run. The CPU and the graphics card each keep their own history of the last 10 results.
 
 ### OPTIONS and ABOUT
 Both open from the buttons next to *UPDATE* in the bottom-right corner. Polish / English, start with Windows, minimize to tray (single instance – starting it again brings the window back), themes (Tune with an optional light variant, Neon Green, Neon City, Crimson), update checks, energy price, **compatibility check**. ABOUT shows the version, the author, a link to this repository and the license notice. Lighting moved to the RGB tab in 0.28.0 (settings are carried over).
