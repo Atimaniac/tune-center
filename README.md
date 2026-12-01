@@ -176,6 +176,14 @@ The full license text is in [LICENSE](LICENSE); it is also installed next to the
 
 ## Credits
 
-Built with [egui/eframe](https://github.com/emilk/egui) and [PawnIO](https://pawnio.eu). See [THIRD-PARTY.md](THIRD-PARTY.md) for all components and references.
+Built with [egui/eframe](https://github.com/emilk/egui) and [PawnIO](https://pawnio.eu).
+
+Parts of Tune Center are based on other open projects:
+
+- **Shader pre-compilation** – the readers for many game engines are Rust translations of the readers in [SCSKiller](https://github.com/BlueHeisenberg/SCSKiller) (GPL-3.0-or-later). Tune Center is an unofficial, independent program: it is not an SCSKiller build and is not affiliated with its authors.
+- **Motherboard and processor sensors, fan control** – ported from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0).
+- **RGB lighting** – device tables, packet layouts and effect parameters from [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB) (GPL-2.0-or-later).
+
+See [THIRD-PARTY.md](THIRD-PARTY.md) for the full list of components, the files concerned and the licenses.
 
 <sub>Polish documentation: [README.pl.md](README.pl.md)</sub>
