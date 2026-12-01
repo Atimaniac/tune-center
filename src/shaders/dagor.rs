@@ -1,9 +1,15 @@
+// Copyright (c) 2023, Gaijin Entertainment. All rights reserved.
+// Copyright (C) 2026 Atimaniac (Rust code).
+//
+// Parts of this file re-express code of Dagor Engine
+// (https://github.com/GaijinEntertainment/DagorEngine), used under the BSD
+// 3-Clause License; its text is in licenses/DagorEngine-BSD-3-Clause.txt.
+
 //! Czytnik zrzutów shaderów Dagor Engine (`compiledShaders\*.shdump.bin`,
 //! wersja 11.3).
 //!
 //! Format na podstawie otwartego kodu DagorEngine (Gaijin Entertainment,
-//! licencja BSD-3): `shader_layout.h` i `dag_bindump.h`. Kod jest napisany od
-//! nowa w Rust; niczego nie kopiujemy.
+//! licencja BSD-3): `shader_layout.h` i `dag_bindump.h`, odwzorowane w Rust.
 //!
 //! Plik: 64-bajtowy nagłówek (`VSPS`, `dump`, wersja), potem
 //! `CompressedLayout` = rozmiar po rozpakowaniu (u32) i `VecHolder<u8>` ze

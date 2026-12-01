@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is a Rust translation, with changes (2026), of parts of SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// Tank/TankReader.cs and StaticContainer.cs.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Tank (Blizzard: Overwatch z instalacji Steam), ścieżka DirectX 11.
 //! Gra trzyma dane w statycznym kontenerze TACT: `data\.build.config` (tekst
 //! `klucz = wartość`) i pliki `data\data.CCC.AAA`, każdy to ciąg bloków BLTE

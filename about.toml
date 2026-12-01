@@ -1,0 +1,19 @@
+# Konfiguracja cargo-about: noty licencyjne bibliotek Rust wbudowanych w
+# tunecenter.exe (build.ps1 zapisuje je do dist\licenses\RUST-CRATES.txt).
+# Tylko zaleznosci wersji dla Windows, bez narzedzi budowania i testow.
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Licencje dopuszczone w zaleznosciach (wszystkie zgodne z GPL-3.0-or-later).
+# Nowa licencja w zaleznosciach zatrzymuje budowanie, dopoki nie trafi tutaj.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    # Sam Tune Center.
+    "GPL-3.0-or-later",
+]

@@ -1,3 +1,12 @@
+// Copyright (C) OpenRGB contributors: Adam Honse (CalcProgrammer1), Erik Gilling (konkers).
+// Copyright (C) 2026 Atimaniac
+//
+// Register names and the effect layout in this file follow OpenRGB
+// (https://gitlab.com/CalcProgrammer1/OpenRGB, GPL-2.0-or-later): CorsairDRAMController.
+// Used here under the GNU General Public License, version 3 or later.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Podświetlenie pamięci RAM Corsair (Vengeance RGB PRO, Dominator Platinum
 //! RGB i podobne DDR4) na magistrali SMBus.
 //!

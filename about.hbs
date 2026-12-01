@@ -1,0 +1,26 @@
+Tune Center - licencje bibliotek Rust / licenses of the Rust libraries
+======================================================================
+
+tunecenter.exe zawiera wymienione niżej biblioteki. Każda sekcja to jedna
+licencja: lista bibliotek, które jej podlegają, i jej pełny tekst.
+
+tunecenter.exe contains the libraries listed below. Each section is one
+licence: the libraries it applies to, followed by its full text.
+
+Przegląd / Overview
+-------------------
+{{#each overview}}
+- {{{name}}} ({{count}})
+{{/each}}
+
+{{#each licenses}}
+======================================================================
+{{{name}}}
+======================================================================
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

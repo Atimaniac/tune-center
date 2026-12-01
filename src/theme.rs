@@ -394,11 +394,11 @@ pub fn b(x: f32) -> f32 {
 const FONT_SEMIBOLD: &str = "inter-semibold";
 const FONT_WORDMARK: &str = "inter-bold-italic";
 
-/// Rejestruje czcionkę Inter: zwykła zastępuje domyślną czcionkę tekstu,
-/// półgruba i pogrubiona kursywa są osobnymi rodzinami. Domyślne czcionki
-/// egui zostają jako zapas dla znaków, których Inter nie ma.
+/// Rejestruje czcionkę Inter jako jedyną czcionkę programu: zwykła obsługuje
+/// tekst (także w stylu "monospace"), półgruba i pogrubiona kursywa są
+/// osobnymi rodzinami. Domyślne czcionki egui nie są wbudowane w program.
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
     let files: [(&str, &'static [u8]); 3] = [
         ("inter", include_bytes!("../assets/Inter-Regular.ttf")),
         (FONT_SEMIBOLD, include_bytes!("../assets/Inter-SemiBold.ttf")),
@@ -410,18 +410,14 @@ pub fn install_fonts(ctx: &egui::Context) {
             std::sync::Arc::new(egui::FontData::from_static(bytes)),
         );
     }
-    let text = fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default();
-    text.insert(0, "inter".to_owned());
-    let fallback = text.clone();
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.insert(family, vec!["inter".to_owned()]);
+    }
+    // Zwykły Inter jako zapas dla znaków, których nie ma w danej odmianie.
     for name in [FONT_SEMIBOLD, FONT_WORDMARK] {
-        let mut family = vec![name.to_owned()];
-        family.extend(fallback.iter().cloned());
         fonts
             .families
-            .insert(egui::FontFamily::Name(name.into()), family);
+            .insert(egui::FontFamily::Name(name.into()), vec![name.to_owned(), "inter".to_owned()]);
     }
     ctx.set_fonts(fonts);
 }

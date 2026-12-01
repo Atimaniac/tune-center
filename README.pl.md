@@ -1255,6 +1255,22 @@ Plik LICENSE jest instalowany obok programu, a nota licencyjna jest widoczna
 w zakładce ABOUT. Składniki innych autorów zachowują swoje licencje - zobacz
 [THIRD-PARTY.pl.md](THIRD-PARTY.pl.md).
 
+Części Tune Center opierają się na innych otwartych projektach:
+
+- **Kompilacja shaderów** - czytniki wielu silników gier są tłumaczeniami do
+  Rust czytników z [SCSKiller](https://github.com/BlueHeisenberg/SCSKiller)
+  (GPL-3.0-or-later). Tune Center jest nieoficjalnym, niezależnym programem:
+  nie jest wydaniem SCSKiller i nie jest powiązany z jego autorami.
+- **Czujniki płyty głównej i procesora, sterowanie wentylatorami** -
+  przeniesione z
+  [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
+  (MPL-2.0).
+- **Podświetlenie RGB** - tabele urządzeń, układ pakietów i parametry efektów
+  z [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB) (GPL-2.0-or-later).
+
+Pełna lista składników, plików i licencji jest w
+[THIRD-PARTY.pl.md](THIRD-PARTY.pl.md).
+
 ## Stan projektu
 
 - Projekt nie był kompilowany w całości ani uruchamiany na prawdziwym

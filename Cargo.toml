@@ -9,10 +9,10 @@ description = "Tune Center: karta graficzna (Nvidia, AMD), wentylatory, czujniki
 
 [dependencies]
 # Renderer glow (OpenGL), jak do wersji 0.29; bez wgpu (domyślnego od 0.30).
+# Bez "default_fonts": jedyną czcionką interfejsu jest Inter z assets/.
 eframe = { version = "0.37", default-features = false, features = [
     "glow",
     "accesskit",
-    "default_fonts",
     "clipboard",
     "links",
 ] }

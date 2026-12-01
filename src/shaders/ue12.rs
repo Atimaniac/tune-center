@@ -3,8 +3,10 @@
 //! albo zapisanej przez grę w `Saved`. Shadery SM6 bierzemy z archiwów
 //! shaderów gry, root signature budujemy tak jak RHI D3D12 silnika.
 //!
-//! Formaty na podstawie publicznych opisów (CUE4Parse, Apache-2.0; opisy
-//! faktów z SCSKiller) - kod napisany od zera. Gry są tylko czytane.
+//! Formaty na podstawie CUE4Parse (Apache-2.0) i SCSKiller
+//! (github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later); reguły root
+//! signature dla wersji silnika (`ue_maps.rs`) idą za plikiem reguł SCSKiller.
+//! Gry są tylko czytane.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

@@ -1,3 +1,10 @@
+// Copyright (c) 2010, Alan Ott, Signal 11 Software. All rights reserved.
+// Copyright (C) 2026 Atimaniac (Rust code).
+//
+// The report handling in this file follows the behaviour of hidapi
+// (https://github.com/libusb/hidapi, windows/hid.c), used under its BSD license;
+// its text is in licenses/hidapi-BSD-3-Clause.txt.
+
 //! Dostęp do urządzeń USB HID przez Windows HID API (hid.dll i SetupAPI):
 //! wyszukiwanie interfejsów, raporty wyjściowe i wejściowe, raporty
 //! funkcyjne (feature).

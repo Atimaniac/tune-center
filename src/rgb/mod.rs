@@ -2,9 +2,10 @@
 //!
 //! Każde urządzenie umie trzy rzeczy: ustawić jeden kolor (z jasnością),
 //! wyłączyć podświetlenie i oddać sterowanie własnemu efektowi urządzenia.
-//! Protokoły zostały napisane od zera na podstawie publicznie znanych faktów
-//! o urządzeniach (formaty ramek, numery rejestrów); żaden kod nie jest
-//! kopiowany z innych programów.
+//! Formaty ramek, numery rejestrów, tabele modeli i parametry efektów
+//! pochodzą z projektu OpenRGB (GPL-2.0-or-later) - szczegóły w nagłówkach
+//! plików urządzeń i w THIRD-PARTY.md. Interfejs, wątek sterujący i zasady
+//! bezpieczeństwa poniżej są własne.
 //!
 //! Zasady bezpieczeństwa:
 //! - nic nie jest zapisywane w pamięci flash urządzeń - po odłączeniu

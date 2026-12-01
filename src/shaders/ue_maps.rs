@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is a Rust translation, with changes (2026), of parts of SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// Planning/RulesFile.cs, plan-rules.json and RootSig.cs.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Unreal Engine, DirectX 12 bez pamięci potoków: shadery SM6 z bibliotek
 //! kodu shaderów gry (`ShaderArchive-*-PCD3D_SM6.ushaderbytecode` w paczkach
 //! .pak albo biblioteki w kontenerach IoStore), pogrupowane w mapy shaderów

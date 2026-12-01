@@ -1,3 +1,12 @@
+// Copyright (C) OpenRGB contributors: Adam Honse (CalcProgrammer1) and others.
+// Copyright (C) 2026 Atimaniac
+//
+// Register names, detection and the configuration layout in this file follow OpenRGB
+// (https://gitlab.com/CalcProgrammer1/OpenRGB, GPL-2.0-or-later): ENESMBusController.
+// Used here under the GNU General Public License, version 3 or later.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Podświetlenie pamięci RAM (kontrolery ENE na SMBus): kolor, wyłączenie,
 //! przywrócenie efektu.
 //!
@@ -7,7 +16,7 @@
 //! blokadą "Global\Access_SMBUS.HTP.Method", tak jak w LibreHardwareMonitor,
 //! HWiNFO i OpenRGB. Wymaga uprawnień administratora i sterownika PawnIO.
 //!
-//! Protokół ENE (publicznie znane fakty, kod napisany od zera): rejestr
+//! Protokół ENE (nazwy rejestrów i rozpoznanie jak w OpenRGB): rejestr
 //! 16-bitowy wybiera się zapisem słowa (bajty zamienione) do komendy 0x00,
 //! wartość czyta się bajtem z komendy 0x81, a zapisuje bajtem do komendy
 //! 0x01. Podpis kontrolera: rejestry SMBus 0xA0..0xAF zwracają 0x00..0x0F.

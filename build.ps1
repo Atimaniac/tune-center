@@ -4,7 +4,7 @@ Set-Location $PSScriptRoot
 
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-Write-Host "== Krok 1/2: Rust (cargo build) =="
+Write-Host "== Krok 1/3: Rust (cargo build) =="
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build nie powiodl sie (kod $LASTEXITCODE). Blad jest powyzej." }
 
@@ -19,6 +19,24 @@ Copy-Item target\release\tunecenter.exe dist\ -Force
 Copy-Item THIRD-PARTY.md dist\ -Force
 Copy-Item LICENSE, PRIVACY.md, PRIVACY.pl.md dist\ -Force
 
+# Teksty licencji skladnikow i kodu innych autorow z folderu licenses\ (m.in.
+# czcionka Inter - OFL-1.1, kod z LibreHardwareMonitor - MPL-2.0, moduly
+# PawnIO - LGPL-2.1; pelna lista w THIRD-PARTY.md) oraz noty
+# licencyjne wszystkich bibliotek Rust wbudowanych w tunecenter.exe. Plik not
+# tworzy cargo-about z listy zaleznosci (about.toml, about.hbs); bez niego
+# budowanie sie nie konczy, bo program nie moze byc rozdawany bez tych not.
+Write-Host "== Krok 2/3: noty licencyjne =="
+Remove-Item dist\licenses -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path dist\licenses | Out-Null
+Copy-Item licenses\*.txt dist\licenses\ -Force
+if (-not (Get-Command cargo-about -ErrorAction SilentlyContinue)) {
+    Write-Host "Instaluje cargo-about (jednorazowo, kilka minut)..."
+    cargo install cargo-about --locked --features cli
+    if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie zainstalowac cargo-about (kod $LASTEXITCODE)." }
+}
+cargo about generate --locked about.hbs -o dist\licenses\RUST-CRATES.txt
+if ($LASTEXITCODE -ne 0) { throw "cargo about nie utworzyl not licencyjnych (kod $LASTEXITCODE). Nowa licencje dopisz w about.toml." }
+
 # Zakladka "Procesor" i czujniki potrzebuja oficjalnych, podpisanych modulow PawnIO:
 # IntelMSR.bin (Intel) oraz RyzenSMU.bin i AMDFamily17.bin (AMD Ryzen);
 # SmbusI801.bin i SmbusPIIX4.bin (SMBus chipsetow Intel i AMD) - RAM;
@@ -27,7 +45,7 @@ Copy-Item LICENSE, PRIVACY.md, PRIVACY.pl.md dist\ -Force
 # zmian. Numer wydania trafia do dist\modules\version.txt - przy nowszym
 # wydaniu wszystkie moduly sa pobierane ponownie.
 # Bez nich program dziala, tylko zakladka "Procesor" jest nieaktywna.
-Write-Host "== Krok 2/2: moduly PawnIO =="
+Write-Host "== Krok 3/3: moduly PawnIO =="
 $modules = @("IntelMSR.bin", "RyzenSMU.bin", "AMDFamily17.bin", "SmbusI801.bin", "SmbusPIIX4.bin", "LpcIO.bin")
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12

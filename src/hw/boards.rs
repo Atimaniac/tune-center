@@ -9,6 +9,7 @@
 //! v. 2.0. If a copy of the MPL was not distributed with this file, You can
 //! obtain one at http://mozilla.org/MPL/2.0/.
 //! Copyright (C) LibreHardwareMonitor and Contributors.
+//! Partial Copyright (C) Michael Möller <mmoeller@openhardwaremonitor.org> and Contributors.
 //!
 //! Indeksy są indeksami rejestrów jak w LHM (`Temperature.Index`, `Fan.Index`,
 //! `Control.Index`), a kolejność wpisów jak kolejność list w LHM.
