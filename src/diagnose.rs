@@ -585,6 +585,12 @@ fn gpu(r: &mut Report, hw: &mut Vec<String>) {
         "HAGS (HwSchMode 2 = on): {:?}",
         crate::hags::read()
     ));
+    if let Some(v) = crate::gsp::view() {
+        r.info(format!(
+            "GSP firmware: {:?}, EnableGpuFirmware {:?}, program state {:?} (rebooted since: {})",
+            v.live, v.registry, v.phase, v.rebooted
+        ));
+    }
     for (ok, line) in crate::gpu::driver_diagnostics() {
         if ok {
             r.ok(line)

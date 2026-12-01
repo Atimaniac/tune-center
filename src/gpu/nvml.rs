@@ -21,6 +21,12 @@ type FnFields = unsafe extern "C" fn(Device, i32, *mut FieldValue) -> i32;
 type FnFanRpm = unsafe extern "C" fn(Device, *mut FanSpeedInfo) -> i32;
 type FnSet = unsafe extern "C" fn(Device, u32, u32) -> i32;
 type FnFanDefault = unsafe extern "C" fn(Device, u32) -> i32;
+type FnText = unsafe extern "C" fn(Device, *mut c_char) -> i32;
+
+/// `NVML_GSP_FIRMWARE_VERSION_BUF_SIZE`.
+const GSP_VERSION_BUF: usize = 0x40;
+/// `NVML_ERROR_NOT_SUPPORTED`: przy funkcjach GSP - firmware nie jest włączone.
+const ERROR_NOT_SUPPORTED: i32 = 3;
 
 /// `nvmlFanSpeedInfo_t` (wersja 1): obroty wentylatora `fan`.
 #[repr(C)]
@@ -117,6 +123,8 @@ pub struct Nvml {
     fan_rpm: Option<FnFanRpm>,
     set_fan: Option<FnSet>,
     default_fan: Option<FnFanDefault>,
+    gsp_mode: Option<FnPair>,
+    gsp_version: Option<FnText>,
 }
 
 /// Przyczyny ograniczania zegarów (jak "PerfCap Reason" w GPU-Z).
@@ -210,10 +218,37 @@ impl Nvml {
                 fan_rpm: sym(&lib, b"nvmlDeviceGetFanSpeedRPM\0"),
                 set_fan: sym(&lib, b"nvmlDeviceSetFanSpeed_v2\0"),
                 default_fan: sym(&lib, b"nvmlDeviceSetDefaultFanSpeed_v2\0"),
+                gsp_mode: sym(&lib, b"nvmlDeviceGetGspFirmwareMode\0"),
+                gsp_version: sym(&lib, b"nvmlDeviceGetGspFirmwareVersion\0"),
                 shutdown,
                 devices,
                 _lib: lib,
             })
+        }
+    }
+
+    /// Firmware GSP pierwszej karty (`nvmlDeviceGetGspFirmwareMode` /
+    /// `...Version`); `None`, gdy sterownik nie ma tych funkcji albo zgłasza
+    /// inny błąd niż "nieobsługiwane" (to znaczy: GSP wyłączone).
+    pub fn gsp(&self) -> Option<crate::gsp::Live> {
+        let dev = self.devices.first()?.0;
+        let (mut enabled, mut default_on) = (0u32, 0u32);
+        // SAFETY: wskaźniki na żywe zmienne; bufor wersji ma rozmiar z nvml.h.
+        unsafe {
+            match (self.gsp_mode?)(dev, &mut enabled, &mut default_on) {
+                0 => {}
+                ERROR_NOT_SUPPORTED => return Some(crate::gsp::Live::default()),
+                _ => return None,
+            }
+            let mut buf = [0 as c_char; GSP_VERSION_BUF];
+            let version = match self.gsp_version {
+                Some(f) if f(dev, buf.as_mut_ptr()) == 0 => {
+                    buf[GSP_VERSION_BUF - 1] = 0;
+                    Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().trim().to_owned()).filter(|v| !v.is_empty())
+                }
+                _ => None,
+            };
+            Some(crate::gsp::Live { enabled: enabled != 0, default_on: default_on != 0, version })
         }
     }
 

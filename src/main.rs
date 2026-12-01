@@ -46,6 +46,7 @@ mod game_watch;
 mod gpu;
 mod gpu_bench;
 mod gpu_fans;
+mod gsp;
 mod hags;
 mod history;
 mod fastload;
@@ -515,7 +516,7 @@ impl App {
             elevated,
             autostart: autostart::is_enabled(),
             // OLED fix: przywrócenie wpisu usuniętego przez instalację sterownika.
-            notice: notice.or_else(oled_fix::reapply),
+            notice: notice.or_else(gsp::startup_notice).or_else(oled_fix::reapply),
             tray,
             logo,
             wordmark: load_wordmark(&cc.egui_ctx),
@@ -1995,6 +1996,13 @@ fn main() -> eframe::Result<()> {
     }
     if args.get(1).map(String::as_str) == Some(shaders::warm::HOST_ARG_DELETE) {
         std::process::exit(shaders::warm::run_cache_delete(&args[2..]));
+    }
+    // Strażnik GSP (zadanie Harmonogramu przy starcie systemu) - bez okna.
+    if args.get(1).map(String::as_str) == Some(gsp::GUARD_ARG) {
+        std::process::exit(gsp::run_guard());
+    }
+    if args.get(1).map(String::as_str) == Some(gsp::UNINSTALL_ARG) {
+        std::process::exit(gsp::run_uninstall());
     }
     // Raport awarii (panika i awarie natywne, np. w nvml.dll): plik obok
     // programu i okno z opisem błędu. Tylko dla programu z oknem - procesy

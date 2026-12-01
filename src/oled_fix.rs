@@ -14,7 +14,7 @@ use crate::i18n::tr;
 use crate::theme::{self, accent, muted, warn};
 use crate::tune::reg;
 
-const CLASS: &str =
+pub const CLASS: &str =
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 const VALUE: &str = "vrrFrameSplitBehavior";
 const STATE_FILE: &str = "oled-fix.json";

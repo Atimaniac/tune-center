@@ -168,6 +168,10 @@ układy struktur i numery poleceń.
   (`src/nvcp/api.rs`) oraz ustawień Smooth Motion, RTX HDR, RTX Dynamic
   Vibrance i ogranicznika klatek w tle (`src/nvcp/catalog.rs`). Nazwy i opisy
   w programie są własne.
+- NVIDIA open-gpu-kernel-modules
+  (https://github.com/NVIDIA/open-gpu-kernel-modules, MIT): nazwa i znaczenie
+  opcji sterownika `EnableGpuFirmware` (`nv-reg.h`), używanej przez
+  eksperymentalny przełącznik firmware GSP w `src/gsp.rs`.
 - NVIDIA NVAPI SDK (https://github.com/NVIDIA/nvapi, MIT): identyfikatory
   funkcji, struktury i wartości ustawień sterownika (`nvapi.h`,
   `nvapi_interface.h`, `NvApiDriverSettings.h`) oraz przykłady

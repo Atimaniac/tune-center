@@ -165,6 +165,10 @@ structure layouts and command numbers were.
   of the Smooth Motion, RTX HDR, RTX Dynamic Vibrance and background frame
   limit settings (`src/nvcp/catalog.rs`). Names and descriptions in the
   program are its own.
+- NVIDIA open-gpu-kernel-modules
+  (https://github.com/NVIDIA/open-gpu-kernel-modules, MIT): the name and
+  meaning of the `EnableGpuFirmware` driver option (`nv-reg.h`) used by the
+  experimental GSP firmware switch in `src/gsp.rs`.
 - NVIDIA NVAPI SDK (https://github.com/NVIDIA/nvapi, MIT): function IDs,
   structures and driver setting values (`nvapi.h`, `nvapi_interface.h`,
   `NvApiDriverSettings.h`) and the DisplayConfiguration and DisplayColorControl

@@ -1177,6 +1177,24 @@ W zakładce NVIDIA > Overclock > Informacje:
   odczytywanych raz przy starcie, w tle; gdy się nie uda, w wierszu jest
   "nieznane".
   Resizable BAR włącza się w BIOS-ie płyty głównej.
+- **Firmware GSP (eksperymentalne)** - tylko karty NVIDIA. GSP to procesor
+  pomocniczy kart od serii RTX 20; z firmware GSP część pracy sterownika
+  przechodzi z procesora komputera na kartę. Wiersz pokazuje stan podany
+  przez sterownik (oficjalne NVML): aktywne z wersją firmware albo
+  nieaktywne. W Windows NVIDIA nie włącza go domyślnie i tego nie wspiera.
+  - "Włącz..." pokazuje ostrzeżenie, a po potwierdzeniu zapisuje wartość
+    `EnableGpuFirmware` = 1 w kluczu sterownika karty (nazwa opcji z
+    publicznego kodu sterownika NVIDII). Działa po restarcie komputera.
+  - U części osób skraca to opóźnienia DPC sterownika, u innych pogarsza
+    1% low. Zmierz przed i po: TUNE > Stutter i TUNE > FPS.
+  - Zabezpieczenie: razem z wpisem powstaje zadanie Harmonogramu
+    `TuneCenterGspGuard`, uruchamiane przy starcie systemu. Po restarcie masz
+    10 minut od startu systemu, żeby kliknąć tutaj "Zostaw włączone". Bez
+    potwierdzenia (np. czarny ekran) zadanie samo przywraca poprzednią
+    wartość - wystarczy wtedy jeszcze raz uruchomić komputer, bez trybu
+    awaryjnego. Wartość sprzed zmiany jest zapisana w `gsp.json` obok
+    programu.
+  - Wpis ustawiony poza programem jest pokazany i można go usunąć.
 
 ## Diagnostyka zgodności
 

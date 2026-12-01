@@ -111,7 +111,7 @@ Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:Gro
 
 [Files]
 ; Wlasnych ustawien i plikow debugowania nie pakujemy do instalatora.
-Source: "dist\*"; DestDir: "{app}"; Excludes: "*.pdb,*crash*.log,tunecenter-config.json,pctune-config.json,gpu-profile.json,gpu-profiles.json,gpu-settings.json,gpu-autoapply.pending,default-language.txt,oled-fix.json,tunecenter-diagnostics*.txt,tunecenter-fastload.json,tunecenter-fps.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\*"; DestDir: "{app}"; Excludes: "*.pdb,*crash*.log,tunecenter-config.json,pctune-config.json,gpu-profile.json,gpu-profiles.json,gpu-settings.json,gpu-autoapply.pending,default-language.txt,oled-fix.json,gsp.json,tunecenter-diagnostics*.txt,tunecenter-fastload.json,tunecenter-fps.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -151,9 +151,14 @@ Type: filesandordirs; Name: "{app}\es-ES"
 [UninstallRun]
 ; Usuwa zadanie autostartu utworzone przez opcje "Uruchamiaj z systemem".
 Filename: "schtasks"; Parameters: "/Delete /TN TuneCenter /F"; Flags: runhidden; RunOnceId: "RemoveAutostart"
+; Firmware GSP wlaczone przez program: przywraca poprzednia wartosc w
+; rejestrze i usuwa zadanie zabezpieczajace.
+Filename: "{app}\{#AppExe}"; Parameters: "--gsp-uninstall"; Flags: runhidden; RunOnceId: "RestoreGsp"
+Filename: "schtasks"; Parameters: "/Delete /TN TuneCenterGspGuard /F"; Flags: runhidden; RunOnceId: "RemoveGspGuard"
 
 [UninstallDelete]
 Type: files; Name: "{app}\tunecenter-config.json"
+Type: files; Name: "{app}\gsp.json"
 Type: files; Name: "{app}\gpu-profile.json"
 Type: files; Name: "{app}\gpu-profiles.json"
 Type: files; Name: "{app}\gpu-settings.json"
