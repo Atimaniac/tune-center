@@ -1,9 +1,12 @@
 //! Wiązanie do publicznego NVAPI (nvapi64.dll) dla zakładki NVIDIA.
 //!
-//! Tylko funkcje z oficjalnego NVAPI SDK (github.com/NVIDIA/nvapi, licencja
-//! MIT): identyfikatory z `nvapi_interface.h`, struktury z `nvapi.h`. Funkcje
-//! pobiera się przez `nvapi_QueryInterface` - dokładnie tak robi biblioteka
-//! `nvapi64.lib` z SDK. Sterownik sprawdza pole `version` każdej struktury
+//! Funkcje z oficjalnego NVAPI SDK (github.com/NVIDIA/nvapi, licencja MIT):
+//! identyfikatory z `nvapi_interface.h`, struktury z `nvapi.h`. Wyjątkiem są
+//! cztery nowsze funkcje profili (`*_EX` niżej), których w publicznym
+//! nagłówku nie ma - ich identyfikatory są znane z projektu
+//! nvidiaProfileInspector (github.com/Orbmu2k/nvidiaProfileInspector, MIT).
+//! Funkcje pobiera się przez `nvapi_QueryInterface` - dokładnie tak robi
+//! biblioteka `nvapi64.lib` z SDK. Sterownik sprawdza pole `version` każdej struktury
 //! (rozmiar + numer wersji), więc niezgodny układ kończy się błędem
 //! `INCOMPATIBLE_STRUCT_VERSION`, a nie zapisem śmieci.
 
@@ -145,10 +148,12 @@ const ID_DRS_ENUM_APPLICATIONS: u32 = 0x7fa2_173a;
 const ID_DRS_FIND_APPLICATION_BY_NAME: u32 = 0xeee5_66b2;
 const ID_DRS_SET_SETTING: u32 = 0x577d_d202;
 const ID_DRS_GET_SETTING: u32 = 0x73bf_8338;
+// Cztery funkcje spoza publicznego nagłówka (źródło: nvidiaProfileInspector).
 const ID_DRS_SET_SETTING_EX: u32 = 0x8a2c_f5f5;
 const ID_DRS_GET_SETTING_EX: u32 = 0xea99_498d;
 const ID_DRS_DELETE_PROFILE_SETTING_EX: u32 = 0xd20d_29df;
 const ID_DRS_RESTORE_PROFILE_DEFAULT_SETTING_EX: u32 = 0x7dd5_b261;
+// Dalej znów nvapi_interface.h.
 const ID_DRS_ENUM_SETTINGS: u32 = 0xae30_39da;
 const ID_DRS_ENUM_AVAILABLE_SETTING_IDS: u32 = 0xf020_614a;
 const ID_DRS_ENUM_AVAILABLE_SETTING_VALUES: u32 = 0x2ec3_9f90;

@@ -1,7 +1,11 @@
 //! Ustawienia 3D pokazywane tak jak w panelu sterowania Nvidia.
 //!
 //! Identyfikatory i wartości pochodzą z oficjalnego `NvApiDriverSettings.h`
-//! (NVAPI SDK). Jedna opcja z panelu bywa kilkoma ustawieniami sterownika
+//! (NVAPI SDK). Ustawień Smooth Motion, RTX HDR, RTX Dynamic Vibrance i
+//! ogranicznika klatek w tle w tym nagłówku nie ma - ich identyfikatory są
+//! znane z listy `CustomSettingNames.xml` projektu nvidiaProfileInspector
+//! (github.com/Orbmu2k/nvidiaProfileInspector, MIT); nazwy i opisy w programie
+//! są własne. Jedna opcja z panelu bywa kilkoma ustawieniami sterownika
 //! naraz (np. V-Sync "Adaptacyjna" = tryb V-Sync + kontrola rozrywania), więc
 //! każda opcja to lista par (ustawienie, wartość). Bieżąca opcja to pierwsza,
 //! której wszystkie pary zgadzają się z odczytem.
@@ -12,9 +16,11 @@ pub const VSYNCMODE: u32 = 0x00A8_79CF;
 pub const VSYNCTEARCONTROL: u32 = 0x005A_375C;
 pub const PRERENDERLIMIT: u32 = 0x007B_A09E;
 pub const FRL_FPS: u32 = 0x1083_5002;
-/// Ogranicznik klatek dla gry, która nie jest aktywnym oknem.
+/// Ogranicznik klatek dla gry, która nie jest aktywnym oknem (spoza
+/// `NvApiDriverSettings.h`).
 pub const FRL_FPS_BACKGROUND: u32 = 0x1083_5005;
-// Ustawienia dostępne tylko przez nowsze funkcje zapisu sterownika.
+// Ustawienia spoza `NvApiDriverSettings.h`, dostępne tylko przez nowsze
+// funkcje zapisu sterownika.
 pub const SMOOTH_MOTION_ENABLE: u32 = 0xB0D3_84C0;
 pub const SMOOTH_MOTION_APIS: u32 = 0xB0CC_0875;
 pub const RTX_HDR_ENABLE: u32 = 0x00DD_48FB;
@@ -23,6 +29,7 @@ pub const RTX_HDR_MIDDLE_GREY: u32 = 0x00DD_48FD;
 pub const RTX_VIBRANCE_ENABLE: u32 = 0x0098_0880;
 pub const RTX_VIBRANCE_SATURATION: u32 = 0x00AB_AB13;
 pub const RTX_VIBRANCE_INTENSITY: u32 = 0x00AB_AB22;
+// Dalej znów `NvApiDriverSettings.h`.
 pub const VRR_APP_OVERRIDE: u32 = 0x10A8_79CF;
 pub const VRR_MODE: u32 = 0x1194_F158;
 pub const VRROVERLAYINDICATOR: u32 = 0x1095_F16F;

@@ -1,5 +1,9 @@
 //! Port szeregowy (COM) przez Windows API: wyszukanie portu urządzenia USB
 //! po VID/PID i prosta transmisja 8N1 bez kontroli przepływu.
+//!
+//! Ustawienia portu według dokumentacji Microsoftu (struktury DCB i
+//! COMMTIMEOUTS, funkcja SetCommState); ustawiane są tylko pola, których
+//! potrzebuje taka transmisja.
 
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::Communication::{
@@ -20,6 +24,14 @@ use windows::Win32::System::Registry::{RegCloseKey, RegQueryValueExW, KEY_READ};
 
 /// Klasa urządzeń "Porty (COM i LPT)".
 const GUID_DEVCLASS_PORTS: GUID = GUID::from_u128(0x4d36e978_e325_11ce_bfc1_08002be10318);
+
+/// Znaki sterujące ASCII DC1 i DC3 (zwyczajowe XON i XOFF).
+const ASCII_DC1: i8 = 0x11;
+const ASCII_DC3: i8 = 0x13;
+/// Bit fBinary pola bitowego DCB.
+const DCB_F_BINARY: u32 = 1;
+/// MAXDWORD z nagłówków Windows.
+const MAXDWORD: u32 = u32::MAX;
 
 /// Błąd otwarcia portu.
 pub enum OpenError {
@@ -134,22 +146,32 @@ impl Port {
                 ..Default::default()
             };
             GetCommState(handle, &mut dcb).map_err(|e| OpenError::Other(format!("{name}: {e}")))?;
+            // Ramka 8N1. Reszty pól znakowych DCB nie ruszamy: mają znaczenie
+            // tylko przy kontroli przepływu i podmianie znaków, a obie są
+            // wyłączone niżej.
             dcb.BaudRate = baud;
             dcb.ByteSize = 8;
             dcb.Parity = NOPARITY;
             dcb.StopBits = ONESTOPBIT;
-            dcb.XonChar = 17;
-            dcb.XoffChar = 19;
-            dcb.ErrorChar = 0;
-            dcb.EofChar = 26;
-            // Pole bitowe DCB: tylko fBinary (bit 0); pozostałe (parzystość,
-            // CTS/DSR, DTR i RTS wyłączone, XON/XOFF, fAbortOnError) zerowe.
-            dcb._bitfield = 1;
+            // SetCommState odrzuca DCB, w którym XonChar == XoffChar
+            // (dokumentacja SetCommState), nawet gdy XON/XOFF jest wyłączone.
+            // Sterownik, który zwrócił takie same, dostaje znaki ASCII DC1/DC3.
+            if dcb.XonChar == dcb.XoffChar {
+                dcb.XonChar = ASCII_DC1;
+                dcb.XoffChar = ASCII_DC3;
+            }
+            // Pole bitowe DCB: tylko fBinary (bit 0), którego Windows wymaga;
+            // zerowe pozostałe bity = bez kontroli parzystości, bez CTS/DSR,
+            // DTR i RTS wyłączone, bez XON/XOFF, bez fAbortOnError.
+            dcb._bitfield = DCB_F_BINARY;
             SetCommState(handle, &dcb).map_err(|e| OpenError::Other(format!("{name}: {e}")))?;
-            // Odczyt: od razu, gdy są dane; inaczej do `timeout_ms`.
+            // Odczyt wraca od razu, gdy w buforze są dane, a inaczej czeka na
+            // pierwszy bajt najwyżej `timeout_ms` - układ pól opisany w
+            // dokumentacji COMMTIMEOUTS (oba pola MAXDWORD + stała). Zapis ma
+            // stały limit `timeout_ms` bez składnika zależnego od długości.
             let t = COMMTIMEOUTS {
-                ReadIntervalTimeout: u32::MAX,
-                ReadTotalTimeoutMultiplier: u32::MAX,
+                ReadIntervalTimeout: MAXDWORD,
+                ReadTotalTimeoutMultiplier: MAXDWORD,
                 ReadTotalTimeoutConstant: timeout_ms,
                 WriteTotalTimeoutMultiplier: 0,
                 WriteTotalTimeoutConstant: timeout_ms,
