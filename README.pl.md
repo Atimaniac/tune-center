@@ -36,7 +36,7 @@ przełącza się przyciskami w nagłówku, obok logo:
 - **RGB** - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart
   NVIDIA i (nietestowane) ASUS Aura, Gigabyte RGB Fusion 2, Corsair i MSI
   Mystic Light: jeden kolor, wyłączenie albo efekt urządzenia.
-- **BENCH** - test wydajności procesora w stylu CPU-Z, stress test i test
+- **BENCH** ("Tune Mark") - test wydajności procesora w stylu CPU-Z i test
   stabilności karty graficznej.
 - **OPTIONS** - uruchamianie z Windows, minimalizowanie do zasobnika
   i motyw wyglądu: Tune (z opcją jasnego), Neon Green, Neon City (miasto nocą
@@ -943,17 +943,13 @@ po zamknięciu gry wraca na drugi wybrany plan. Plan jest zmieniany tylko przy
 uruchomieniu i zamknięciu gry - ręczna zmiana planu w Windows między grami
 nie jest cofana. Przy zamykaniu programu w trakcie gry wraca plan "po grze".
 
-## BENCH - test wydajności i stress test
+## BENCH - test wydajności procesora i karty graficznej
 
 - **Wydajność procesora** (w stylu CPU-Z): po 10 s na jednym wątku (rdzenie
   P - Windows wybiera najszybszy) i na wszystkich wątkach. Skala jest własna,
   wyniki nie są porównywalne z CPU-Z - służą do porównań na tym samym
-  komputerze, np. przed i po undervoltingu. Historia 10 ostatnich wyników.
-- **Stress test**: pełne obciążenie wszystkich wątków (AVX2 + FMA, gdy
-  procesor je ma) przez 5-60 min albo do zatrzymania, wykresy temperatury i
-  mocy procesora, automatyczne zatrzymanie przy 85/90/95 °C. Każdy wynik
-  obliczeń jest sprawdzany - błąd oznacza niestabilne ustawienia procesora.
-  Limit temperatury wymaga odczytu temperatury procesora (PawnIO,
+  komputerze, np. przed i po undervoltingu. Obok wyniku: najwyższa
+  temperatura i moc procesora w trakcie testu (wymagają odczytu przez PawnIO,
   administrator).
 - **Stabilność karty graficznej**: 2 minuty pełnego obciążenia przez
   Direct3D 11 - obliczenia FP32 na całym rdzeniu, przebieg mieszany
@@ -964,6 +960,8 @@ nie jest cofana. Przy zamykaniu programu w trakcie gry wraca plan "po grze".
   porównaniem z najlepszym wynikiem oraz średnią/min./maks. i wykresami z
   2 minut: zegar rdzenia, zegar pamięci, temperatura, pobór mocy. Wyniki
   pełnych testów trafiają do historii.
+- **Historia**: procesor i karta mają osobne listy 10 ostatnich wyników,
+  każdą czyści się osobno.
 
 OPTIONS i ABOUT otwierają się przyciskami w prawym dolnym rogu, obok
 UPDATE.

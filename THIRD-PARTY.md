@@ -43,6 +43,11 @@ installed program); the GPL-3.0 text is in `LICENSE`.
   Leviathan) data in Unreal Engine game packages when the game does not ship
   `oo2core_*.dll`.
 
+## Own artwork
+
+- `assets/bench-banner.rgba` ("Tune Mark" banner of the BENCH tab): made by
+  the author of Tune Center with an AI image generator.
+
 ## Code derived from other projects
 
 The files below were written for Tune Center in Rust, but they are ports or

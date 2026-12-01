@@ -375,7 +375,7 @@ struct App {
     whea: whea::Panel,
     osd: osd::Osd,
     repair: repair::Panel,
-    /// Zakładka BENCH (test wydajności i stress test).
+    /// Zakładka BENCH (test wydajności procesora i karty graficznej).
     bench: bench_tab::BenchTab,
     /// Temperatura procesora z kafelków SENSORS (co sekundę).
     cpu_temp: Option<f32>,
@@ -1105,7 +1105,7 @@ impl App {
                     crate::i18n::tr("SENSORS i POWER - najważniejsze temperatury oraz pobór mocy procesora i karty z licznikiem energii i kosztem; zasilacz z USB (Corsair HXi/RMi, MSI Ai) i bateria laptopa pokazują pobór całego komputera.", "SENSORS and POWER - key temperatures and CPU and card power draw with an energy counter and cost; a USB power supply (Corsair HXi/RMi, MSI Ai) and a laptop battery show the whole computer's power draw."),
                     crate::i18n::tr("TUNE - ustawienia Windows wpływające na opóźnienia i DPC (przełączniki ON/OFF z kopią oryginałów), naprawa po programach do \"optymalizacji\", odczyt błędów sprzętowych WHEA, Stutter (czasy DPC i ISR sterowników, rdzenie przerwań), pomiar FPS z 1% low, wykresem czasu klatek, przyczynami zacięć i historią pomiarów, Fast Load (wczytanie gry do pamięci RAM, profil odczytów gry, gotowość do DirectStorage), plan zasilania przełączany na czas gry (z rdzeniami P i zdejmowaniem trybu wydajności z gry) oraz OSD - własna nakładka w grze z FPS, 1% low, zacięciami, odczytami karty i procesora, włączana skrótem klawiszowym.", "TUNE - Windows settings that affect latency and DPC (ON/OFF switches with a backup of the originals), repair after \"optimizer\" programs, WHEA hardware error readout, Stutter (DPC and ISR times per driver, interrupt cores), FPS measurement with 1% low, a frame-time chart, hitch causes and a run history, Fast Load (loading a game into RAM, per-game read profile, DirectStorage readiness), a power plan switched while a game runs (with P cores and efficiency mode removed from the game) and OSD - the program's own in-game overlay with FPS, 1% low, hitches, graphics card and processor readings, switched with a keyboard shortcut."),
                     crate::i18n::tr("RGB - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart NVIDIA, płyt ASUS, Gigabyte i MSI oraz kontrolerów Corsair: kolor z jasnością, efekty (oddychanie, miganie, cykl kolorów, tęcza - tyle, ile ma dane urządzenie) z szybkością albo wyłączenie.", "RGB - lighting of RAM, Skydimo strips, Logitech G devices, NVIDIA cards, ASUS, Gigabyte and MSI boards and Corsair controllers: color with brightness, effects (breathing, flashing, color cycle, rainbow - as many as the device has) with speed, or off."),
-                    crate::i18n::tr("BENCH - test wydajności procesora, stress test i test stabilności karty graficznej.", "BENCH - CPU performance test, stress test and graphics card stability test."),
+                    crate::i18n::tr("BENCH - test wydajności procesora i test stabilności karty graficznej.", "BENCH - CPU performance test and graphics card stability test."),
                     crate::i18n::tr("OPTIONS - język, autostart, zasobnik, motywy (Tune, Neon Green, Neon City, Crimson) i diagnostyka zgodności ze zgłaszaniem na GitHubie.", "OPTIONS - language, autostart, tray, themes (Tune, Neon Green, Neon City, Crimson) and a compatibility check with GitHub reporting."),
                 ],
             );
@@ -1277,7 +1277,7 @@ impl eframe::App for App {
                 .map(|t| (sensors::tile_key(t), t.value))
                 .collect();
             self.sensor_hist.record(&values, now);
-            // BENCH: temperatura i moc procesora (limit i wykres stress testu).
+            // BENCH: temperatura i moc procesora (najwyższe wartości w trakcie testu).
             self.cpu_temp = key.iter().find(|t| t.title == "Procesor").map(|t| t.value);
             let cpu_w = self.meter.lock().ok().and_then(|m| {
                 m.rows()
@@ -1912,7 +1912,6 @@ impl eframe::App for App {
                             cpu: &mut self.fans.config.bench_history,
                             gpu: &mut self.fans.config.gpu_bench_history,
                         },
-                        self.cpu_temp,
                     ) {
                         self.fans.config.save();
                     }
