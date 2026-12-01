@@ -147,9 +147,11 @@ Tune Center changes clocks, voltages, power limits, fan speeds and system settin
 
 ```powershell
 # Rust (stable, MSVC), Inno Setup 6
-.\build.ps1             # cargo build --release, PawnIO modules -> dist\
+.\build.ps1             # cargo build --release, licence notices, PawnIO modules -> dist\
 .\build-installer.ps1   # installer -> installer-output\TuneCenter-Setup.exe
 ```
+
+Run the program from `dist\tunecenter.exe`, not from `target\release`: only `dist\` has the PawnIO modules (`modules\`) and the licence texts (`licenses\`). The first build installs [cargo-about](https://github.com/EmbarkStudios/cargo-about), which writes the licence notices of the Rust libraries.
 
 ## Privacy
 

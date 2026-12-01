@@ -72,8 +72,11 @@ W PowerShell, w katalogu projektu:
 
     .\build.ps1
 
-Gotowy program trafia do `dist\` (`tunecenter.exe` i moduły PawnIO w
-`modules\`). Uruchom `dist\tunecenter.exe`. Program działa bez uprawnień
+Gotowy program trafia do `dist\` (`tunecenter.exe`, moduły PawnIO w
+`modules\` i teksty licencji w `licenses\`). Uruchom `dist\tunecenter.exe`,
+a nie plik z `target\release` - tam nie ma modułów. Pierwsze budowanie
+instaluje narzędzie cargo-about, które zapisuje noty licencyjne bibliotek
+Rust. Program działa bez uprawnień
 administratora (karta graficzna, panel Nvidia, kompilacja shaderów, dyski);
 administrator jest potrzebny do zakładki CPU, temperatury i mocy procesora,
 wentylatorów płyty głównej, zmiany HAGS i autostartu - przycisk "Uruchom
