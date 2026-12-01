@@ -122,7 +122,8 @@ parametry. Każdy plik ma notę praw autorskich projektu źródłowego.
 - Copyright 2024 Aleksa Savic
 - Licencja: GPL-2.0-or-later, tutaj na warunkach GPL-3.0-or-later
 - `src/hw/usb.rs`: polecenia i położenie pól w raportach chłodzeń wodnych
-  ASUS ROG Ryujin II / III (temperatura cieczy, obroty pompy i wentylatora).
+  ASUS ROG Ryujin II / III (temperatura cieczy, obroty pompy i wentylatora,
+  wysterowanie wentylatora bloku).
 
 ### DagorEngine
 

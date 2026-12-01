@@ -119,7 +119,7 @@ from them. Each file carries the upstream copyright notice.
 - Copyright 2024 Aleksa Savic
 - License: GPL-2.0-or-later, used here under GPL-3.0-or-later
 - `src/hw/usb.rs`: commands and report offsets of the ASUS ROG Ryujin II / III
-  liquid coolers (coolant temperature, pump and fan speed).
+  liquid coolers (coolant temperature, pump and fan speed, block fan duty).
 
 ### DagorEngine
 

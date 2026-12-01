@@ -116,10 +116,10 @@ pub fn read_only_chip(hw: &str) -> bool {
     hw.to_ascii_uppercase().contains("NCT6683") || read_only_cooler(hw)
 }
 
-/// Chłodzenie wodne ASUS ROG Ryujin: program czyta obroty pompy i wentylatora
-/// bloku, ale nimi nie steruje.
+/// Pompa chłodzenia wodnego na USB: program czyta jej obroty, ale nią nie
+/// steruje (wentylatorem bloku tak).
 pub fn read_only_cooler(hw: &str) -> bool {
-    hw.to_ascii_uppercase().contains("RYUJIN")
+    hw.ends_with(crate::hw::usb::PUMP_SUFFIX)
 }
 
 impl Snapshot {

@@ -521,9 +521,13 @@ Uwagi:
   awarii. Program L-Connect może nadpisywać te ustawienia - najlepiej, żeby
   nie działał jednocześnie.
 - **ASUS ROG Ryujin II / III** (chłodzenie wodne na USB): temperatura cieczy
-  w czujnikach (także jako źródło krzywej) oraz obroty pompy i wentylatora
-  bloku w jednej linijce nad kartami wentylatorów. Tylko odczyt - program nie
-  steruje pompą ani wentylatorem bloku.
+  w czujnikach (także jako źródło krzywej), obroty pompy w jednej linijce
+  nad kartami wentylatorów i wentylator bloku jako zwykła karta - tryb ręczny
+  albo krzywa. Pompy program nie rusza: przy zmianie wentylatora odsyła
+  urządzeniu jej źródło sterowania i wysterowanie dokładnie takie, jakie
+  odczytał, a gdy odczytu nie da się potwierdzić, niczego nie ustawia. Tryb
+  Auto przywraca wentylatorowi bloku wysterowanie sprzed pierwszej zmiany
+  (także przy zamknięciu programu i po awarii).
 
 **Profile:** zmiany zapisują się na bieżąco w aktywnym profilu. Aby utworzyć
 kolejny (np. "Cichy", "Gry"), wpisz nazwę i kliknij "Zapisz jako nowy" -

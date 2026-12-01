@@ -466,18 +466,20 @@ impl FansTab {
                     Some(r) => crate::trf!("{}: {:.0} obr./min", "{}: {:.0} rpm", f.name, r),
                     None => format!("{}: -", f.name),
                 };
-                let mut parts: Vec<String> = snap.fans.iter().filter(|f| f.hw == *hw).map(rpm).collect();
+                let mut parts: Vec<String> = snap.fans.iter().filter(|f| f.hw == *hw).map(|f| rpm(f)).collect();
+                // Temperatura cieczy należy do tego samego chłodzenia.
+                let cooler = hw.trim_end_matches(crate::hw::usb::PUMP_SUFFIX);
                 parts.extend(
                     snap.temps
                         .iter()
-                        .filter(|t| t.hw == *hw)
+                        .filter(|t| t.hw == cooler)
                         .filter_map(|t| t.value.map(|v| format!("{}: {v:.1} °C", t.name))),
                 );
                 crate::theme::info(
                     ui,
                     &crate::trf!(
-                        "{hw} (tylko odczyt, nietestowane na sprzęcie) - {}",
-                        "{hw} (read-only, not tested on hardware) - {}",
+                        "{cooler}, pompa - tylko odczyt, steruje nią płyta główna albo program producenta: {}",
+                        "{cooler}, pump - read-only, driven by the motherboard or the vendor's program: {}",
                         parts.join(", ")
                     ),
                 );
