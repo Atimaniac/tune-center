@@ -439,6 +439,39 @@ impl Dpc {
         changed
     }
 
+    /// Karta "Eksperymentalne (NVIDIA)": firmware GSP. Bez karty NVIDIA jej
+    /// nie ma.
+    fn experimental_card(&mut self, ui: &mut egui::Ui) {
+        if !self.gsp.available() {
+            return;
+        }
+        theme::card(8, 10).show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(tr("Eksperymentalne (NVIDIA)", "Experimental (NVIDIA)")).strong());
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("Firmware GSP:", "GSP firmware:")).on_hover_text(crate::gsp::HOVER.get());
+                    self.gsp.controls(ui);
+                });
+                ui.label(
+                    RichText::new(tr(
+                        "Część pracy sterownika przechodzi z procesora na kartę, co może skrócić jego DPC. Zmierz tutaj przed włączeniem i po restarcie - kafelki pokażą poprzedni wynik.",
+                        "Part of the driver's work moves from the processor to the card, which may shorten its DPC. Measure here before turning it on and after the restart - the tiles show the previous result.",
+                    ))
+                    .size(12.0)
+                    .color(theme::muted()),
+                );
+                if let Some(text) = self.gsp.finish(ui) {
+                    self.gsp_status = Some(text);
+                }
+                if let Some(text) = &self.gsp_status {
+                    ui.label(RichText::new(text).color(theme::warn()));
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
     /// Strona Stutter. Zwraca `true`, gdy zmieniły się `backups` (do zapisania).
     pub fn ui(&mut self, ui: &mut egui::Ui, elevated: bool, backups: &mut Vec<crate::irq::Backup>) -> bool {
         let state = self.state();
@@ -462,6 +495,7 @@ impl Dpc {
         ui.add_space(6.0);
         let changed = self.irq_card(ui, elevated, backups);
         ui.add_space(8.0);
+        self.experimental_card(ui);
         ui.horizontal(|ui| {
             let running = state.running.is_some();
             if theme::primary_button(ui, Some(Icon::Gauge), tr("Zmierz", "Measure"), elevated && !running).clicked() {

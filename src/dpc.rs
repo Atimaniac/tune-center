@@ -590,11 +590,22 @@ pub struct Dpc {
     pub secs: u64,
     /// Rdzenie przerwań karty graficznej i dźwięku.
     pub irq: IrqPanel,
+    /// Eksperymentalne (NVIDIA): firmware GSP.
+    pub gsp: crate::gsp::Panel,
+    /// Wynik ostatniej zmiany GSP z tej strony.
+    pub gsp_status: Option<String>,
 }
 
 impl Dpc {
     pub fn new() -> Self {
-        Self { shared: Arc::default(), stop: Arc::default(), secs: 30, irq: IrqPanel::default() }
+        Self {
+            shared: Arc::default(),
+            stop: Arc::default(),
+            secs: 30,
+            irq: IrqPanel::default(),
+            gsp: crate::gsp::Panel::new(true),
+            gsp_status: None,
+        }
     }
 
     pub fn state(&self) -> State {

@@ -105,17 +105,8 @@ pub struct GpuTab {
     hags_pending: bool,
     /// Wykrywanie Resizable BAR (działa w tle od startu programu).
     rebar: crate::rebar::Probe,
-    /// Firmware GSP karty NVIDIA; `None` bez karty NVIDIA w rejestrze.
-    gsp: Option<crate::gsp::View>,
-    /// Ostrzeżenie przed włączeniem GSP jest rozwinięte.
-    gsp_warning: bool,
-}
-
-#[derive(Clone, Copy)]
-enum GspAction {
-    Enable,
-    Confirm,
-    Disable,
+    /// Firmware GSP karty NVIDIA (stan i eksperymentalny przełącznik).
+    gsp: crate::gsp::Panel,
 }
 
 /// Okno pamięci większe niż 256 MB oznacza włączony Resizable BAR.
@@ -284,8 +275,7 @@ impl GpuTab {
             hags: crate::hags::read(),
             hags_pending: false,
             rebar: crate::rebar::Probe::start(),
-            gsp: if demo { None } else { crate::gsp::view() },
-            gsp_warning: false,
+            gsp: crate::gsp::Panel::new(!demo),
         };
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
@@ -915,7 +905,6 @@ impl GpuTab {
         ui.heading("System");
         ui.add_space(4.0);
         let mut toggle = None;
-        let mut gsp_action = None;
         egui::Grid::new("system")
             .num_columns(2)
             .spacing([40.0, 8.0])
@@ -988,97 +977,18 @@ impl GpuTab {
                 }
                 ui.end_row();
 
-                if let Some(view) = &self.gsp {
-                    use crate::gsp::Offer;
-                    ui.label(crate::i18n::tr("Firmware GSP (eksperymentalne)", "GSP firmware (experimental)")).on_hover_text(crate::i18n::tr(
-                        "Procesor pomocniczy karty (RTX 20 i nowsze) przejmuje część pracy sterownika.",
-                        "The card's co-processor (RTX 20 and newer) takes over part of the driver's work.",
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        let active = view.live.as_ref().is_some_and(|l| l.enabled);
-                        let color = if active { theme::accent() } else { theme::text() };
-                        ui.label(RichText::new(crate::gsp::live_text(view.live.as_ref())).color(color));
-                        match crate::gsp::offer(view.phase, view.rebooted) {
-                            // Wpis zrobiony poza programem: można go tylko usunąć.
-                            Offer::Enable if view.registry == Some(1) => {
-                                ui.label(
-                                    RichText::new(if active {
-                                        crate::i18n::tr("włączone wpisem w rejestrze spoza programu", "turned on by a registry value set outside the program")
-                                    } else {
-                                        crate::i18n::tr("wpis jest w rejestrze, ale sterownik go nie użył", "the registry value is set, but the driver did not use it")
-                                    })
-                                    .color(theme::muted()),
-                                );
-                                if ui.small_button(crate::i18n::tr("Usuń wpis", "Remove the value")).clicked() {
-                                    gsp_action = Some(GspAction::Disable);
-                                }
-                            }
-                            Offer::Enable => {
-                                if !active && ui.small_button(crate::i18n::tr("Włącz...", "Turn on...")).clicked() {
-                                    self.gsp_warning = !self.gsp_warning;
-                                }
-                            }
-                            Offer::AwaitReboot => {
-                                ui.label(RichText::new(crate::i18n::tr("zapisane - wymaga restartu komputera", "written - restart required")).color(theme::warn()));
-                                if ui.small_button(crate::i18n::tr("Cofnij", "Revert")).clicked() {
-                                    gsp_action = Some(GspAction::Disable);
-                                }
-                            }
-                            Offer::Confirm => {
-                                ui.label(
-                                    RichText::new(crate::trf!(
-                                        "potwierdź w ciągu {} min od startu systemu",
-                                        "confirm within {} min of system start",
-                                        crate::gsp::CONFIRM_SECS / 60
-                                    ))
-                                    .color(theme::warn()),
-                                );
-                                if ui.small_button(crate::i18n::tr("Zostaw włączone", "Keep on")).clicked() {
-                                    gsp_action = Some(GspAction::Confirm);
-                                }
-                                if ui.small_button(crate::i18n::tr("Cofnij", "Revert")).clicked() {
-                                    gsp_action = Some(GspAction::Disable);
-                                }
-                            }
-                            Offer::Disable => {
-                                if ui.small_button(crate::i18n::tr("Wyłącz", "Turn off")).clicked() {
-                                    gsp_action = Some(GspAction::Disable);
-                                }
-                            }
-                        }
-                    });
+                if self.gsp.available() {
+                    ui.label(crate::i18n::tr("Firmware GSP (eksperymentalne)", "GSP firmware (experimental)"))
+                        .on_hover_text(crate::gsp::HOVER.get());
+                    ui.horizontal_wrapped(|ui| self.gsp.controls(ui));
                     ui.end_row();
                 }
             });
         if let Some(enabled) = toggle {
             self.set_hags(enabled);
         }
-        if self.gsp_warning {
-            ui.add_space(4.0);
-            theme::info(
-                ui,
-                &crate::trf!(
-                    "Firmware GSP w Windows nie jest wspierane przez NVIDIĘ. U części osób skraca opóźnienia DPC sterownika, u innych pogarsza 1% low; zdarza się czarny ekran po restarcie (m.in. monitory z DSC) i może przestać działać podkręcanie. Zmierz przed i po (Tune > Stutter, Tune > FPS). Po restarcie masz {} minut od startu systemu na potwierdzenie tutaj - bez potwierdzenia ustawienie cofnie się samo i wystarczy jeszcze jeden restart.",
-                    "GSP firmware on Windows is not supported by NVIDIA. For some it shortens the driver's DPC latency, for others it lowers 1% low; a black screen after the restart happens (among others on DSC monitors) and overclocking may stop working. Measure before and after (Tune > Stutter, Tune > FPS). After the restart you have {} minutes from system start to confirm here - without confirmation the setting reverts by itself and one more restart is enough.",
-                    crate::gsp::CONFIRM_SECS / 60
-                ),
-            );
-            if ui.button(crate::i18n::tr("Włącz GSP i ustaw zabezpieczenie", "Turn GSP on and set the safeguard")).clicked() {
-                gsp_action = Some(GspAction::Enable);
-            }
-        }
-        if let Some(action) = gsp_action {
-            let result = match action {
-                GspAction::Enable => crate::gsp::enable(),
-                GspAction::Confirm => crate::gsp::confirm(),
-                GspAction::Disable => crate::gsp::disable(),
-            };
-            self.status = match result {
-                Ok(text) => text,
-                Err(e) => crate::trf!("GSP: {e}", "GSP: {e}"),
-            };
-            self.gsp_warning = false;
-            self.gsp = crate::gsp::view();
+        if let Some(text) = self.gsp.finish(ui) {
+            self.status = text;
         }
         ui.add_space(4.0);
         ui.label(

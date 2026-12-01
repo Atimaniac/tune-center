@@ -363,6 +363,146 @@ pub fn live_text(live: Option<&Live>) -> String {
     }
 }
 
+// --------------------------------- interfejs --------------------------------
+
+/// Dwujęzyczny tekst wybierany przy rysowaniu.
+pub struct Text(&'static str, &'static str);
+
+impl Text {
+    pub fn get(&self) -> &'static str {
+        tr(self.0, self.1)
+    }
+}
+
+pub const HOVER: Text = Text(
+    "Procesor pomocniczy karty (RTX 20 i nowsze) przejmuje część pracy sterownika.",
+    "The card's co-processor (RTX 20 and newer) takes over part of the driver's work.",
+);
+
+#[derive(Clone, Copy)]
+enum Action {
+    Enable,
+    Confirm,
+    Disable,
+}
+
+/// Zmiana ustawienia w jednym miejscu programu odświeża stan w pozostałych.
+static GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Stan i przełącznik GSP - ten sam w NVIDIA > Overclock > System i w
+/// Tune > Stutter.
+pub struct Panel {
+    enabled: bool,
+    view: Option<View>,
+    /// Numer zmiany, dla którego wczytano `view` (0 - jeszcze nie wczytano).
+    generation: u32,
+    warning: bool,
+    action: Option<Action>,
+}
+
+impl Panel {
+    /// `enabled`: fałsz w trybie demo (bez odczytów i zapisów).
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, view: None, generation: 0, warning: false, action: None }
+    }
+
+    /// Czy jest karta NVIDIA, której dotyczy ustawienie (wczytuje stan przy
+    /// pierwszym użyciu i po zmianie zrobionej gdzie indziej).
+    pub fn available(&mut self) -> bool {
+        let now = GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+        if self.enabled && self.generation != now {
+            self.generation = now;
+            self.view = view();
+        }
+        self.view.is_some()
+    }
+
+    /// Stan podany przez sterownik i przyciski (jedna linijka).
+    pub fn controls(&mut self, ui: &mut eframe::egui::Ui) {
+        use crate::theme;
+        use eframe::egui::RichText;
+        let Some(view) = &self.view else { return };
+        let active = view.live.as_ref().is_some_and(|l| l.enabled);
+        let color = if active { theme::accent() } else { theme::text() };
+        ui.label(RichText::new(live_text(view.live.as_ref())).color(color));
+        match offer(view.phase, view.rebooted) {
+            // Wpis zrobiony poza programem: można go tylko usunąć.
+            Offer::Enable if view.registry == Some(1) => {
+                ui.label(
+                    RichText::new(if active {
+                        tr("włączone wpisem w rejestrze spoza programu", "turned on by a registry value set outside the program")
+                    } else {
+                        tr("wpis jest w rejestrze, ale sterownik go nie użył", "the registry value is set, but the driver did not use it")
+                    })
+                    .color(theme::muted()),
+                );
+                if ui.small_button(tr("Usuń wpis", "Remove the value")).clicked() {
+                    self.action = Some(Action::Disable);
+                }
+            }
+            Offer::Enable => {
+                if !active && ui.small_button(tr("Włącz...", "Turn on...")).clicked() {
+                    self.warning = !self.warning;
+                }
+            }
+            Offer::AwaitReboot => {
+                ui.label(RichText::new(tr("zapisane - wymaga restartu komputera", "written - restart required")).color(theme::warn()));
+                if ui.small_button(tr("Cofnij", "Revert")).clicked() {
+                    self.action = Some(Action::Disable);
+                }
+            }
+            Offer::Confirm => {
+                ui.label(
+                    RichText::new(crate::trf!(
+                        "potwierdź w ciągu {} min od startu systemu",
+                        "confirm within {} min of system start",
+                        CONFIRM_SECS / 60
+                    ))
+                    .color(theme::warn()),
+                );
+                if ui.small_button(tr("Zostaw włączone", "Keep on")).clicked() {
+                    self.action = Some(Action::Confirm);
+                }
+                if ui.small_button(tr("Cofnij", "Revert")).clicked() {
+                    self.action = Some(Action::Disable);
+                }
+            }
+            Offer::Disable => {
+                if ui.small_button(tr("Wyłącz", "Turn off")).clicked() {
+                    self.action = Some(Action::Disable);
+                }
+            }
+        }
+    }
+
+    /// Ostrzeżenie przed włączeniem (gdy rozwinięte) i wykonanie wybranej
+    /// czynności. Zwraca komunikat o jej wyniku.
+    pub fn finish(&mut self, ui: &mut eframe::egui::Ui) -> Option<String> {
+        if self.warning {
+            ui.add_space(4.0);
+            crate::theme::info(
+                ui,
+                &crate::trf!(
+                    "Firmware GSP w Windows nie jest wspierane przez NVIDIĘ. U części osób skraca opóźnienia DPC sterownika, u innych pogarsza 1% low; zdarza się czarny ekran po restarcie (m.in. monitory z DSC) i może przestać działać podkręcanie. Zmierz przed i po (Tune > Stutter, Tune > FPS). Po restarcie masz {} minut od startu systemu na potwierdzenie w programie - bez potwierdzenia ustawienie cofnie się samo i wystarczy jeszcze jeden restart.",
+                    "GSP firmware on Windows is not supported by NVIDIA. For some it shortens the driver's DPC latency, for others it lowers 1% low; a black screen after the restart happens (among others on DSC monitors) and overclocking may stop working. Measure before and after (Tune > Stutter, Tune > FPS). After the restart you have {} minutes from system start to confirm in the program - without confirmation the setting reverts by itself and one more restart is enough.",
+                    CONFIRM_SECS / 60
+                ),
+            );
+            if ui.button(tr("Włącz GSP i ustaw zabezpieczenie", "Turn GSP on and set the safeguard")).clicked() {
+                self.action = Some(Action::Enable);
+            }
+        }
+        let result = match self.action.take()? {
+            Action::Enable => enable(),
+            Action::Confirm => confirm(),
+            Action::Disable => disable(),
+        };
+        self.warning = false;
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(result.unwrap_or_else(|e| crate::trf!("GSP: {e}", "GSP: {e}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

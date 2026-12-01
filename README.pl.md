@@ -1195,6 +1195,8 @@ W zakładce NVIDIA > Overclock > Informacje:
     awaryjnego. Wartość sprzed zmiany jest zapisana w `gsp.json` obok
     programu.
   - Wpis ustawiony poza programem jest pokazany i można go usunąć.
+  - Ten sam przełącznik jest w TUNE > Stutter, w karcie "Eksperymentalne
+    (NVIDIA)", obok pomiaru DPC.
 
 ## Diagnostyka zgodności
 
