@@ -119,11 +119,13 @@ impl BenchTab {
                 0,
                 tunemark::Record {
                     when: bench::now_text(),
-                    gpu: crate::hw_names::gpu_label().unwrap_or_default().to_owned(),
-                    version: r.version.clone().or(gstate.version.clone()).unwrap_or_default(),
+                    gpu: r.gpu.clone().unwrap_or_else(|| crate::hw_names::gpu_label().unwrap_or_default().to_owned()),
+                    version: r.benchmark.clone().or(gstate.version.clone()).unwrap_or_default(),
                     score: r.score,
-                    avg_fps: r.avg_fps,
-                    low1_fps: r.low1_fps,
+                    avg_fps: r.fps_avg,
+                    low1_fps: r.fps_low_1,
+                    ray_tracing: r.ray_tracing,
+                    ray_tracing_supported: r.ray_tracing_supported,
                     temp_max: gstate.temp_max,
                     watts_avg: gstate.watts_avg(),
                 },
@@ -240,28 +242,37 @@ impl BenchTab {
                 "GPU Benchmark",
                 &match &s.version {
                     Some(v) => crate::trf!(
-                        "Tune Mark {v} - test karty graficznej w osobnym oknie (Unreal Engine 5). W trakcie testu program zbiera temperaturę i pobór mocy karty.",
-                        "Tune Mark {v} - a graphics card test in its own window (Unreal Engine 5). During the test the program records the card's temperature and power draw."
+                        "Tune Mark {v} - test karty graficznej w osobnym oknie (Unreal Engine 5). W trakcie testu program zbiera temperaturę i pobór mocy karty. Wyników z ray tracingiem (RT) i bez nie wolno porównywać.",
+                        "Tune Mark {v} - a graphics card test in its own window (Unreal Engine 5). During the test the program records the card's temperature and power draw. Results with ray tracing (RT) and without it must not be compared."
                     ),
                     None => tr(
-                        "Test karty graficznej w osobnym oknie (Unreal Engine 5). Nie jest dołączony do programu - pobierz go, żeby uruchomić.",
-                        "A graphics card test in its own window (Unreal Engine 5). It is not bundled with the program - download it to run it.",
+                        "Test karty graficznej w osobnym oknie (Unreal Engine 5). Nie jest dołączony do programu - pobierz go, żeby uruchomić (około 8 GB; na czas instalacji potrzeba około 16 GB wolnego miejsca).",
+                        "A graphics card test in its own window (Unreal Engine 5). It is not bundled with the program - download it to run it (about 8 GB; about 16 GB of free space is needed while it installs).",
                     )
                     .to_owned(),
                 },
             );
             progress_bar(ui, w, s.progress());
-            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
             let status = match &s.phase {
                 P::Missing => tr("Test nie jest pobrany.", "The benchmark is not downloaded.").to_owned(),
                 P::Fetching => tr("Sprawdzanie dostępnej wersji...", "Checking the available version...").to_owned(),
-                P::Downloading { done, total } if *total > 0 => crate::trf!("Pobieranie: {:.0} z {:.0} MB", "Downloading: {:.0} of {:.0} MB", mb(*done), mb(*total)),
-                P::Downloading { done, .. } => crate::trf!("Pobieranie: {:.0} MB", "Downloading: {:.0} MB", mb(*done)),
-                P::Verifying => tr("Sprawdzanie sumy kontrolnej pobranego pliku...", "Verifying the downloaded file's checksum...").to_owned(),
-                P::Unpacking => tr("Rozpakowywanie...", "Unpacking...").to_owned(),
+                P::Downloading { part, parts, done, total } if *total > 0 => crate::trf!(
+                    "Pobieranie części {part} z {parts}: {:.1} z {:.1} GB",
+                    "Downloading part {part} of {parts}: {:.1} of {:.1} GB",
+                    gb(*done),
+                    gb(*total)
+                ),
+                P::Downloading { part, parts, done, .. } => crate::trf!("Pobieranie części {part} z {parts}: {:.1} GB", "Downloading part {part} of {parts}: {:.1} GB", gb(*done)),
+                P::Verifying => tr("Sprawdzanie sumy kontrolnej pobranej części...", "Verifying the downloaded part's checksum...").to_owned(),
+                P::Unpacking { done, total } if *total > 0 => crate::trf!("Rozpakowywanie: {:.1} z {:.1} GB", "Unpacking: {:.1} of {:.1} GB", gb(*done), gb(*total)),
+                P::Unpacking { .. } => tr("Rozpakowywanie...", "Unpacking...").to_owned(),
                 P::Ready => tr("Gotowy.", "Ready.").to_owned(),
                 P::Running => tr("Test trwa w osobnym oknie. Nie używaj komputera w trakcie testu.", "The test is running in its own window. Don't use the PC during the test.").to_owned(),
-                P::Done => tr("Zakończony.", "Finished.").to_owned(),
+                P::Done => match s.result.as_ref() {
+                    Some(r) => crate::trf!("Zakończony. {}", "Finished. {}", tunemark::Mode::of(r.ray_tracing, r.ray_tracing_supported).describe()),
+                    None => tr("Zakończony.", "Finished.").to_owned(),
+                },
                 P::Failed(e) => crate::trf!("Błąd: {e}", "Error: {e}"),
             };
             let color = match s.phase {
@@ -280,7 +291,8 @@ impl BenchTab {
                 w,
                 &[
                     (tr("Wynik (Score)", "Score"), number(r.map(|r| r.score), 0), theme::text()),
-                    (tr("Średnie FPS", "Average FPS"), number(r.and_then(|r| r.avg_fps), 1), theme::text()),
+                    (tr("Tryb", "Mode"), r.map_or("-", |r| tunemark::Mode::of(r.ray_tracing, r.ray_tracing_supported).short()).to_owned(), theme::text()),
+                    (tr("Średnie FPS", "Average FPS"), number(r.and_then(|r| r.fps_avg), 1), theme::text()),
                     (tr("Maks. temp.", "Max temp."), reading(s.temp_max, "°C"), theme::text()),
                     (tr("Pobór mocy", "Power draw"), reading(s.watts_avg(), "W"), theme::text()),
                 ],
@@ -433,13 +445,19 @@ fn gpu_history(ui: &mut egui::Ui, list: &mut Vec<tunemark::Record>, w: f32, min_
             note(ui, tr("Brak wyników.", "No results yet."));
             return;
         }
-        let best = list.iter().map(|r| r.score).fold(0.0, f64::max);
+        // Najlepszy wynik osobno dla każdego trybu - wyników z ray tracingiem
+        // i bez nie wolno porównywać.
+        let best = |mode: tunemark::Mode| list.iter().filter(|o| o.mode().comparable(mode)).map(|o| o.score).fold(0.0, f64::max);
         egui::ScrollArea::vertical().id_salt("bench_gpu_history_scroll").max_height((min_h - 60.0).max(160.0)).show(ui, |ui| {
-            egui::Grid::new("bench_gpu_history").num_columns(5).spacing([24.0, 5.0]).striped(true).show(ui, |ui| {
-                column_titles(ui, &[tr("Data", "Date"), tr("Wynik (Score)", "Score"), tr("Średnie FPS", "Average FPS"), tr("Maks. temp.", "Max temp."), tr("Moc", "Power")]);
+            egui::Grid::new("bench_gpu_history").num_columns(6).spacing([22.0, 5.0]).striped(true).show(ui, |ui| {
+                column_titles(ui, &[tr("Data", "Date"), tr("Wynik (Score)", "Score"), tr("Tryb", "Mode"), tr("Średnie FPS", "Average FPS"), tr("Maks. temp.", "Max temp."), tr("Moc", "Power")]);
                 for r in list.iter() {
+                    let mode = r.mode();
                     ui.label(RichText::new(&r.when).size(12.5)).on_hover_text(format!("{} - Tune Mark {}", r.gpu, r.version));
-                    ui.label(best_mark(r.score, best));
+                    // Bez trybu (nie powinno się zdarzyć od Tune Mark 1.1) - bez porównania.
+                    let mark = if mode == tunemark::Mode::Unknown { f64::INFINITY } else { best(mode) };
+                    ui.label(best_mark(r.score, mark));
+                    ui.label(RichText::new(mode.short()).size(12.5)).on_hover_text(mode.describe());
                     ui.label(RichText::new(r.avg_fps.map_or("-".to_owned(), |v| format!("{v:.1}"))).size(12.5));
                     ui.label(RichText::new(r.temp_max.map_or("-".to_owned(), |t| format!("{t:.0} °C"))).size(12.5));
                     ui.label(RichText::new(r.watts_avg.map_or("-".to_owned(), |v| format!("{v:.0} W"))).size(12.5));

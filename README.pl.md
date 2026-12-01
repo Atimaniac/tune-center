@@ -960,13 +960,20 @@ nie jest cofana. Przy zamykaniu programu w trakcie gry wraca plan "po grze".
   temperatura i moc procesora w trakcie testu (wymagają odczytu przez PawnIO,
   administrator).
 - **GPU Benchmark (Tune Mark)**: test karty graficznej to osobny program
-  w Unreal Engine 5 i nie jest dołączony do Tune Center. Przycisk "Pobierz
-  test GPU" pobiera go (paczka TAR albo ZIP) z wydań tego repozytorium (tylko HTTPS, przed
-  rozpakowaniem sprawdzana jest suma SHA-256 pliku) do
-  `%LOCALAPPDATA%\TuneCenter\TuneMark`; potem przycisk zmienia się w "Uruchom
-  test GPU". Test działa we własnym oknie i oddaje wynik (Score) oraz średnie
-  FPS, a Tune Center w tym czasie zapisuje najwyższą temperaturę i średni
-  pobór mocy karty. Zamknięcie okna testu przed końcem nie zapisuje wyniku.
+  w Unreal Engine 5 ([TuneMark](https://github.com/Atimaniac/tunemark)) i nie
+  jest dołączony do Tune Center. Przycisk "Pobierz test GPU" pobiera jego
+  najnowsze wydanie (około 8 GB w czterech częściach; na czas instalacji
+  potrzeba około 16 GB wolnego miejsca) tylko przez HTTPS i tylko z tego
+  repozytorium, sprawdza sumę SHA-256 każdej części i całego archiwum, i
+  rozpakowuje je do `%LOCALAPPDATA%\TuneCenter\TuneMark`. Przerwane
+  pobieranie wznawia się od części już pobranych. Potem przycisk zmienia się
+  w "Uruchom test GPU". Test działa we własnym oknie i oddaje wynik (Score),
+  średnie FPS i tryb oświetlenia, a Tune Center w tym czasie zapisuje
+  najwyższą temperaturę i średni pobór mocy karty. Tryb (RT - sprzętowy ray
+  tracing, albo oświetlenie programowe) jest pokazany obok wyniku, a historia
+  zaznacza najlepszy wynik osobno dla każdego trybu, bo wyników z RT i bez
+  nie wolno porównywać. Zamknięcie okna testu przed końcem nie zapisuje
+  wyniku.
 - **Historia**: procesor i karta mają osobne listy 10 ostatnich wyników,
   każdą czyści się osobno.
 
