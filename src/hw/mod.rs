@@ -15,6 +15,7 @@ pub mod memory;
 pub mod nuvoton;
 pub mod service;
 pub mod superio;
+pub mod usb;
 
 use std::path::PathBuf;
 

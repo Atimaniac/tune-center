@@ -110,9 +110,16 @@ const RPM_INVALID: f32 = 65_000.0;
 
 /// Układy Super I/O, którymi nie sterujemy - tylko odczyt. NCT6683D ma na
 /// płytach (np. ASRock) własny firmware producenta; zapisy z systemu są
-/// uznawane za ryzykowne (sterownik Linuksa też je blokuje).
+/// uznawane za ryzykowne (sterownik Linuksa też je blokuje). Tak samo tylko
+/// do odczytu są chłodzenia wodne na USB (`read_only_cooler`).
 pub fn read_only_chip(hw: &str) -> bool {
-    hw.to_ascii_uppercase().contains("NCT6683")
+    hw.to_ascii_uppercase().contains("NCT6683") || read_only_cooler(hw)
+}
+
+/// Chłodzenie wodne ASUS ROG Ryujin: program czyta obroty pompy i wentylatora
+/// bloku, ale nimi nie steruje.
+pub fn read_only_cooler(hw: &str) -> bool {
+    hw.to_ascii_uppercase().contains("RYUJIN")
 }
 
 impl Snapshot {

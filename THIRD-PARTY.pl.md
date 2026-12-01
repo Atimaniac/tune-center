@@ -100,8 +100,29 @@ parametry. Każdy plik ma notę praw autorskich projektu źródłowego.
 - `src/rgb/fusion2.rs`, `aura.rs`, `corsair.rs`: układ pakietów, parametry
   efektów i obejścia dla Gigabyte RGB Fusion 2, ASUS Aura USB i Corsair
   Lighting Node.
+- `src/rgb/polychrome.rs`: układ pakietów, numery poleceń i tabela stref
+  ASRock Polychrome USB.
 - `src/rgb/mystic.rs` (MSI Mystic Light) i `logitech.rs` (HID++) korzystają
   tylko z układu pakietów i numerów funkcji.
+
+### lian-li-linux i uni-sync
+
+- Źródła: https://github.com/sgtaziz/lian-li-linux (Copyright (c) 2026
+  sgtaziz) i https://github.com/EightB1ts/uni-sync (Copyright (c) 2023
+  Cameron Halter)
+- Licencja: MIT (`licenses/lian-li-linux-MIT.txt`, `licenses/uni-sync-MIT.txt`)
+- `src/rgb/lianli.rs`: numery poleceń, układ raportów i numery trybów
+  podświetlenia hubów Lian Li UNI FAN (odczyt i sterowanie obrotami,
+  podświetlenie AL V2).
+
+### Jądro Linuksa - asus_rog_ryujin
+
+- Źródło: https://github.com/torvalds/linux,
+  `drivers/hwmon/asus_rog_ryujin.c`
+- Copyright 2024 Aleksa Savic
+- Licencja: GPL-2.0-or-later, tutaj na warunkach GPL-3.0-or-later
+- `src/hw/usb.rs`: polecenia i położenie pól w raportach chłodzeń wodnych
+  ASUS ROG Ryujin II / III (temperatura cieczy, obroty pompy i wentylatora).
 
 ### DagorEngine
 

@@ -460,6 +460,30 @@ impl FansTab {
             .collect();
         read_only.dedup();
         for hw in &read_only {
+            if crate::bridge::read_only_cooler(hw) {
+                // Chłodzenie wodne na USB: same odczyty w jednej linijce.
+                let rpm = |f: &Fan| match f.rpm {
+                    Some(r) => crate::trf!("{}: {:.0} obr./min", "{}: {:.0} rpm", f.name, r),
+                    None => format!("{}: -", f.name),
+                };
+                let mut parts: Vec<String> = snap.fans.iter().filter(|f| f.hw == *hw).map(rpm).collect();
+                parts.extend(
+                    snap.temps
+                        .iter()
+                        .filter(|t| t.hw == *hw)
+                        .filter_map(|t| t.value.map(|v| format!("{}: {v:.1} °C", t.name))),
+                );
+                crate::theme::info(
+                    ui,
+                    &crate::trf!(
+                        "{hw} (tylko odczyt, nietestowane na sprzęcie) - {}",
+                        "{hw} (read-only, not tested on hardware) - {}",
+                        parts.join(", ")
+                    ),
+                );
+                ui.add_space(6.0);
+                continue;
+            }
             crate::theme::info(
                 ui,
                 &crate::trf!(

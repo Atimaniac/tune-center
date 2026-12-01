@@ -97,8 +97,29 @@ from them. Each file carries the upstream copyright notice.
 - `src/rgb/fusion2.rs`, `aura.rs`, `corsair.rs`: packet layouts, effect
   parameters and device quirks of Gigabyte RGB Fusion 2, ASUS Aura USB and
   Corsair Lighting Node.
+- `src/rgb/polychrome.rs`: packet layouts, command numbers and the zone table
+  of ASRock Polychrome USB.
 - `src/rgb/mystic.rs` (MSI Mystic Light) and `logitech.rs` (HID++) use only
   the packet layout and feature numbers.
+
+### lian-li-linux and uni-sync
+
+- Sources: https://github.com/sgtaziz/lian-li-linux (Copyright (c) 2026
+  sgtaziz) and https://github.com/EightB1ts/uni-sync (Copyright (c) 2023
+  Cameron Halter)
+- License: MIT (`licenses/lian-li-linux-MIT.txt`, `licenses/uni-sync-MIT.txt`)
+- `src/rgb/lianli.rs`: command numbers, report layouts and lighting mode
+  numbers of the Lian Li UNI FAN hubs (fan speed reading and control, AL V2
+  lighting).
+
+### Linux kernel – asus_rog_ryujin
+
+- Source: https://github.com/torvalds/linux,
+  `drivers/hwmon/asus_rog_ryujin.c`
+- Copyright 2024 Aleksa Savic
+- License: GPL-2.0-or-later, used here under GPL-3.0-or-later
+- `src/hw/usb.rs`: commands and report offsets of the ASUS ROG Ryujin II / III
+  liquid coolers (coolant temperature, pump and fan speed).
 
 ### DagorEngine
 

@@ -89,8 +89,8 @@ impl RgbTab {
                 theme::info(
                     ui,
                     tr(
-                        "Nie znaleziono urządzeń z obsługiwanym podświetleniem. Obsługiwane: pamięć RAM z kontrolerem ENE (np. G.Skill Trident Z RGB), taśmy Skydimo, urządzenia Logitech G (HID++), karty NVIDIA ze strefami oświetlenia w sterowniku, ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro i MSI Mystic Light.",
-                        "No devices with supported lighting were found. Supported: RAM with an ENE controller (e.g. G.Skill Trident Z RGB), Skydimo strips, Logitech G devices (HID++), NVIDIA cards with lighting zones in the driver, ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro and MSI Mystic Light.",
+                        "Nie znaleziono urządzeń z obsługiwanym podświetleniem. Obsługiwane: pamięć RAM z kontrolerem ENE (np. G.Skill Trident Z RGB), taśmy Skydimo, urządzenia Logitech G (HID++), karty NVIDIA ze strefami oświetlenia w sterowniku, ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro, MSI Mystic Light, ASRock Polychrome (USB) i huby Lian Li UNI FAN AL V2.",
+                        "No devices with supported lighting were found. Supported: RAM with an ENE controller (e.g. G.Skill Trident Z RGB), Skydimo strips, Logitech G devices (HID++), NVIDIA cards with lighting zones in the driver, ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro, MSI Mystic Light, ASRock Polychrome (USB) and Lian Li UNI FAN AL V2 hubs.",
                     ),
                 );
                 ui.add_space(10.0);

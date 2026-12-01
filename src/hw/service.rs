@@ -18,6 +18,8 @@ pub struct Service {
     cpu: Option<Cpu>,
     memory: Option<Memory>,
     battery: Option<Battery>,
+    /// Chłodzenie na USB: huby wentylatorów i chłodzenia wodne.
+    usb: super::usb::Usb,
     /// Strefy ACPI z Windows - gdy układu płyty nie da się odczytać.
     acpi: super::acpi::Acpi,
     /// Czy któryś wentylator płyty dostał ustawienie (do przywrócenia).
@@ -56,6 +58,7 @@ impl Service {
             cpu: Cpu::open(),
             memory: Memory::open(),
             battery: Battery::open(),
+            usb: super::usb::Usb::open(),
             acpi: Default::default(),
             touched: false,
             notes,
@@ -110,6 +113,7 @@ impl Service {
             }
             chip.readings(&mut r);
         }
+        self.usb.read(&mut r);
         // Układ płyty nie dał żadnej temperatury (brak układu, firmware
         // producenta): temperatury stref termicznych ACPI z Windows.
         if !r.temps.iter().any(|t| t.kind == "SuperIO" && t.value.is_some()) {
@@ -128,6 +132,12 @@ impl Service {
     /// Ustawia wentylator o identyfikatorze `id` (`.../control/<n>`) na
     /// `percent` albo oddaje go płycie (`None`).
     pub fn set(&mut self, id: &str, percent: Option<f32>) -> Result<(), String> {
+        if let Some(result) = self.usb.set(id, percent) {
+            if result.is_ok() && percent.is_some() {
+                self.touched = true;
+            }
+            return result;
+        }
         let (prefix, index) = id.rsplit_once("/control/").ok_or("zły identyfikator / bad id")?;
         let index: usize = index.parse().map_err(|_| "zły identyfikator / bad id")?;
         let (lpc, chip) = self
@@ -162,6 +172,7 @@ impl Service {
             chip.restore_all(lpc);
         }
         drop(lock);
+        self.usb.restore_all();
         self.touched = false;
     }
 }
@@ -216,6 +227,7 @@ mod live {
         for p in &snap.powers {
             println!("P {} | {} | {} | {:?}", p.name, p.hw, p.kind, p.value);
         }
+        println!("usb {:?}", s.usb.describe());
     }
 }
 

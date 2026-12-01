@@ -41,6 +41,8 @@ use windows::Win32::System::IO::{CancelIo, DeviceIoControl, GetOverlappedResult,
 
 /// IOCTL_HID_GET_FEATURE = CTL_CODE(FILE_DEVICE_KEYBOARD, 100, METHOD_OUT_DIRECT, FILE_ANY_ACCESS).
 const IOCTL_HID_GET_FEATURE: u32 = (0x0B << 16) | (100 << 2) | 2;
+/// IOCTL_HID_GET_INPUT_REPORT = CTL_CODE(FILE_DEVICE_KEYBOARD, 104, METHOD_OUT_DIRECT, FILE_ANY_ACCESS).
+const IOCTL_HID_GET_INPUT_REPORT: u32 = (0x0B << 16) | (104 << 2) | 2;
 /// Czas na zapis raportu (zapis jest synchroniczny dla wywołującego).
 const WRITE_TIMEOUT_MS: u32 = 1000;
 /// HIDP_STATUS_SUCCESS
@@ -402,6 +404,20 @@ impl HidDevice {
     /// Raport funkcyjny z urządzenia; `buf[0]` - numer raportu. Zwraca liczbę
     /// bajtów razem z bajtem numeru raportu.
     pub fn get_feature_report(&self, buf: &mut [u8]) -> Result<usize, String> {
+        self.get_report(IOCTL_HID_GET_FEATURE, "IOCTL_HID_GET_FEATURE", buf)
+    }
+
+    /// Raport wejściowy o numerze `id` pobrany na żądanie (nie z kolejki
+    /// przerwań): cały raport razem z bajtem numeru.
+    pub fn input_report(&self, id: u8) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; self.input_len.max(2)];
+        buf[0] = id;
+        let n = self.get_report(IOCTL_HID_GET_INPUT_REPORT, "IOCTL_HID_GET_INPUT_REPORT", &mut buf)?;
+        buf.truncate(n.min(buf.len()));
+        Ok(buf)
+    }
+
+    fn get_report(&self, code: u32, what: &str, buf: &mut [u8]) -> Result<usize, String> {
         if buf.is_empty() {
             return Err("HID: pusty bufor".into());
         }
@@ -418,13 +434,13 @@ impl HidDevice {
             let mut n = 0u32;
             let len = buf.len() as u32;
             let p = buf.as_mut_ptr() as *mut c_void;
-            if DeviceIoControl(self.handle.0, IOCTL_HID_GET_FEATURE, Some(p), len, Some(p), len, Some(&mut n), Some(&ol as *const _ as *mut _)).is_err()
+            if DeviceIoControl(self.handle.0, code, Some(p), len, Some(p), len, Some(&mut n), Some(&ol as *const _ as *mut _)).is_err()
                 && GetLastError() != ERROR_IO_PENDING
             {
-                return Err(last_error("IOCTL_HID_GET_FEATURE"));
+                return Err(last_error(what));
             }
             GetOverlappedResult(self.handle.0, &ol, &mut n, true)
-                .map_err(|e| format!("IOCTL_HID_GET_FEATURE: {e}"))?;
+                .map_err(|e| format!("{what}: {e}"))?;
             // Liczba bajtów nie obejmuje zerowego numeru raportu.
             if buf[0] == 0 {
                 n += 1;

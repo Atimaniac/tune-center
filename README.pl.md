@@ -510,6 +510,21 @@ Uwagi:
 - **Krzywa** - wysterowanie zależne od wybranego czujnika temperatury
   (domyślnie procesor); punkty krzywej przeciąga się myszą.
 
+### Chłodzenie na USB (nietestowane na sprzęcie)
+
+- **Huby Lian Li UNI FAN** (SL, AL, SL Infinity, SL V2, AL V2; USB
+  0CF2:A100-A106): cztery grupy wentylatorów pojawiają się obok złączy płyty.
+  Tryb Auto oznacza tu, że grupą steruje złącze wentylatora płyty głównej
+  (sygnał PWM), do którego podłączony jest hub. Grupa, której nie ustawiono
+  ręcznie ani krzywą, nie dostaje żadnego polecenia; grupa ustawiona wraca
+  pod sterowanie płyty po wybraniu Auto, przy zamknięciu programu i po
+  awarii. Program L-Connect może nadpisywać te ustawienia - najlepiej, żeby
+  nie działał jednocześnie.
+- **ASUS ROG Ryujin II / III** (chłodzenie wodne na USB): temperatura cieczy
+  w czujnikach (także jako źródło krzywej) oraz obroty pompy i wentylatora
+  bloku w jednej linijce nad kartami wentylatorów. Tylko odczyt - program nie
+  steruje pompą ani wentylatorem bloku.
+
 **Profile:** zmiany zapisują się na bieżąco w aktywnym profilu. Aby utworzyć
 kolejny (np. "Cichy", "Gry"), wpisz nazwę i kliknij "Zapisz jako nowy" -
 powstanie kopia bieżących ustawień. Wszystko jest przechowywane
@@ -608,6 +623,8 @@ nadpisywać ustawienia - najlepiej, żeby nie działały jednocześnie.
 | Gigabyte RGB Fusion 2 (USB, ITE 8297/5702/5711) | raporty "feature" 0xCC | nie |
 | Corsair Lighting Node Core / Pro, Commander Pro, LS100 | raporty HID, tryb stałego koloru | nie |
 | MSI Mystic Light (płyty główne MSI) | raport "feature" 0x52 - odczyt, zmiana stref, zapis | nie |
+| ASRock Polychrome (płyty główne ASRock, USB 26CE:01A2) | raporty HID: odczyt stref, ustawienie trybu i koloru każdej strefy; ustawienia sprzed zmiany wracają przy oddaniu sterowania | nie |
+| Hub Lian Li UNI FAN AL V2 (USB 0CF2:A104) | raporty "feature" 0xE0: kolory i efekt obu pierścieni czterech grup | nie |
 
 - RAM: kontroler jest rozpoznawany wyłącznie odczytem (podpis w rejestrach
   0xA0-0xAF); zapis idzie tylko pod adresy 0x70-0x77, nigdy do pamięci SPD

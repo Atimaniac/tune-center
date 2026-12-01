@@ -21,10 +21,12 @@ pub mod corsair;
 pub mod corsair_ram;
 pub mod ene_ram;
 pub mod fusion2;
-mod hid;
+pub(crate) mod hid;
+pub mod lianli;
 pub mod logitech;
 pub mod mystic;
 pub mod nv_illum;
+pub mod polychrome;
 mod serial;
 pub mod skydimo;
 
@@ -223,6 +225,8 @@ pub enum Family {
     GigabyteFusion,
     Corsair,
     MsiMystic,
+    AsrockPolychrome,
+    LianLi,
 }
 
 impl Family {
@@ -247,6 +251,8 @@ impl Family {
             Family::GigabyteFusion => "Gigabyte RGB Fusion 2 (USB)",
             Family::Corsair => "Corsair Lighting Node / Commander Pro",
             Family::MsiMystic => "MSI Mystic Light (USB)",
+            Family::AsrockPolychrome => "ASRock Polychrome (USB)",
+            Family::LianLi => "Lian Li UNI FAN (USB)",
         }
     }
 }
@@ -376,6 +382,8 @@ pub(crate) fn discover(
             add(Family::GigabyteFusion, fusion2::discover(&hid));
             add(Family::Corsair, corsair::discover(&hid));
             add(Family::MsiMystic, mystic::discover(&hid));
+            add(Family::AsrockPolychrome, polychrome::discover(&hid));
+            add(Family::LianLi, lianli::discover(&hid));
         }
         Err(e) => problems.push(Problem {
             family: Family::Logitech,
