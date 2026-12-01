@@ -403,12 +403,12 @@ Wymaga administratora i PawnIO.
 
 Obsługiwane procesory do komputerów stacjonarnych:
 
-| Procesor | Curve Optimizer | Limity PBO |
-| --- | --- | --- |
-| Ryzen 3000 (Zen 2) | nie (procesor go nie ma) | tak, niesprawdzone na sprzęcie |
-| Ryzen 5000 (Zen 3) | tak, -30..+30 | tak |
-| Ryzen 7000 (Zen 4) | tak, -50..+30 | tak |
-| Ryzen 9000 (Zen 5) | tak, -50..+30 | tak |
+| Procesor | Curve Optimizer | Curve Shaper | Limity PBO |
+| --- | --- | --- | --- |
+| Ryzen 3000 (Zen 2) | nie (procesor go nie ma) | nie | tak, niesprawdzone na sprzęcie |
+| Ryzen 5000 (Zen 3) | tak, -30..+30 | nie | tak |
+| Ryzen 7000 (Zen 4) | tak, -50..+30 | nie | tak |
+| Ryzen 9000 (Zen 5) | tak, -50..+30 | tak, -50..+30, niesprawdzone na sprzęcie | tak |
 
 - **Curve Optimizer**: kafelek dla każdego rdzenia z bieżącą wartością
   i polem nowej. "Wpisz do wszystkich" wypełnia pola jedną wartością; do
@@ -423,12 +423,20 @@ Obsługiwane procesory do komputerów stacjonarnych:
 - **Ryzen 5000**: zapis marginesu idzie przez skrzynkę MP1 (polecenie 0x35),
   a odczyt kontrolny przez RSMU (0x7C). Jeśli odczyt nie działa na danym
   procesorze, program niczego nie zapisuje.
+- **Curve Shaper** (Ryzen 9000): 15 marginesów - 5 zakresów częstotliwości
+  x 3 zakresy temperatury. Dodaje się do Curve Optimizera. Wysyłane są tylko
+  zmienione zakresy, a po każdym zapisie program porównuje odczyt całej
+  tabeli z zadanymi wartościami. Gdy BIOS nie udostępnia odczytu, program
+  niczego nie zapisuje. Nie jest stosowany przy starcie.
+- **Limit temperatury (Tctl)**: 50-95 °C (Ryzen 5000: do 90 °C, Ryzen 7000
+  X3D: do 89 °C). Odczyt na Ryzenach 7000 i 9000 ma znak zapytania do
+  pierwszego potwierdzonego zapisu.
 - **Limity PBO**: PPT (W), TDC (A), EDC (A) i skalar PBO (1x-10x), każdy
   wysyłany osobnym przyciskiem. Kolumna "Obecnie" pokazuje wartości
   z tabeli procesora (tabela PM), a pola startują od nich.
 - **Potwierdzanie limitów**: układ tabeli PM zależy od jej wersji.
-  Potwierdzone układy to 0x380804, 0x380805 i 0x380904 (Ryzen 5000) oraz
-  0x620105 (Ryzen 9000). Dla innych wersji wartość ma znak zapytania,
+  Potwierdzone układy to 0x380804, 0x380805 i 0x380904 (Ryzen 5000),
+  0x540004 (Ryzen 7000) oraz 0x620105 i 0x620205 (Ryzen 9000). Dla innych wersji wartość ma znak zapytania,
   dopóki nie ustawisz danego limitu: po zapisie program szuka zadanej
   wartości w tabeli i, jeśli leży w innym polu niż zakładane, poprawia
   odczyt. Gdy tabela nie pokazuje zadanej wartości, program mówi to wprost
@@ -438,7 +446,7 @@ Obsługiwane procesory do komputerów stacjonarnych:
   z liczbą rdzeni widzianą przez system, Curve Optimizer jest wyłączany.
 - Ustawienia działają do restartu lub uśpienia komputera. Zamknij Ryzen
   Master na czas zmian.
-- Logika ma testy na symulowanym procesorze (18 testów). Na prawdziwym
+- Logika ma testy na symulowanym procesorze (24 testy). Na prawdziwym
   Ryzenie kod nie był uruchamiany.
 
 ### Intel

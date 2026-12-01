@@ -1,5 +1,6 @@
 //! Zakładka "Procesor" dla AMD Ryzen: Curve Optimizer dla każdego rdzenia
-//! i limity Precision Boost Overdrive (PPT, TDC, EDC, skalar).
+//! Curve Shaper (Zen 5) i limity Precision Boost Overdrive (PPT, TDC, EDC,
+//! limit temperatury, skalar).
 //!
 //! Zmiany trafiają do procesora po kliknięciu przycisku w danej sekcji
 //! i znikają po restarcie albo uśpieniu komputera - program niczego nie
@@ -28,7 +29,9 @@ enum Action {
     Ppt,
     Tdc,
     Edc,
+    Tctl,
     Scalar,
+    Shaper,
 }
 
 pub struct AmdTab {
@@ -43,12 +46,15 @@ pub struct AmdTab {
     ppt_w: u32,
     tdc_a: u32,
     edc_a: u32,
+    tctl_c: u32,
     scalar: u32,
+    /// Curve Shaper w edycji.
+    shaper: amd::Shaper,
     /// Położenie limitów w tabeli PM; ustalane przy pierwszym odczycie.
     layout: Option<Layout>,
-    /// Czy odczyt PPT, TDC i EDC jest potwierdzony (znana wersja tabeli albo
+    /// Czy odczyt PPT, TDC, EDC i limitu temperatury jest potwierdzony (znana wersja tabeli albo
     /// zapis, po którym tabela pokazała zadaną wartość).
-    confirmed: [bool; 3],
+    confirmed: [bool; 4],
     /// Pola limitów zostały już ustawione na wartości z procesora.
     limits_loaded: bool,
     armed: bool,
@@ -61,6 +67,7 @@ fn limit_slot(limit: Limit) -> usize {
         Limit::Ppt => 0,
         Limit::Tdc => 1,
         Limit::Edc => 2,
+        Limit::Tctl => 3,
     }
 }
 
@@ -140,9 +147,11 @@ impl AmdTab {
             ppt_w: 142,
             tdc_a: 110,
             edc_a: 170,
+            tctl_c: 85,
             scalar: 1,
+            shaper: Default::default(),
             layout: None,
-            confirmed: [false; 3],
+            confirmed: [false; 4],
             limits_loaded: false,
             // Zapis dostępny od razu (bez "odblokuj zapis"), jak w zakładce karty.
             armed: true,
@@ -282,7 +291,8 @@ impl AmdTab {
             None => {
                 let version = driver.pm_table().map(|(version, _)| version).unwrap_or(0);
                 let layout = amd::layout(generation, version);
-                self.confirmed = [layout.verified; 3];
+                let v = layout.verified;
+                self.confirmed = [v, v, v, layout.tctl_verified];
                 self.layout = Some(layout);
                 layout
             }
@@ -300,6 +310,10 @@ impl AmdTab {
             if let Some(v) = limits.edc_a {
                 self.edc_a = v.round() as u32;
             }
+            if let Some(v) = limits.tctl_c {
+                let max = amd::tctl_max(generation, &self.info.name);
+                self.tctl_c = (v.round() as u32).clamp(amd::TCTL_MIN_C, max);
+            }
             self.limits_loaded = true;
         }
         if let Some(Ok(cores)) = &state.cores {
@@ -307,6 +321,9 @@ impl AmdTab {
                 .iter()
                 .map(|(_, m)| *m.as_ref().unwrap_or(&0))
                 .collect();
+        }
+        if let Some(Ok(shaper)) = &state.shaper {
+            self.shaper = *shaper;
         }
         if let Ok(scalar) = &state.scalar {
             self.scalar = (scalar.round() as u32).clamp(amd::SCALAR_MIN, amd::SCALAR_MAX);
@@ -373,9 +390,25 @@ impl AmdTab {
         ok
     }
 
+    /// Wysyła zmienione zakresy Curve Shapera.
+    fn apply_shaper(&mut self) {
+        let Some(shaper) = self.commands().and_then(|c| c.shaper) else {
+            return;
+        };
+        let Ok(driver) = &mut self.driver else { return };
+        self.status = match amd::set_shaper(driver, shaper, &self.shaper) {
+            Ok(n) => crate::trf!(
+                "Curve Shaper: zmieniono zakresów częstotliwości: {n} (potwierdzone odczytem).",
+                "Curve Shaper: frequency tiers changed: {n} (confirmed by read-back)."
+            ),
+            Err(e) => format!("Curve Shaper: {e}."),
+        };
+        self.reload();
+    }
+
     /// Wysyła limit i sprawdza w tabeli PM, czy procesor go pokazuje.
     fn send_limit(&mut self, limit: Limit, name: &str, unit: &str, value: u32) -> String {
-        let Some(cmds) = self.commands() else {
+        let (Some(cmds), Some(generation)) = (self.commands(), self.generation) else {
             return String::new();
         };
         let Ok(driver) = &mut self.driver else {
@@ -385,6 +418,7 @@ impl AmdTab {
             Limit::Ppt => amd::set_ppt(driver, cmds, value),
             Limit::Tdc => amd::set_tdc(driver, cmds, value),
             Limit::Edc => amd::set_edc(driver, cmds, value),
+            Limit::Tctl => amd::set_tctl(driver, generation, &self.info.name, value),
         };
         if let Err(e) = sent {
             return format!("{name}: {e}.");
@@ -425,6 +459,7 @@ impl AmdTab {
             Action::Ppt => self.send_limit(Limit::Ppt, "PPT", "W", self.ppt_w),
             Action::Tdc => self.send_limit(Limit::Tdc, "TDC", "A", self.tdc_a),
             Action::Edc => self.send_limit(Limit::Edc, "EDC", "A", self.edc_a),
+            Action::Tctl => self.send_limit(Limit::Tctl, "Tctl", "°C", self.tctl_c),
             Action::Scalar => {
                 let Some(cmds) = self.commands() else { return };
                 let Ok(driver) = &mut self.driver else { return };
@@ -436,7 +471,7 @@ impl AmdTab {
                     Err(e) => crate::trf!("Skalar PBO: {e}.", "PBO scalar: {e}."),
                 }
             }
-            Action::Reload | Action::Curve => return,
+            Action::Reload | Action::Curve | Action::Shaper => return,
         };
         self.reload();
     }
@@ -471,13 +506,16 @@ impl AmdTab {
                 action = Some(Action::Curve);
             }
             ui.add_space(18.0);
+            if self.shaper_section(ui, &state) {
+                action = Some(Action::Shaper);
+            }
             if let Some(limit) = self.pbo_section(ui, &state) {
                 action = Some(limit);
             }
             ui.add_space(12.0);
             theme::info(
                 ui,
-                crate::i18n::tr("Ustawienia działają do restartu lub uśpienia komputera. Curve Optimizer może być stosowany przy starcie programu (opcja obok „Zastosuj Curve Optimizer”); limity PBO nie są stosowane automatycznie. Zamknij Ryzen Master i inne programy do strojenia. Zmieniaj Curve Optimizer po kilka punktów i testuj stabilność po każdej zmianie - niestabilny rdzeń często ujawnia się dopiero przy małym obciążeniu.", "Settings last until the computer restarts or sleeps. Curve Optimizer can be applied when the program starts (option next to “Apply Curve Optimizer”); PBO limits are not applied automatically. Close Ryzen Master and other tuning programs. Change Curve Optimizer a few points at a time and test stability after each change - an unstable core often shows up only under light load."),
+                crate::i18n::tr("Ustawienia działają do restartu lub uśpienia komputera. Curve Optimizer może być stosowany przy starcie programu (opcja obok „Zastosuj Curve Optimizer”); Curve Shaper i limity PBO nie są stosowane automatycznie. Zamknij Ryzen Master i inne programy do strojenia. Zmieniaj Curve Optimizer po kilka punktów i testuj stabilność po każdej zmianie - niestabilny rdzeń często ujawnia się dopiero przy małym obciążeniu.", "Settings last until the computer restarts or sleeps. Curve Optimizer can be applied when the program starts (option next to “Apply Curve Optimizer”); Curve Shaper and PBO limits are not applied automatically. Close Ryzen Master and other tuning programs. Change Curve Optimizer a few points at a time and test stability after each change - an unstable core often shows up only under light load."),
             );
             ui.add_space(12.0);
         });
@@ -494,6 +532,7 @@ impl AmdTab {
             Some(Action::Curve) => {
                 self.apply_curve();
             }
+            Some(Action::Shaper) => self.apply_shaper(),
             Some(limit) => self.apply_limit(&limit),
             None => {}
         }
@@ -646,6 +685,115 @@ impl AmdTab {
         apply
     }
 
+    /// Curve Shaper: 5 zakresów częstotliwości x 3 zakresy temperatury. Na
+    /// starszych generacjach sekcji nie ma. Zwraca true po "Zastosuj".
+    fn shaper_section(&mut self, ui: &mut egui::Ui, state: &State) -> bool {
+        let Some(current) = &state.shaper else {
+            return false;
+        };
+        let mut apply = false;
+        let width = (ui.available_width() - 2.0 * MARGIN - 4.0).max(300.0);
+        theme::card(14, MARGIN as i8).show(ui, |ui| {
+            ui.set_width(width);
+            theme::heading(ui, Icon::Target, "Curve Shaper");
+            ui.add_space(4.0);
+            let current = match current {
+                Ok(current) => current,
+                Err(e) => {
+                    ui.label(
+                        RichText::new(crate::trf!(
+                            "Niedostępne: {e}. Starszy BIOS (AGESA) może nie udostępniać Curve Shapera.",
+                            "Unavailable: {e}. An older BIOS (AGESA) may not expose Curve Shaper."
+                        ))
+                        .color(muted()),
+                    );
+                    return;
+                }
+            };
+            let tiers = [
+                crate::i18n::tr("Częstotliwość minimalna", "Minimum frequency"),
+                crate::i18n::tr("Częstotliwość niska", "Low frequency"),
+                crate::i18n::tr("Częstotliwość średnia", "Medium frequency"),
+                crate::i18n::tr("Częstotliwość wysoka", "High frequency"),
+                crate::i18n::tr("Częstotliwość maksymalna", "Maximum frequency"),
+            ];
+            let bands = [
+                crate::i18n::tr("Niska temperatura", "Low temperature"),
+                crate::i18n::tr("Średnia temperatura", "Medium temperature"),
+                crate::i18n::tr("Wysoka temperatura", "High temperature"),
+            ];
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                egui::Grid::new("amd_shaper").num_columns(4).spacing([30.0, 10.0]).show(ui, |ui| {
+                    ui.label("");
+                    for band in bands {
+                        ui.label(RichText::new(band).size(12.5).color(muted()));
+                    }
+                    ui.end_row();
+                    for (tier, name) in tiers.iter().enumerate() {
+                        ui.label(RichText::new(*name).size(15.0).color(theme::text()));
+                        for band in 0..amd::SHAPER_BANDS {
+                            let now = current[tier][band];
+                            // Wartość z BIOS-u może wychodzić poza nasz zakres;
+                            // pole nie może jej wtedy samo przyciąć.
+                            let range = amd::SHAPER_MIN.min(now)..=amd::SHAPER_MAX.max(now);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [80.0, 30.0],
+                                    egui::DragValue::new(&mut self.shaper[tier][band]).range(range).speed(0.2),
+                                );
+                                ui.label(RichText::new(format!("{now:+}")).size(13.0).color(accent()))
+                                    .on_hover_text(crate::i18n::tr("Wartość w procesorze", "Value in the CPU"));
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let can = self.armed && self.shaper != *current;
+                if theme::primary_button(
+                    ui,
+                    Some(Icon::Check),
+                    crate::i18n::tr("Zastosuj Curve Shaper", "Apply Curve Shaper"),
+                    can,
+                )
+                .clicked()
+                {
+                    apply = true;
+                }
+                if theme::primary_button(
+                    ui,
+                    None,
+                    crate::i18n::tr("Wyzeruj pola", "Zero the fields"),
+                    true,
+                )
+                .on_hover_text(crate::i18n::tr(
+                    "Wypełnia pola zerami; do procesora trafia dopiero po \"Zastosuj\"",
+                    "Fills the fields with zeros; nothing is sent to the CPU until \"Apply\"",
+                ))
+                .clicked()
+                {
+                    self.shaper = Default::default();
+                }
+            });
+            ui.add_space(8.0);
+            theme::info(
+                ui,
+                &crate::trf!(
+                    "Zakres: {} .. +{}. Curve Shaper dodaje się do Curve Optimizera: -20 tutaj i -20 na rdzeniu to razem -40 w tym zakresie. Wartość dodatnia podnosi napięcie. Funkcja nie była jeszcze sprawdzona na prawdziwym Ryzenie 9000; każdy zapis jest porównywany z odczytem.",
+                    "Range: {} .. +{}. Curve Shaper adds to Curve Optimizer: -20 here and -20 on a core make -40 in that range. A positive value raises the voltage. This feature has not been tested on a real Ryzen 9000 yet; every write is compared with a read-back.",
+                    amd::SHAPER_MIN,
+                    amd::SHAPER_MAX
+                ),
+            );
+        });
+        ui.add_space(18.0);
+        apply
+    }
+
     /// Limity PBO. Zwraca akcję klikniętego przycisku.
     fn pbo_section(&mut self, ui: &mut egui::Ui, state: &State) -> Option<Action> {
         let mut action = None;
@@ -705,6 +853,15 @@ impl AmdTab {
                     ui.add_sized(field, egui::DragValue::new(&mut self.edc_a).range(amd::CURRENT_MIN_A..=amd::CURRENT_MAX_A).suffix(" A"));
                     if theme::primary_button(ui, None, crate::i18n::tr("Ustaw EDC", "Set EDC"), self.armed).clicked() {
                         action = Some(Action::Edc);
+                    }
+                    ui.end_row();
+
+                    row_label(ui, crate::i18n::tr("Limit temperatury (Tctl)", "Temperature limit (Tctl)"));
+                    current(ui, limits.and_then(|l| l.tctl_c), "°C", 3);
+                    let tctl_max = self.generation.map_or(amd::TCTL_MIN_C, |g| amd::tctl_max(g, &self.info.name));
+                    ui.add_sized(field, egui::DragValue::new(&mut self.tctl_c).range(amd::TCTL_MIN_C..=tctl_max).suffix(" °C"));
+                    if theme::primary_button(ui, None, crate::i18n::tr("Ustaw Tctl", "Set Tctl"), self.armed).clicked() {
+                        action = Some(Action::Tctl);
                     }
                     ui.end_row();
 

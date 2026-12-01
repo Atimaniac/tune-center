@@ -506,7 +506,13 @@ fn cpu(r: &mut Report, hw: &mut Vec<String>) {
             info.physical_cores,
         );
         r.result("PBO scalar", &state.scalar, |v| format!("{v}"));
-        r.result("PPT/TDC/EDC", &state.limits, |v| format!("{v:?}"));
+        r.result("PPT/TDC/EDC/Tctl", &state.limits, |v| format!("{v:?}"));
+        match &state.shaper {
+            None => r.info("Curve Shaper: not available for this generation"),
+            Some(Ok(v)) => r.ok(format!("Curve Shaper: {v:?}")),
+            // Starszy BIOS może nie znać polecenia - to nie błąd programu.
+            Some(Err(e)) => r.info(format!("Curve Shaper: not available - {e}")),
+        }
         match &state.cores {
             None => r.info("Curve Optimizer: not available for this generation"),
             Some(Err(e)) => r.fail(format!("Curve Optimizer core map: {e}")),
