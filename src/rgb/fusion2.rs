@@ -1,3 +1,12 @@
+// Copyright (C) OpenRGB contributors: jackun, megadjc.
+// Copyright (C) 2026 Atimaniac
+//
+// Packet layouts and effect parameters in this file follow OpenRGB
+// (https://gitlab.com/CalcProgrammer1/OpenRGB, GPL-2.0-or-later): GigabyteRGBFusion2USBController.
+// Used here under the GNU General Public License, version 3 or later.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Gigabyte RGB Fusion 2 na USB (układ ITE, 048D:8297, 8950, 5702, 5711).
 //!
 //! Raporty "feature" o 64 bajtach z numerem raportu 0xCC (strona użycia

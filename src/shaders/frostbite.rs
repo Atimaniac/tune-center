@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is based in part on SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// Frostbite.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Frostbite (EA: Battlefield, Mass Effect: Andromeda, Need for Speed, Dead
 //! Space), ścieżka DirectX 11. Gra ma `Data\layout.toc`, a obok archiwa
 //! `cas_NN.cas`. Shadery to kontenery DXBC w skompresowanych blokach archiwów.

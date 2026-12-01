@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is a Rust translation, with changes (2026), of parts of SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// Northlight/NorthlightReader.cs.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Northlight (Remedy; Control w DirectX 12): pliki efektów w
 //! `data\shaders\build\pc_dxil` (`*.obj`, bez kompresji). Tylko odczyt.
 //!

@@ -1,3 +1,15 @@
+// This Source Code Form is subject to the terms of the Mozilla Public License,
+// v. 2.0. If a copy of the MPL was not distributed with this file, You can
+// obtain one at http://mozilla.org/MPL/2.0/.
+//
+// Copyright (C) LibreHardwareMonitor and Contributors.
+// Partial Copyright (C) Michael Möller <mmoeller@openhardwaremonitor.org> and Contributors.
+// Copyright (C) 2026 Atimaniac (Rust port and changes).
+//
+// This file is a Rust port, with changes, of parts of LibreHardwareMonitor
+// (https://github.com/LibreHardwareMonitor/LibreHardwareMonitor):
+// IT87XX.cs and LpcIO.cs.
+
 //! Układy ITE IT86xx/IT87xx (Gigabyte, starsze ASUS/MSI/ASRock).
 //!
 //! Tryb konfiguracji: 0x87 0x01 0x55 0x55 (na 0x4E ostatni bajt 0xAA),

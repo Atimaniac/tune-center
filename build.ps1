@@ -19,8 +19,9 @@ Copy-Item target\release\tunecenter.exe dist\ -Force
 Copy-Item THIRD-PARTY.md dist\ -Force
 Copy-Item LICENSE, PRIVACY.md, PRIVACY.pl.md dist\ -Force
 
-# Teksty licencji skladnikow innych autorow (czcionka Inter - OFL-1.1, tablice
-# plyt z LibreHardwareMonitor - MPL-2.0, moduly PawnIO - LGPL-2.1) oraz noty
+# Teksty licencji skladnikow i kodu innych autorow z folderu licenses\ (m.in.
+# czcionka Inter - OFL-1.1, kod z LibreHardwareMonitor - MPL-2.0, moduly
+# PawnIO - LGPL-2.1; pelna lista w THIRD-PARTY.md) oraz noty
 # licencyjne wszystkich bibliotek Rust wbudowanych w tunecenter.exe. Plik not
 # tworzy cargo-about z listy zaleznosci (about.toml, about.hbs); bez niego
 # budowanie sie nie konczy, bo program nie moze byc rozdawany bez tych not.

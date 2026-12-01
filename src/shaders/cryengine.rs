@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is a Rust translation, with changes (2026), of parts of SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// CryEngine/CryLayouts.cs, CryTwins.cs and related files.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! CRYENGINE (Hunt: Showdown 1896 w DirectX 12): pamięć shaderów dostarczana
 //! z grą. Tylko odczyt plików gry; nic nie jest odszyfrowywane.
 //!

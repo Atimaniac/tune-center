@@ -1,3 +1,15 @@
+// This Source Code Form is subject to the terms of the Mozilla Public License,
+// v. 2.0. If a copy of the MPL was not distributed with this file, You can
+// obtain one at http://mozilla.org/MPL/2.0/.
+//
+// Copyright (C) LibreHardwareMonitor and Contributors.
+// Partial Copyright (C) Michael Möller <mmoeller@openhardwaremonitor.org> and Contributors.
+// Copyright (C) 2026 Atimaniac (Rust port and changes).
+//
+// This file is a Rust port, with changes, of parts of LibreHardwareMonitor
+// (https://github.com/LibreHardwareMonitor/LibreHardwareMonitor):
+// Nct677X.cs, LpcIO.cs and SuperIOHardware.cs.
+
 //! Układy Super I/O Nuvoton: NCT6771F/6776F, NCT6779D, NCT679xD, NCT6701D,
 //! NCT5585D, NCT610xD (rejestry w bankach) i NCT6683D/6686D/6687D(-R)
 //! (przestrzeń EC ze stronami - firmware producenta płyty).

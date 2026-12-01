@@ -1,3 +1,12 @@
+// Copyright (C) OpenRGB contributors: Martin Hartl (inlart) and others.
+// Copyright (C) 2026 Atimaniac
+//
+// Packet layouts and device quirks in this file follow OpenRGB
+// (https://gitlab.com/CalcProgrammer1/OpenRGB, GPL-2.0-or-later): AsusAuraUSBController.
+// Used here under the GNU General Public License, version 3 or later.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! ASUS Aura na USB: kontrolery płyt głównych (0B05:18F3, 1939, 19AF, 1AA6,
 //! 1BED) i osobne kontrolery złączy ARGB (1867, 1872, 18A3, 18A5).
 //!

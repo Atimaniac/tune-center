@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is based in part on SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// Carved.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Zouna (Asobo; A Plague Tale: Requiem): gra rozpoznawana po plikach
 //! `All.psc` i `LangDef.tsc` w folderze instalacji. Tylko odczyt.
 //!

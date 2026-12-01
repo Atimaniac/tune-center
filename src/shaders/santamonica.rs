@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is a Rust translation, with changes (2026), of parts of SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// SantaMonica/SantaMonicaReader.cs.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Silnik Santa Monica Studio: shadery w `exec\wad\pc_le\*.shaderpack`.
 //! Tylko odczyt plików gry.
 //!

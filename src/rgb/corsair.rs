@@ -1,3 +1,12 @@
+// Copyright (C) OpenRGB contributors: Adam Honse (CalcProgrammer1).
+// Copyright (C) 2026 Atimaniac
+//
+// Packet layouts and the command order in this file follow OpenRGB
+// (https://gitlab.com/CalcProgrammer1/OpenRGB, GPL-2.0-or-later): CorsairLightingNodeController.
+// Used here under the GNU General Public License, version 3 or later.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Corsair Lighting Node Core / Pro, Commander Pro i LS100 (1B1C:0C1A,
 //! 0C0B, 0C10, 0C1E).
 //!

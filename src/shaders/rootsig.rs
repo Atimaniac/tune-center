@@ -1,3 +1,10 @@
+// Copyright (c) 2023, Gaijin Entertainment. All rights reserved.
+// Copyright (C) 2026 Atimaniac (Rust code).
+//
+// Parts of this file re-express code of Dagor Engine
+// (https://github.com/GaijinEntertainment/DagorEngine), used under the BSD
+// 3-Clause License; its text is in licenses/DagorEngine-BSD-3-Clause.txt.
+
 //! Root signature potoków Dagor Engine (DirectX 12), zbudowana tak jak robi
 //! to sterownik DX12 silnika: kolejność parametrów, widoczność etapów,
 //! zakresy deskryptorów i flagi muszą być identyczne, żeby skompilowany
@@ -5,7 +12,7 @@
 //!
 //! Odwzorowanie `decode_graphics_root_signature` / `decode_compute_root_signature`
 //! (dxil/utility.h) i `RootSignatureGeneratorBase` (dxil/root_signature_generator.h)
-//! z otwartego DagorEngine (BSD-3) - napisane od nowa w Rust.
+//! z otwartego DagorEngine (BSD-3), przepisane w Rust.
 
 // Etap 2 w budowie: generator nie jest jeszcze podpięty do kompilacji.
 #![cfg_attr(not(test), allow(dead_code))]

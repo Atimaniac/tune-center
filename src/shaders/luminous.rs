@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is a Rust translation, with changes (2026), of parts of SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// Luminous/Earc.cs and LuminousReader.cs.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Luminous Studio (FINAL FANTASY XV WINDOWS EDITION), tylko DirectX 11:
 //! shadery SM5.0 (DXBC) to wpisy `.sb` archiwów `datas\**\*.earc`, każdy
 //! jeden kontener. Archiwa mają tylko shadery wierzchołków i pikseli -

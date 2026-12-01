@@ -1,3 +1,13 @@
+// Copyright (C) 2026 The SCSKiller authors
+// Copyright (C) 2026 Atimaniac
+//
+// This file is a Rust translation, with changes (2026), of parts of SCSKiller
+// (https://github.com/BlueHeisenberg/SCSKiller, GPL-3.0-or-later):
+// Rage/RageReader.cs.
+// Tune Center is not an official SCSKiller build.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! RAGE gen9 (GTA V Enhanced, DirectX 12): biblioteki shaderów "SGD2" leżą
 //! bez kompresji i bez szyfrowania w archiwach RPF folderu `update`. Spis
 //! treści archiwum jest zaszyfrowany (klucze ma tylko .exe gry), więc

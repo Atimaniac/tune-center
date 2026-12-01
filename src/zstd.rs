@@ -1,3 +1,10 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+// Copyright (C) 2026 Atimaniac (Rust code).
+//
+// The FSE table reading and building in this file follow the reference
+// Zstandard implementation (https://github.com/facebook/zstd), used under the
+// BSD license; its text is in licenses/zstd-BSD-3-Clause.txt.
+
 //! Dekoder Zstandard (format z RFC 8878) - zrzuty shaderów Dagor Engine
 //! (ze słownikiem) i paczki Unreal Engine. Tylko dekompresja.
 //!

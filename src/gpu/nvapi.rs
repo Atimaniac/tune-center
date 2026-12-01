@@ -2,8 +2,10 @@
 //! nieudokumentowanymi (krzywa V/F, zapis P-states).
 //!
 //! Identyfikatory funkcji i układy struktur pochodzą z publicznego nvapi.h
-//! oraz z otwartych projektów, które odtworzyły część prywatną (nvapi-rs,
-//! ccminer). Sterownik sprawdza pole `version` (rozmiar struktury + numer
+//! oraz z otwartych projektów, które odtworzyły część prywatną: ccminer
+//! (github.com/tpruvot/ccminer, GPL-3.0, `compat/nvapi/nvapi_ccminer.h`) i
+//! nvapi-rs (github.com/arcnmx/nvapi-rs, MIT, Copyright (c) 2017 arcnmx).
+//! Sterownik sprawdza pole `version` (rozmiar struktury + numer
 //! wersji), więc niezgodna struktura kończy się błędem, a nie zapisem śmieci.
 
 use super::backend::*;

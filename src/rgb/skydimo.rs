@@ -1,8 +1,17 @@
+// Copyright (C) OpenRGB contributors: Bartholomew Ho.
+// Copyright (C) 2026 Atimaniac
+//
+// The model table and the device query in this file are taken from OpenRGB
+// (https://gitlab.com/CalcProgrammer1/OpenRGB, GPL-2.0-or-later): SkydimoSerialController.
+// Used here under the GNU General Public License, version 3 or later.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Taśma LED Skydimo (podświetlenie za monitorem) przez port szeregowy USB
 //! (układ CH340, VID 1A86, PID 7523).
 //!
-//! Protokół jak w OpenRGB (`Controllers/SkydimoSerialController`, GPL – użyty
-//! jako odniesienie, bez kopiowania kodu): 115200 bodów; zapytanie "Moni-A" →
+//! Protokół jak w OpenRGB (`Controllers/SkydimoSerialController`, GPL-2.0-or-later;
+//! stamtąd tabela modeli i przebieg zapytania): 115200 bodów; zapytanie "Moni-A" →
 //! odpowiedź "SKxxxx[,numer]" (model wyznacza liczbę diod); ramka koloru w
 //! stylu Adalight: "Ada", 0x00, numer ostatniej diody (16 bitów, big-endian),
 //! potem R, G, B każdej diody. Bez sumy kontrolnej. Taśma gaśnie, gdy przez
