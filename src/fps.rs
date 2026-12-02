@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 const GAP_MS: f32 = 1000.0;
 /// Klatka dłuższa niż tyle ms liczy się jako zacięcie.
 const HITCH_MS: f32 = 50.0;
+/// Odczyt z dysku trwający co najmniej tyle ms jest zapamiętywany.
+pub const SLOW_READ_MS: f32 = 4.0;
 /// Plik z historią pomiarów obok ustawień programu.
 const FILE: &str = "tunecenter-fps.json";
 
@@ -232,8 +234,94 @@ pub struct Context {
     vram: Vec<(i64, u32)>,
     /// Okresy, w których firmware ograniczał szybkość procesora (od, do).
     throttles: Vec<(i64, i64)>,
+    /// Okresy z ustalonym powodem ograniczenia procesora (od, do, powód) -
+    /// z rejestrów procesora Intel albo tabeli PM procesora AMD.
+    limits: Vec<(i64, i64, Limit)>,
+    /// Okresy, w których brakowało pamięci RAM albo pamięci wirtualnej.
+    low_memory: Vec<(i64, i64)>,
+    /// Najmniej wolnej pamięci RAM i największe zajęcie pamięci wirtualnej.
+    pub memory: Option<MemoryPeak>,
+    /// Procesy mocno zajmujące procesor w kolejnych odcinkach pomiaru.
+    cpu: Vec<CpuSample>,
+    /// Długie odczyty z dysku: koniec, czas w ms, wątek, proces (0 - jeszcze
+    /// nieustalony).
+    slow_io: Vec<(i64, f32, u32, u32)>,
+    /// Ile wpisów `slow_io` ma już ustalony proces.
+    io_resolved: usize,
+    /// Ostrzeżenia i błędy z dziennika Windows zapisane w trakcie pomiaru.
+    log: Vec<LogEntry>,
     /// Liczba odebranych zdarzeń każdego z czterech źródeł (diagnostyka).
     pub raw: [u64; 4],
+}
+
+/// Ustalony powód ograniczenia szybkości procesora.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// Temperatura procesora albo układu zasilania.
+    Thermal,
+    /// Limit mocy albo prądu: "PL1", "PL2", "ICC/VR" (Intel), "PPT", "TDC",
+    /// "EDC" (AMD).
+    Power(&'static str),
+}
+
+/// Skrajne wartości pamięci w trakcie pomiaru.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemoryPeak {
+    /// Najmniej wolnej pamięci RAM (MB).
+    pub min_free_mb: u32,
+    /// Największe zajęcie pamięci wirtualnej (RAM + plik stronicowania), w %.
+    pub max_commit_pct: u8,
+}
+
+/// Proces, który w odcinku pomiaru mocno zajmował procesor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hog {
+    pub pid: u32,
+    pub name: String,
+    /// Zużyty czas procesora w przeliczeniu na rdzenie (1.0 = jeden cały).
+    pub cores: f32,
+}
+
+/// Obciążenie procesora w jednym odcinku pomiaru.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpuSample {
+    pub from: i64,
+    pub to: i64,
+    /// Zajęcie wszystkich procesorów logicznych razem (0-1).
+    pub load: f32,
+    /// Liczba procesorów logicznych.
+    pub cpus: f32,
+    pub top: Vec<Hog>,
+}
+
+/// Wpis dziennika Windows z czasu pomiaru.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    /// Czas zapisu w tikach licznika.
+    pub at: i64,
+    /// Źródło i numer zdarzenia, np. "disk 153".
+    pub label: String,
+    /// Pierwsze pole danych zdarzenia (urządzenie, program).
+    pub detail: String,
+}
+
+/// Wpisy dziennika Windows jednego rodzaju i ich liczba.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogNote {
+    pub label: String,
+    pub count: u32,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Czy proces o tej nazwie pliku to silnik antywirusa.
+pub fn is_antivirus(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "msmpeng.exe" | "avp.exe" | "ekrn.exe" | "avastsvc.exe" | "avgsvc.exe" | "bdservicehost.exe" | "vsserv.exe" | "mbamservice.exe"
+            | "mcshield.exe" | "nortonsecurity.exe" | "nswscsvc.exe" | "sophosfilescanner.exe" | "coreserviceshell.exe" | "fshoster64.exe"
+            | "savservice.exe" | "wrsa.exe" | "avguard.exe" | "sentinelagent.exe" | "csfalconservice.exe"
+    )
 }
 
 /// Zamyka operację wątku rozpoczętą przez `start` i zwraca jej czas w ms.
@@ -338,6 +426,82 @@ impl Context {
         }
     }
 
+    /// Od `from` do `to` procesor był ograniczany z powodu `limit`.
+    pub fn limited(&mut self, from: i64, to: i64, limit: Limit) {
+        if let Some(last) = self.limits.last_mut() {
+            if last.2 == limit && last.1 >= from {
+                last.1 = to;
+                return;
+            }
+        }
+        if self.limits.len() < 200_000 {
+            self.limits.push((from, to, limit));
+        }
+    }
+
+    /// Stan pamięci w odcinku `from..to`: wolna pamięć RAM (MB), zajęcie
+    /// pamięci wirtualnej (%) i czy to już niedobór.
+    pub fn memory_sample(&mut self, from: i64, to: i64, free_mb: u32, commit_pct: u8, low: bool) {
+        let peak = self.memory.get_or_insert(MemoryPeak { min_free_mb: free_mb, max_commit_pct: commit_pct });
+        peak.min_free_mb = peak.min_free_mb.min(free_mb);
+        peak.max_commit_pct = peak.max_commit_pct.max(commit_pct);
+        if !low {
+            return;
+        }
+        if let Some(last) = self.low_memory.last_mut() {
+            if last.1 >= from {
+                last.1 = to;
+                return;
+            }
+        }
+        if self.low_memory.len() < 200_000 {
+            self.low_memory.push((from, to));
+        }
+    }
+
+    /// Procesy zajmujące procesor w odcinku pomiaru (tylko odcinki, w
+    /// których któryś proces coś znaczył).
+    pub fn cpu_sample(&mut self, sample: CpuSample) {
+        if !sample.top.is_empty() && self.cpu.len() < 400_000 {
+            self.cpu.push(sample);
+        }
+    }
+
+    /// Odczyt z dysku trwający `ms`, zlecony przez wątek `tid`.
+    pub fn slow_read(&mut self, end: i64, ms: f32, tid: u32) {
+        if (SLOW_READ_MS..60_000.0).contains(&ms) && self.slow_io.len() < 1_000_000 {
+            self.slow_io.push((end, ms, tid, 0));
+        }
+    }
+
+    /// Przypisuje nowe długie odczyty do procesów (`threads`: wątek -> proces).
+    pub fn resolve_reads(&mut self, threads: &HashMap<u32, u32>) {
+        for io in &mut self.slow_io[self.io_resolved..] {
+            io.3 = threads.get(&io.2).copied().unwrap_or(0);
+        }
+        self.io_resolved = self.slow_io.len();
+    }
+
+    /// Wpis dziennika Windows.
+    pub fn logged(&mut self, entry: LogEntry) {
+        if self.log.len() < 10_000 {
+            self.log.push(entry);
+        }
+    }
+
+    /// Wpisy dziennika pogrupowane po źródle, od najczęstszych.
+    pub fn log_notes(&self) -> Vec<LogNote> {
+        let mut notes: Vec<LogNote> = Vec::new();
+        for e in &self.log {
+            match notes.iter_mut().find(|n| n.label == e.label) {
+                Some(n) => n.count += 1,
+                None => notes.push(LogNote { label: e.label.clone(), count: 1, detail: e.detail.clone() }),
+            }
+        }
+        notes.sort_by(|a, b| b.count.cmp(&a.count).then(a.label.cmp(&b.label)));
+        notes
+    }
+
     fn push_io(&mut self, at: i64, pid: u32, bytes: u64, kind: Io, merge_ticks: i64) {
         if let Some(last) = self.io.last_mut() {
             if last.1 == pid && last.3 == kind && merge_ticks != i64::MAX && at - last.0 <= merge_ticks {
@@ -350,6 +514,9 @@ impl Context {
         }
     }
 }
+
+/// Nazwa procesu kompresji pamięci Windows - jego praca to objaw braku RAM.
+const MEMORY_COMPRESSION: &str = "Memory Compression";
 
 /// Prawdopodobna przyczyna zacięcia.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -370,8 +537,23 @@ pub enum Cause {
     Vram,
     /// Antywirus skanował pliki w czasie klatki.
     Antivirus,
-    /// Firmware ograniczał szybkość procesora (temperatura albo limit mocy).
-    Thermal,
+    /// Firmware ograniczał szybkość procesora, powód nieustalony (w starszych
+    /// pomiarach zapisywane jako "Thermal").
+    #[serde(rename = "Thermal")]
+    Throttle,
+    /// Dławienie termiczne: procesor albo jego zasilanie osiągnęły limit
+    /// temperatury.
+    Overheat,
+    /// Procesor ograniczony limitem mocy albo prądu (PL1, PL2, PPT, TDC, EDC).
+    PowerLimit(String),
+    /// Brakowało pamięci RAM albo pamięci wirtualnej.
+    LowMemory,
+    /// Dysk długo odpowiadał na odczyt zlecony przez grę.
+    SlowDisk,
+    /// Inny program mocno zajmował procesor (nazwa pliku).
+    App(String),
+    /// Windows zapisał w dzienniku ostrzeżenie albo błąd (źródło i numer).
+    Log(String),
 }
 
 /// Przyczyna i liczba zacięć.
@@ -413,6 +595,12 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     if ctx.vram.iter().any(|(t, p)| *p == pid && inside(*t)) {
         return Cause::Vram;
     }
+    // Dziennik Windows: ostrzeżenie albo błąd sprzętu, sterownika, dysku lub
+    // programu zapisany w oknie (z zapasem 250 ms - wpis powstaje po fakcie).
+    let slack = (250.0 * ticks_per_ms) as i64;
+    if let Some(e) = ctx.log.iter().find(|e| e.at >= start - slack && e.at <= end + slack) {
+        return Cause::Log(e.label.clone());
+    }
     // Sterowniki: łączny czas DPC/ISR w oknie co najmniej 2 ms i 20 % klatki.
     let mut by_driver: HashMap<u64, f32> = HashMap::new();
     let mut total = 0.0f32;
@@ -436,9 +624,24 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     if scanning >= 5.0 && scanning >= ms * 0.2 {
         return Cause::Antivirus;
     }
-    // Stronicowanie: wiele twardych błędów stron naraz.
-    if ctx.faults.iter().filter(|t| inside(**t)).count() >= 30 {
+    let touches = |from: i64, to: i64| from <= end && start <= to;
+    // Procesy zajmujące procesor w odcinkach pomiaru obejmujących okno.
+    let hogs = || ctx.cpu.iter().filter(|s| touches(s.from, s.to)).flat_map(|s| s.top.iter().map(move |h| (s, h))).filter(|(_, h)| h.pid != pid);
+    // Pamięć: twarde błędy stron przy niedoborze pamięci albo kompresja
+    // pamięci zajmująca procesor; samo stronicowanie od 30 błędów stron.
+    let faults = ctx.faults.iter().filter(|t| inside(**t)).count();
+    let short = ctx.low_memory.iter().any(|(from, to)| touches(*from, *to));
+    if (faults >= 10 && short) || hogs().any(|(_, h)| h.name.eq_ignore_ascii_case(MEMORY_COMPRESSION) && h.cores >= 0.5) {
+        return Cause::LowMemory;
+    }
+    if faults >= 30 {
         return Cause::Paging;
+    }
+    // Wolny dysk: odczyt zlecony przez grę trwał w oknie co najmniej 8 ms i
+    // 20 % klatki (odczyty równoległe nie sumują się).
+    let waiting = ctx.slow_io.iter().filter(|io| io.3 == pid).map(|io| overlap(io.0, io.1)).fold(0.0f32, f32::max);
+    if waiting >= 8.0 && waiting >= ms * 0.2 {
+        return Cause::SlowDisk;
     }
     // Dysk: gra czytała co najmniej 4 MiB albo zapisała 256 KiB.
     let bytes = |want: Io| ctx.io.iter().filter(|(t, p, _, kind)| *kind == want && *p == pid && inside(*t)).map(|x| x.2).sum::<u64>();
@@ -448,10 +651,33 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     if bytes(Io::Write) >= 256 << 10 {
         return Cause::DiskWrite;
     }
+    // Inne programy: antywirus zajmujący co najmniej pół rdzenia albo program,
+    // który wziął co najmniej 20 % całego procesora przy zajęciu od 80 %.
+    if hogs().any(|(_, h)| is_antivirus(&h.name) && h.cores >= 0.5) {
+        return Cause::Antivirus;
+    }
+    if let Some((_, h)) = hogs()
+        .filter(|(s, h)| s.load >= 0.8 && h.cores >= s.cpus * 0.2 && !h.name.eq_ignore_ascii_case(MEMORY_COMPRESSION))
+        .max_by(|a, b| a.1.cores.total_cmp(&b.1.cores).then(b.1.name.cmp(&a.1.name)))
+    {
+        return Cause::App(h.name.clone());
+    }
     // Ograniczenie procesora trwa sekundami, więc tłumaczy zacięcie dopiero
-    // wtedy, gdy nie ma bliższej przyczyny.
-    if ctx.throttles.iter().any(|(from, to)| *from <= end && start <= *to) {
-        return Cause::Thermal;
+    // wtedy, gdy nie ma bliższej przyczyny. Temperatura wygrywa z limitem mocy.
+    let mut power = None;
+    for (from, to, limit) in &ctx.limits {
+        if touches(*from, *to) {
+            match limit {
+                Limit::Thermal => return Cause::Overheat,
+                Limit::Power(name) => power = power.or(Some(*name)),
+            }
+        }
+    }
+    if let Some(name) = power {
+        return Cause::PowerLimit(name.to_owned());
+    }
+    if ctx.throttles.iter().any(|(from, to)| touches(*from, *to)) {
+        return Cause::Throttle;
     }
     Cause::Unknown
 }
@@ -588,6 +814,15 @@ pub struct Run {
     /// Prawdopodobne przyczyny zacięć, od najczęstszej.
     #[serde(default)]
     pub causes: Vec<CauseCount>,
+    /// Silnik gry (i API grafiki), jeśli udało się go rozpoznać.
+    #[serde(default)]
+    pub engine: String,
+    /// Ostrzeżenia i błędy z dziennika Windows zapisane w trakcie pomiaru.
+    #[serde(default)]
+    pub log: Vec<LogNote>,
+    /// Skrajne wartości pamięci w trakcie pomiaru.
+    #[serde(default)]
+    pub memory: Option<MemoryPeak>,
 }
 
 /// Historia pomiarów (najnowsze na początku).
@@ -717,6 +952,13 @@ mod sys {
     const PERF_INFO: GUID = GUID::from_u128(0xCE1DBFB4_137E_4DA6_87B0_3F59AA102CBC);
     const PAGE_FAULT: GUID = GUID::from_u128(0x3D6FA8D3_FE05_11D0_9DDA_00C04FD7BA7C);
     const OP_HARD_FAULT: u8 = 32;
+    /// Rejestrator jądra: operacje dyskowe (EVENT_TRACE_FLAG_DISK_IO). Odczyt
+    /// (kod 10): numer dysku, flagi, rozmiar, zapas, przesunięcie, obiekt
+    /// pliku, Irp, czas odpowiedzi dysku w tikach (od 40 bajtu) i wątek,
+    /// który zlecił odczyt (od 48 bajtu).
+    const DISK_IO: GUID = GUID::from_u128(0x3D6FA8D4_FE05_11D0_9DDA_00C04FD7BA7C);
+    const FLAG_DISK_IO: u32 = 0x100;
+    const OP_DISK_READ: u8 = 10;
 
     /// Sesja śledzenia: klatki i pliki (zwykła) albo zdarzenia jądra (systemowa).
     #[derive(Clone, Copy)]
@@ -754,7 +996,7 @@ mod sys {
             // Własna sesja systemowa: DPC, przerwania, twarde błędy stron.
             props.p.LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
             props.p.EnableFlags = EVENT_TRACE_FLAG(
-                EVENT_TRACE_FLAG_DPC.0 | EVENT_TRACE_FLAG_INTERRUPT.0 | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS.0,
+                EVENT_TRACE_FLAG_DPC.0 | EVENT_TRACE_FLAG_INTERRUPT.0 | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS.0 | FLAG_DISK_IO,
             );
         }
         props.p.BufferSize = 256;
@@ -883,7 +1125,18 @@ mod sys {
 
         // Jądro: twarde błędy stron oraz DPC/ISR (czas wejścia, adres procedury).
         let opcode = h.EventDescriptor.Opcode;
-        if h.ProviderId == PAGE_FAULT {
+        if h.ProviderId == DISK_IO {
+            if let (OP_DISK_READ, Some(ticks)) = (opcode, u64_at(data, 40)) {
+                // Szybkie odczyty odrzucamy przed wzięciem blokady.
+                let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+                let ms = (ticks as f64 * per_tick) as f32;
+                if ms >= super::SLOW_READ_MS {
+                    if let Ok(mut c) = collector.lock() {
+                        c.context.slow_read(h.TimeStamp, ms, u32_at(data, 48).unwrap_or(0));
+                    }
+                }
+            }
+        } else if h.ProviderId == PAGE_FAULT {
             if opcode == OP_HARD_FAULT {
                 if let Ok(mut c) = collector.lock() {
                     c.context.fault(h.TimeStamp);
@@ -989,6 +1242,9 @@ mod sys {
     pub struct Trace {
         pub collector: Arc<Mutex<Collector>>,
         sessions: Vec<(Session, CONTROLTRACE_HANDLE, std::thread::JoinHandle<()>)>,
+        /// Limity procesora, pamięć, procesy i dziennik Windows - tylko w
+        /// pełnym pomiarze.
+        watch: Option<crate::fps_watch::Watcher>,
     }
 
     // Uchwyty sesji to liczby, a zbieracz jest za muteksem.
@@ -1001,7 +1257,7 @@ mod sys {
             let per_tick = 1000.0 / freq.max(1) as f64;
             MS_PER_TICK.store(per_tick.to_bits(), std::sync::atomic::Ordering::Relaxed);
             let collector = Arc::new(Mutex::new(Collector::new(per_tick)));
-            let mut trace = Self { collector, sessions: Vec::new() };
+            let mut trace = Self { collector, sessions: Vec::new(), watch: None };
             let (handle, consumer) = open(FRAMES, &trace.collector)?;
             trace.sessions.push((FRAMES, handle, consumer));
             // Bez sesji jądra pomiar klatek działa dalej, tylko bez przyczyn
@@ -1009,7 +1265,16 @@ mod sys {
             if let Ok((handle, consumer)) = open(KERNEL, &trace.collector) {
                 trace.sessions.push((KERNEL, handle, consumer));
             }
+            trace.watch = Some(crate::fps_watch::Watcher::start(trace.collector.clone()));
             Ok(trace)
+        }
+
+        /// Odbiera wpisy dziennika Windows zapisane od ostatniego sprawdzenia
+        /// (przed końcowym odczytem pomiaru).
+        pub fn flush(&self) {
+            if let Some(w) = &self.watch {
+                w.flush();
+            }
         }
 
         /// Lekki pomiar dla OSD: tylko zdarzenia o wyświetlonych klatkach i
@@ -1018,7 +1283,7 @@ mod sys {
             let mut freq = 0i64;
             unsafe { QueryPerformanceFrequency(&mut freq) };
             let collector = Arc::new(Mutex::new(Collector::with_cap(1000.0 / freq.max(1) as f64, 2 * super::BRIEF_FRAMES)));
-            let mut trace = Self { collector, sessions: Vec::new() };
+            let mut trace = Self { collector, sessions: Vec::new(), watch: None };
             let (handle, consumer) = open(LIGHT, &trace.collector)?;
             trace.sessions.push((LIGHT, handle, consumer));
             Ok(trace)
@@ -1027,6 +1292,7 @@ mod sys {
 
     impl Drop for Trace {
         fn drop(&mut self) {
+            self.watch = None;
             for (session, handle, consumer) in self.sessions.drain(..) {
                 stop_session(handle, session);
                 let _ = consumer.join();
@@ -1052,6 +1318,12 @@ pub struct Live {
     pub causes: Vec<CauseCount>,
     /// Wykres czasu klatek całego pomiaru.
     pub graph: Graph,
+    /// Silnik gry (i API grafiki), jeśli udało się go rozpoznać.
+    pub engine: String,
+    /// Ostrzeżenia i błędy z dziennika Windows zapisane w trakcie pomiaru.
+    pub log: Vec<LogNote>,
+    /// Skrajne wartości pamięci w trakcie pomiaru.
+    pub memory: Option<MemoryPeak>,
 }
 
 #[cfg(windows)]
@@ -1097,6 +1369,9 @@ pub struct Meter {
     games: Arc<Mutex<Vec<(String, String)>>>,
     /// Sterowniki jądra (adres bazowy, nazwa) z chwili startu pomiaru.
     modules: Vec<(u64, String)>,
+    /// Silniki gier według ścieżki pliku .exe (małymi literami); pusty tekst -
+    /// rozpoznawanie trwa albo silnik jest nieznany.
+    engines: Arc<Mutex<HashMap<String, String>>>,
     pub history: History,
     pub error: Option<String>,
 }
@@ -1111,20 +1386,22 @@ impl Default for Meter {
             ticked: None,
             games: Arc::default(),
             modules: Vec::new(),
+            engines: Arc::default(),
             history: History::load(),
             error: None,
         }
     }
 }
 
-/// Identyfikatory procesów uruchomionych z folderów gier i nazwa gry.
+/// Identyfikatory procesów (`processes`: numer i ścieżka pliku) uruchomionych
+/// z folderów gier i nazwa gry.
 #[cfg(windows)]
-fn game_pids(games: &[(String, String)]) -> (Vec<u32>, Option<String>) {
+fn game_pids(games: &[(String, String)], processes: &[(u32, String)]) -> (Vec<u32>, Option<String>) {
     let mut pids = Vec::new();
     let mut name = None;
-    for (pid, path) in crate::game_watch::process_list() {
-        if let Some((_, game)) = games.iter().find(|(dir, _)| crate::game_watch::matches(dir, &path)) {
-            pids.push(pid);
+    for (pid, path) in processes {
+        if let Some((_, game)) = games.iter().find(|(dir, _)| crate::game_watch::matches(dir, path)) {
+            pids.push(*pid);
             name.get_or_insert_with(|| game.clone());
         }
     }
@@ -1207,7 +1484,8 @@ impl Meter {
         self.ticked = Some(Instant::now());
         let names = process_names();
         let games = self.games.lock().map(|g| g.clone()).unwrap_or_default();
-        let (pids, game) = game_pids(&games);
+        let processes = crate::game_watch::process_list();
+        let (pids, game) = game_pids(&games, &processes);
         let mut live = Live { secs: started.elapsed().as_secs_f32(), ..Default::default() };
         if let Ok(c) = trace.collector.lock() {
             if let Some(pid) = pick(&c.counts(), &names, &pids) {
@@ -1226,8 +1504,33 @@ impl Meter {
                 let modules = &self.modules;
                 live.causes = c.causes(pid, &|routine| crate::dpc::driver_of(modules, routine));
             }
+            live.log = c.context.log_notes();
+            live.memory = c.context.memory;
+        }
+        if let Some((_, exe)) = processes.iter().find(|(pid, _)| Some(*pid) == live.pid) {
+            live.engine = self.engine(exe, &games);
         }
         self.live = live;
+    }
+
+    /// Silnik gry z pliku `exe`; pierwsze pytanie uruchamia rozpoznanie w tle
+    /// i zwraca pusty tekst.
+    fn engine(&self, exe: &str, games: &[(String, String)]) -> String {
+        let key = exe.to_lowercase();
+        let Ok(mut known) = self.engines.lock() else { return String::new() };
+        if let Some(name) = known.get(&key) {
+            return name.clone();
+        }
+        known.insert(key.clone(), String::new());
+        let dir = games.iter().find(|(dir, _)| crate::game_watch::matches(dir, exe)).map(|(dir, _)| std::path::PathBuf::from(dir));
+        let (engines, exe) = (self.engines.clone(), std::path::PathBuf::from(exe));
+        crate::spawn("fps-engine", move || {
+            let name = crate::shaders::engine::quick_for_exe(&exe, dir.as_deref()).unwrap_or_default();
+            if let Ok(mut known) = engines.lock() {
+                known.insert(key, name.to_owned());
+            }
+        });
+        String::new()
     }
 
     /// Krótki odczyt dla OSD: FPS z ostatniej sekundy, 1% low z ostatnich
@@ -1242,9 +1545,7 @@ impl Meter {
     /// Kończy pomiar i zapisuje go w historii (gdy zebrano klatki).
     /// `setup` - opis włączonych opcji programu, do porównań.
     pub fn stop(&mut self, setup: &str) -> Option<Run> {
-        if self.trace.is_none() {
-            return None;
-        }
+        self.trace.as_ref()?.flush();
         self.refresh();
         self.trace = None;
         self.started = None;
@@ -1265,6 +1566,9 @@ impl Meter {
             stats: live.stats,
             setup: setup.to_owned(),
             causes: live.causes,
+            engine: live.engine,
+            log: live.log,
+            memory: live.memory,
         };
         self.history.push(run.clone());
         Some(run)
@@ -1673,7 +1977,7 @@ mod cause_tests {
             Cause::Antivirus
         );
         // Ograniczenie procesora zgłoszone po fakcie: 3 tiki do chwili 1001.
-        assert_eq!(run(&|c| c.throttled(1001, 3)), Cause::Thermal);
+        assert_eq!(run(&|c| c.throttled(1001, 3)), Cause::Throttle);
         assert_eq!(run(&|c| c.throttled(800, 3)), Cause::Unknown);
         // Bliższa przyczyna wygrywa z ograniczeniem procesora.
         assert_eq!(
@@ -1683,6 +1987,219 @@ mod cause_tests {
             }),
             Cause::DiskRead
         );
+    }
+
+    #[test]
+    fn system_sources() {
+        // Zacięcie 100 ms kończące się w chwili 1000 (okno 898..=1000), gra to proces 7.
+        let run = |f: &dyn Fn(&mut Context)| {
+            let mut ctx = Context::default();
+            f(&mut ctx);
+            classify((1000, 100.0), 7, &ctx, 1.0, &driver)
+        };
+        let hog = |pid: u32, name: &str, cores: f32| Hog { pid, name: name.into(), cores };
+        let sample = |load: f32, top: Vec<Hog>| CpuSample { from: 600, to: 1100, load, cpus: 16.0, top };
+        let entry = |at: i64| LogEntry { at, label: "disk 153".into(), detail: "\\Device\\Harddisk1\\DR1".into() };
+
+        // Ustalony powód ograniczenia procesora; temperatura wygrywa z mocą,
+        // a ustalony powód - ze zgłoszeniem Windows bez powodu.
+        assert_eq!(run(&|c| c.limited(500, 1000, Limit::Power("PL1"))), Cause::PowerLimit("PL1".into()));
+        assert_eq!(run(&|c| c.limited(500, 950, Limit::Power("EDC"))), Cause::PowerLimit("EDC".into()));
+        assert_eq!(run(&|c| c.limited(500, 1000, Limit::Thermal)), Cause::Overheat);
+        assert_eq!(
+            run(&|c| {
+                c.limited(0, 950, Limit::Power("PPT"));
+                c.limited(950, 1200, Limit::Thermal);
+                c.throttled(2000, 5000);
+            }),
+            Cause::Overheat
+        );
+        assert_eq!(run(&|c| c.limited(100, 800, Limit::Thermal)), Cause::Unknown);
+        // Kolejne odczyty tego samego powodu sklejają się w jeden okres.
+        let mut c = Context::default();
+        c.limited(0, 500, Limit::Thermal);
+        c.limited(500, 1000, Limit::Thermal);
+        c.limited(1000, 1500, Limit::Power("PL2"));
+        assert_eq!(c.limits, vec![(0, 1000, Limit::Thermal), (1000, 1500, Limit::Power("PL2"))]);
+
+        // Pamięć: 10 twardych błędów stron przy niedoborze to brak pamięci,
+        // bez niedoboru - nic; 30 błędów bez niedoboru to stronicowanie.
+        let faults = |c: &mut Context, n: i64| (0..n).for_each(|i| c.fault(900 + i));
+        assert_eq!(
+            run(&|c| {
+                faults(c, 10);
+                c.memory_sample(500, 1000, 300, 97, true);
+            }),
+            Cause::LowMemory
+        );
+        assert_eq!(
+            run(&|c| {
+                faults(c, 10);
+                c.memory_sample(500, 1000, 9000, 60, false);
+            }),
+            Cause::Unknown
+        );
+        assert_eq!(
+            run(&|c| {
+                faults(c, 30);
+                c.memory_sample(500, 1000, 9000, 60, false);
+            }),
+            Cause::Paging
+        );
+        // Kompresja pamięci zajmująca procesor to też brak pamięci.
+        assert_eq!(run(&|c| c.cpu_sample(sample(0.3, vec![hog(2000, "Memory Compression", 0.8)]))), Cause::LowMemory);
+        // Skrajne wartości pamięci z całego pomiaru.
+        let mut c = Context::default();
+        c.memory_sample(0, 500, 4000, 70, false);
+        c.memory_sample(500, 1000, 900, 96, true);
+        c.memory_sample(1000, 1500, 950, 95, true);
+        c.memory_sample(1500, 2000, 5000, 60, false);
+        assert_eq!(c.memory, Some(MemoryPeak { min_free_mb: 900, max_commit_pct: 96 }));
+        assert_eq!(c.low_memory, vec![(500, 1500)]);
+
+        // Wolny dysk: odczyt gry trwający 40 ms w oknie. Wątek 55 należy do
+        // gry dopiero po przypisaniu; odczyt innego procesu się nie liczy.
+        let threads: HashMap<u32, u32> = [(55, 7), (66, 9)].into();
+        assert_eq!(
+            run(&|c| {
+                c.slow_read(980, 40.0, 55);
+                c.resolve_reads(&threads);
+            }),
+            Cause::SlowDisk
+        );
+        assert_eq!(run(&|c| c.slow_read(980, 40.0, 55)), Cause::Unknown);
+        assert_eq!(
+            run(&|c| {
+                c.slow_read(980, 40.0, 66);
+                c.slow_read(980, 10.0, 55);
+                c.slow_read(960, 10.0, 55);
+                c.slow_read(980, 2.0, 55);
+                c.resolve_reads(&threads);
+            }),
+            Cause::Unknown
+        );
+        // Długi odczyt tylko w części w oknie: 300 ms, z czego 8 ms w oknie
+        // to za mało wobec 20 % klatki.
+        assert_eq!(
+            run(&|c| {
+                c.slow_read(906, 300.0, 55);
+                c.resolve_reads(&threads);
+            }),
+            Cause::Unknown
+        );
+
+        // Inny program: 4 rdzenie z 16 przy zajęciu 85 %. Sama gra, niskie
+        // zajęcie całości albo mały udział nie wystarczają.
+        assert_eq!(run(&|c| c.cpu_sample(sample(0.85, vec![hog(7, "game.exe", 8.0), hog(300, "encoder.exe", 4.0)]))), Cause::App("encoder.exe".into()));
+        assert_eq!(run(&|c| c.cpu_sample(sample(0.85, vec![hog(7, "game.exe", 12.0)]))), Cause::Unknown);
+        assert_eq!(run(&|c| c.cpu_sample(sample(0.5, vec![hog(300, "encoder.exe", 4.0)]))), Cause::Unknown);
+        assert_eq!(run(&|c| c.cpu_sample(sample(0.85, vec![hog(300, "encoder.exe", 2.0)]))), Cause::Unknown);
+        // Odcinek pomiaru poza oknem zacięcia.
+        assert_eq!(
+            run(&|c| c.cpu_sample(CpuSample { from: 0, to: 500, load: 0.9, cpus: 16.0, top: vec![hog(300, "encoder.exe", 6.0)] })),
+            Cause::Unknown
+        );
+        // Antywirus innego producenta zajmujący pół rdzenia.
+        assert_eq!(run(&|c| c.cpu_sample(sample(0.2, vec![hog(400, "ekrn.exe", 0.6)]))), Cause::Antivirus);
+        assert!(is_antivirus("MsMpEng.exe") && !is_antivirus("game.exe"));
+        // Program wygrywa z ograniczeniem procesora.
+        assert_eq!(
+            run(&|c| {
+                c.cpu_sample(sample(0.9, vec![hog(300, "encoder.exe", 5.0)]));
+                c.limited(500, 1000, Limit::Power("PL1"));
+            }),
+            Cause::App("encoder.exe".into())
+        );
+
+        // Dziennik Windows: wpis w oknie albo do 250 ms obok niego.
+        assert_eq!(run(&|c| c.logged(entry(950))), Cause::Log("disk 153".into()));
+        assert_eq!(run(&|c| c.logged(entry(1200))), Cause::Log("disk 153".into()));
+        assert_eq!(run(&|c| c.logged(entry(1300))), Cause::Unknown);
+        assert_eq!(run(&|c| c.logged(entry(600))), Cause::Unknown);
+        // Zestawienie wpisów: od najczęstszych, szczegół z pierwszego.
+        let mut c = Context::default();
+        c.logged(LogEntry { at: 1, label: "WHEA-Logger 17".into(), detail: "4".into() });
+        c.logged(entry(2));
+        c.logged(entry(3));
+        assert_eq!(
+            c.log_notes(),
+            vec![
+                LogNote { label: "disk 153".into(), count: 2, detail: "\\Device\\Harddisk1\\DR1".into() },
+                LogNote { label: "WHEA-Logger 17".into(), count: 1, detail: "4".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn history_keeps_old_runs() {
+        // Pomiar zapisany przed tą zmianą: przyczyna "Thermal", bez silnika,
+        // dziennika i pamięci.
+        let old = r#"{"runs":[{"when":"2026-11-30 20:00","unix":1,"game":"Gra","exe":"g.exe","secs":60.0,
+            "stats":{"frames":10,"avg":60.0,"low1":40.0,"low01":30.0,"min":20.0,"max":90.0,"hitches":2},
+            "setup":"","causes":[{"cause":"Thermal","count":1},{"cause":{"Driver":"a.sys"},"count":1}]}]}"#;
+        let h: History = serde_json::from_str(old).unwrap();
+        assert_eq!(h.runs[0].causes[0].cause, Cause::Throttle);
+        assert!(h.runs[0].engine.is_empty() && h.runs[0].log.is_empty() && h.runs[0].memory.is_none());
+        // Nowe przyczyny przechodzą przez zapis i odczyt.
+        let mut run = h.runs[0].clone();
+        run.causes = [Cause::Overheat, Cause::PowerLimit("PPT".into()), Cause::LowMemory, Cause::SlowDisk, Cause::App("a.exe".into()), Cause::Log("disk 153".into()), Cause::Throttle]
+            .into_iter()
+            .map(|cause| CauseCount { cause, count: 1 })
+            .collect();
+        run.engine = "Unreal Engine".into();
+        run.log = vec![LogNote { label: "disk 153".into(), count: 2, detail: String::new() }];
+        run.memory = Some(MemoryPeak { min_free_mb: 900, max_commit_pct: 96 });
+        let text = serde_json::to_string(&run).unwrap();
+        assert!(text.contains("\"Thermal\""));
+        assert_eq!(serde_json::from_str::<Run>(&text).unwrap(), run);
+    }
+
+    /// Dodatkowe źródła na żywo (wymaga uprawnień administratora):
+    /// `cargo test fps_watch_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn fps_watch_live() {
+        let trace = Trace::start().expect("trace");
+        // Czytanie dużego pliku, żeby pojawiły się odczyty z dysku.
+        let _ = std::fs::read(std::env::current_exe().unwrap());
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        trace.flush();
+        let c = trace.collector.lock().unwrap();
+        let ctx = &c.context;
+        eprintln!("memory {:?}, low periods {}", ctx.memory, ctx.low_memory.len());
+        eprintln!("cpu samples {}: {:?}", ctx.cpu.len(), ctx.cpu.last());
+        eprintln!("limits {:?}", ctx.limits);
+        eprintln!("slow reads {} (resolved {}): {:?}", ctx.slow_io.len(), ctx.slow_io.iter().filter(|io| io.3 != 0).count(), ctx.slow_io.iter().take(5).collect::<Vec<_>>());
+        eprintln!("log {:?}", ctx.log_notes());
+        assert!(ctx.memory.is_some_and(|m| m.min_free_mb > 0 && m.max_commit_pct > 0));
+    }
+
+    /// Źródła niewymagające administratora (pamięć, procesy, dziennik):
+    /// `cargo test fps_watch_sources_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn fps_watch_sources_live() {
+        let collector = Arc::new(Mutex::new(Collector::new(0.0001)));
+        let watch = crate::fps_watch::Watcher::start(collector.clone());
+        // Zajęcie jednego rdzenia przez ten proces - ma trafić do odczytu.
+        let until = Instant::now() + std::time::Duration::from_millis(2200);
+        let mut spin = 0u64;
+        while Instant::now() < until {
+            spin = spin.wrapping_add(1);
+        }
+        watch.flush();
+        drop(watch);
+        let c = collector.lock().unwrap();
+        let ctx = &c.context;
+        eprintln!("spin {spin}, memory {:?}, low periods {}", ctx.memory, ctx.low_memory.len());
+        eprintln!("cpu samples {}: {:?}", ctx.cpu.len(), ctx.cpu);
+        eprintln!("limits {:?}", ctx.limits);
+        eprintln!("log {:?}", ctx.log_notes());
+        assert!(ctx.memory.is_some_and(|m| m.min_free_mb > 0 && m.max_commit_pct > 0));
+        let me = std::process::id();
+        assert!(ctx.cpu.iter().any(|s| s.load > 0.0 && s.top.iter().any(|h| h.pid == me && h.cores > 0.7 && h.name.to_lowercase().starts_with("tunecenter"))));
     }
 
     #[test]

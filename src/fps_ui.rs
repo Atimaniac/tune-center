@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::fps::{Cause, CauseCount, Graph, Meter, Run};
+use crate::fps::{Cause, CauseCount, Graph, LogNote, MemoryPeak, Meter, Run};
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme;
@@ -36,7 +36,13 @@ fn cause_name(cause: &Cause) -> String {
         Cause::Unknown => tr("nieustalona", "undetermined").to_owned(),
         Cause::Vram => tr("brak pamięci karty", "out of video memory").to_owned(),
         Cause::Antivirus => tr("skanowanie antywirusa", "antivirus scan").to_owned(),
-        Cause::Thermal => tr("ograniczenie procesora", "processor throttling").to_owned(),
+        Cause::Throttle => tr("ograniczenie procesora", "processor throttling").to_owned(),
+        Cause::Overheat => tr("dławienie termiczne procesora", "processor thermal throttling").to_owned(),
+        Cause::PowerLimit(name) => crate::trf!("limit mocy procesora ({name})", "processor power limit ({name})"),
+        Cause::LowMemory => tr("brak pamięci RAM / wirtualnej", "out of RAM / virtual memory").to_owned(),
+        Cause::SlowDisk => tr("długi odczyt z dysku", "slow disk read").to_owned(),
+        Cause::App(name) => crate::trf!("program {name}", "program {name}"),
+        Cause::Log(label) => crate::trf!("dziennik Windows: {label}", "Windows log: {label}"),
     }
 }
 
@@ -52,12 +58,36 @@ fn cause_hint(cause: &Cause) -> &'static str {
             "During the long frame the driver was moving the game's resources from video memory to RAM - VRAM ran out. Lower texture quality or resolution helps, and so does closing programs that use the graphics card.",
         ),
         Cause::Antivirus => tr(
-            "W trakcie długiej klatki antywirus Windows skanował pliki przez co najmniej 5 ms i 20 % czasu klatki. Może pomóc dodanie folderu gry do wykluczeń.",
-            "During the long frame Windows antivirus was scanning files for at least 5 ms and 20 % of the frame time. Adding the game's folder to the exclusions may help.",
+            "W trakcie długiej klatki antywirus Windows skanował pliki przez co najmniej 5 ms i 20 % czasu klatki albo proces antywirusa (także innego producenta) zajmował co najmniej pół rdzenia procesora. Może pomóc dodanie folderu gry do wykluczeń.",
+            "During the long frame Windows antivirus was scanning files for at least 5 ms and 20 % of the frame time, or an antivirus process (also a third-party one) was using at least half a processor core. Adding the game's folder to the exclusions may help.",
         ),
-        Cause::Thermal => tr(
-            "W czasie tej klatki firmware ograniczał szybkość procesora (Windows zgłasza to po fakcie) - zwykle z powodu temperatury albo limitu mocy. Sprawdź chłodzenie procesora i temperatury na stronie SENSORS.",
-            "At the time of this frame firmware was limiting processor speed (Windows reports it afterwards) - usually because of temperature or a power limit. Check processor cooling and the temperatures on the SENSORS page.",
+        Cause::Throttle => tr(
+            "W czasie tej klatki firmware ograniczał szybkość procesora (Windows zgłasza to po fakcie), a program nie ustalił powodu - zwykle to temperatura albo limit mocy. Sprawdź chłodzenie procesora i temperatury na stronie SENSORS.",
+            "At the time of this frame firmware was limiting processor speed (Windows reports it afterwards) and the program could not tell why - usually temperature or a power limit. Check processor cooling and the temperatures on the SENSORS page.",
+        ),
+        Cause::Overheat => tr(
+            "W czasie tej klatki procesor zwalniał z powodu temperatury: Intel zgłaszał ograniczenie termiczne (PROCHOT, temperatura rdzeni albo układu zasilania), a w procesorze AMD temperatura Tctl była przy swoim limicie. Sprawdź chłodzenie, pastę i przepływ powietrza; temperatury są na stronie SENSORS.",
+            "At the time of this frame the processor was slowing down because of temperature: Intel reported a thermal limit (PROCHOT, core or voltage regulator temperature), and on AMD the Tctl temperature was at its limit. Check the cooler, thermal paste and airflow; temperatures are on the SENSORS page.",
+        ),
+        Cause::PowerLimit(_) => tr(
+            "W czasie tej klatki procesor pracował na limicie mocy albo prądu: Intel - PL1 (moc długotrwała), PL2 (moc chwilowa) lub prąd układu zasilania (ICC/VR); AMD - PPT (moc gniazda), TDC (prąd długotrwały) lub EDC (prąd chwilowy). Zbyt niski limit obniża zegary pod obciążeniem. Limity ustawisz w zakładce CPU; w laptopie zależą też od trybu zasilania i zasilacza.",
+            "At the time of this frame the processor was running at a power or current limit: Intel - PL1 (sustained power), PL2 (short-term power) or voltage regulator current (ICC/VR); AMD - PPT (socket power), TDC (sustained current) or EDC (peak current). A limit set too low lowers clock speeds under load. The limits are set on the CPU tab; on a laptop they also depend on the power mode and the charger.",
+        ),
+        Cause::LowMemory => tr(
+            "W czasie tej klatki brakowało pamięci: wolnego RAM było poniżej 5 % albo pamięć wirtualna (RAM + plik stronicowania) była zajęta w co najmniej 95 %, a system doczytywał strony z dysku lub kompresował pamięć. Zamknij przeglądarkę i programy w tle, zostaw plik stronicowania zarządzany przez system albo dołóż RAM.",
+            "At the time of this frame memory was short: free RAM was below 5 % or virtual memory (RAM + page file) was at least 95 % used, while the system was reading pages back from disk or compressing memory. Close the browser and background programs, leave the page file system-managed or add RAM.",
+        ),
+        Cause::SlowDisk => tr(
+            "W trakcie długiej klatki gra czekała na dysk: pojedynczy odczyt trwał co najmniej 8 ms i 20 % czasu klatki. Typowe dla dysku talerzowego, zapełnionego albo przegrzanego SSD i dysku zajętego przez inny program. Pomaga przeniesienie gry na szybszy dysk albo Fast Load.",
+            "During the long frame the game was waiting for the drive: a single read took at least 8 ms and 20 % of the frame time. Typical of a hard disk, a full or overheated SSD and a drive busy with another program. Moving the game to a faster drive or Fast Load helps.",
+        ),
+        Cause::App(_) => tr(
+            "W czasie tej klatki procesor był zajęty w co najmniej 80 %, a ten program (nie gra) zużywał co najmniej 20 % całego procesora. Zamknij go albo wstrzymaj na czas gry (aktualizacje, kopie zapasowe, przeglądarka, nagrywanie).",
+            "At the time of this frame the processor was at least 80 % busy and this program (not the game) was using at least 20 % of the whole processor. Close it or pause it while playing (updates, backups, browser, recording).",
+        ),
+        Cause::Log(_) => tr(
+            "W chwili zacięcia Windows zapisał w dzienniku ostrzeżenie albo błąd tego źródła: błąd sprzętowy (WHEA), sterownik karty graficznej, dysk lub system plików, brak pamięci albo awaria programu. Szczegóły: Podgląd zdarzeń > Dzienniki systemu Windows (System, Aplikacja).",
+            "At the moment of the hitch Windows logged a warning or an error from this source: a hardware error (WHEA), the graphics driver, a drive or the file system, low memory or a program crash. Details: Event Viewer > Windows Logs (System, Application).",
         ),
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",
@@ -87,9 +117,58 @@ fn causes_text(causes: &[CauseCount]) -> String {
     causes.iter().map(|c| format!("{} {}", cause_name(&c.cause), c.count)).collect::<Vec<_>>().join(", ")
 }
 
-/// Podpowiedź z wyjaśnieniem każdej przyczyny z listy.
-fn causes_hint(causes: &[CauseCount]) -> String {
+/// Zacięcia typowe dla silnika gry - dopisek do wyjaśnienia przyczyn.
+fn engine_hint(engine: &str) -> Option<String> {
+    let note = if engine.starts_with("Unreal") {
+        tr(
+            "typowe są zacięcia przy pierwszym użyciu shaderów (tworzenie potoków graficznych) i przy doczytywaniu kolejnych części świata; zwykle słabną przy ponownym przejściu tej samej sceny.",
+            "hitches are typical on the first use of shaders (pipeline creation) and while streaming in further parts of the world; they usually fade when the same scene is played again.",
+        )
+    } else if engine.starts_with("Unity") {
+        tr(
+            "krótkie zacięcia bez przyczyny w systemie to często odśmiecanie pamięci silnika (garbage collector) albo wczytywanie zasobów sceny.",
+            "short hitches with no cause in the system are often the engine's garbage collector or scene assets being loaded.",
+        )
+    } else if engine.is_empty() {
+        return None;
+    } else {
+        tr(
+            "zacięcia bez przyczyny w systemie pochodzą zwykle z samej gry (wczytywanie zasobów, kompilacja shaderów silnika).",
+            "hitches with no cause in the system usually come from the game itself (loading assets, the engine compiling shaders).",
+        )
+    };
+    Some(crate::trf!("Silnik gry: {engine} - {note}", "Game engine: {engine} - {note}"))
+}
+
+/// Wpisy dziennika Windows w jednym wierszu: "disk 153 ×2, WHEA-Logger 17".
+fn log_text(log: &[LogNote]) -> String {
+    log.iter().map(|n| if n.count > 1 { format!("{} ×{}", n.label, n.count) } else { n.label.clone() }).collect::<Vec<_>>().join(", ")
+}
+
+/// Podpowiedź do wpisów dziennika: źródła ze szczegółem pierwszego wpisu.
+fn log_hint(log: &[LogNote]) -> String {
+    let mut text: Vec<String> =
+        log.iter().map(|n| if n.detail.is_empty() { format!("{} ×{}", n.label, n.count) } else { format!("{} ×{}: {}", n.label, n.count, n.detail) }).collect();
+    text.push(
+        tr(
+            "Ostrzeżenia i błędy zapisane przez Windows w trakcie pomiaru (dzienniki System i Aplikacja): błędy sprzętowe WHEA, sterowniki karty graficznej, dyski i system plików, brak pamięci, awarie i zawieszenia programów. Szczegóły pokaże Podgląd zdarzeń Windows.",
+            "Warnings and errors logged by Windows during the measurement (System and Application logs): WHEA hardware errors, graphics drivers, drives and the file system, low memory, program crashes and hangs. Windows Event Viewer shows the details.",
+        )
+        .to_owned(),
+    );
+    text.join("\n\n")
+}
+
+/// Pamięć w trakcie pomiaru: "wolny RAM min. 3,2 GB, pamięć wirtualna do 81 %".
+fn memory_text(m: &MemoryPeak) -> String {
+    let gb = m.min_free_mb as f32 / 1024.0;
+    crate::trf!("wolny RAM min. {gb:.1} GB, pamięć wirtualna do {} %", "free RAM min. {gb:.1} GB, virtual memory up to {} %", m.max_commit_pct)
+}
+
+/// Podpowiedź z wyjaśnieniem każdej przyczyny z listy; `engine` - silnik gry.
+fn causes_hint(causes: &[CauseCount], engine: &str) -> String {
     let mut text: Vec<String> = causes.iter().map(|c| format!("{} ({}): {}", cause_name(&c.cause), c.count, cause_hint(&c.cause))).collect();
+    text.extend(engine_hint(engine));
     text.push(
         tr(
             "To przyczyny prawdopodobne: program sprawdza, co działo się w systemie w chwili zacięcia, a nie zagląda do gry.",
@@ -232,6 +311,18 @@ impl Meter {
             let s = live.stats;
             let name = if live.name.is_empty() { tr("czekam na klatki...", "waiting for frames...").to_owned() } else { live.name.clone() };
             ui.label(RichText::new(crate::trf!("Mierzony program: {name}", "Measured program: {name}")).strong());
+            // Silnik gry i pamięć - tło do oceny przyczyn zacięć.
+            let mut facts = Vec::new();
+            if !live.engine.is_empty() {
+                facts.push(crate::trf!("silnik: {}", "engine: {}", live.engine));
+            }
+            facts.extend(live.memory.as_ref().map(memory_text));
+            if !facts.is_empty() {
+                ui.label(RichText::new(facts.join("  ·  ")).size(12.0).color(theme::muted())).on_hover_text(tr(
+                    "Silnik gry rozpoznany po plikach w jej folderze. Pamięć: najmniej wolnego RAM i największe zajęcie pamięci wirtualnej (RAM + plik stronicowania) od startu pomiaru.",
+                    "The game engine is recognised from the files in the game's folder. Memory: the least free RAM and the highest virtual memory use (RAM + page file) since the measurement started.",
+                ));
+            }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 tile(ui, tr("FPS teraz", "FPS now"), fps(live.fps), theme::accent(), tr("Średnia z ostatniej sekundy.", "Average of the last second."));
@@ -253,7 +344,11 @@ impl Meter {
             if !live.causes.is_empty() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
-                    .on_hover_text(causes_hint(&live.causes));
+                    .on_hover_text(causes_hint(&live.causes, &live.engine));
+            }
+            if !live.log.is_empty() {
+                ui.label(RichText::new(crate::trf!("Dziennik Windows: {}", "Windows log: {}", log_text(&live.log))).color(theme::warn()))
+                    .on_hover_text(log_hint(&live.log));
             }
             ui.add_space(6.0);
             graph_view(ui, &live.graph);
@@ -285,7 +380,7 @@ impl Meter {
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::Grid::new("fps_runs").striped(true).num_columns(12).spacing([18.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("fps_runs").striped(true).num_columns(13).spacing([18.0, 6.0]).show(ui, |ui| {
                 for title in [
                     tr("Data", "Date"),
                     tr("Gra", "Game"),
@@ -297,6 +392,7 @@ impl Meter {
                     "Min",
                     tr("Zacięcia", "Hitches"),
                     tr("Przyczyny zacięć", "Hitch causes"),
+                    tr("Dziennik Windows", "Windows log"),
                     tr("Ustawienia", "Setup"),
                     "",
                 ] {
@@ -306,7 +402,12 @@ impl Meter {
                 let runs = &self.history.runs;
                 for (i, r) in runs.iter().enumerate() {
                     ui.label(&r.when);
-                    ui.label(RichText::new(&r.game).strong()).on_hover_text(&r.exe);
+                    let mut about = vec![r.exe.clone()];
+                    if !r.engine.is_empty() {
+                        about.push(crate::trf!("silnik: {}", "engine: {}", r.engine));
+                    }
+                    about.extend(r.memory.as_ref().map(memory_text));
+                    ui.label(RichText::new(&r.game).strong()).on_hover_text(about.join("\n"));
                     ui.label(duration(r.secs));
                     ui.label(fps(r.stats.avg));
                     ui.label(RichText::new(fps(r.stats.low1)).strong());
@@ -338,7 +439,12 @@ impl Meter {
                     if r.causes.is_empty() {
                         ui.label(RichText::new("-").color(theme::muted()));
                     } else {
-                        ui.label(RichText::new(causes_text(&r.causes)).size(12.0)).on_hover_text(causes_hint(&r.causes));
+                        ui.label(RichText::new(causes_text(&r.causes)).size(12.0)).on_hover_text(causes_hint(&r.causes, &r.engine));
+                    }
+                    if r.log.is_empty() {
+                        ui.label(RichText::new("-").color(theme::muted()));
+                    } else {
+                        ui.label(RichText::new(log_text(&r.log)).size(12.0)).on_hover_text(log_hint(&r.log));
                     }
                     ui.label(RichText::new(&r.setup).size(12.0).color(theme::muted()));
                     if ui.small_button(tr("Usuń", "Delete")).clicked() {

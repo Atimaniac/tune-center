@@ -210,6 +210,33 @@ mod sys {
         Ok(out)
     }
 
+    /// Wpisy dziennika `channel` pasujące do zapytania, od najnowszych, jako
+    /// zapis XML; `each` zwraca `false`, żeby przerwać. Najwyżej `max` wpisów.
+    pub fn query_xml(channel: &str, query: &str, max: usize, each: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+        let set = unsafe { EvtQuery(0, wide(channel).as_ptr(), wide(query).as_ptr(), CHANNEL_PATH | REVERSE) };
+        if set == 0 {
+            return Err(format!("EvtQuery: {}", unsafe { GetLastError() }));
+        }
+        let mut seen = 0usize;
+        let mut more = true;
+        while more {
+            let mut handles = [0isize; 16];
+            let mut got = 0u32;
+            if unsafe { EvtNext(set, handles.len() as u32, handles.as_mut_ptr(), 2000, 0, &mut got) } == 0 || got == 0 {
+                break;
+            }
+            for h in &handles[..got as usize] {
+                seen += 1;
+                if more {
+                    more = render(*h).is_none_or(|xml| each(&xml)) && seen < max;
+                }
+                unsafe { EvtClose(*h) };
+            }
+        }
+        unsafe { EvtClose(set) };
+        Ok(())
+    }
+
     /// Lokalna data i godzina "RRRR-MM-DD GG:MM" dla czasu UTC.
     pub fn local(unix: u64) -> String {
         let utc = (unix + 11_644_473_600) * 10_000_000;
@@ -231,12 +258,15 @@ mod sys {
     pub fn read(_: usize) -> Result<Vec<Event>, String> {
         Ok(Vec::new())
     }
+    pub fn query_xml(_: &str, _: &str, _: usize, _: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+        Ok(())
+    }
     pub fn local(_: u64) -> String {
         String::new()
     }
 }
 
-pub use sys::{local, read};
+pub use sys::{local, query_xml, read};
 
 /// Stan odczytu dziennika.
 #[derive(Clone, Debug, Default)]

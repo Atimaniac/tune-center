@@ -837,17 +837,54 @@ chwili. Wynik to przyczyna prawdopodobna - program nie zagląda do gry:
   najmniej 5 ms i 20 % czasu klatki,
 - **brak pamięci karty** - sterownik przenosił zasoby gry z pamięci karty
   graficznej do RAM,
+- **dziennik Windows (źródło i numer)** - w chwili zacięcia (do 250 ms obok)
+  Windows zapisał ostrzeżenie albo błąd: błąd sprzętowy WHEA, sterownik karty
+  graficznej (nvlddmkm, amdkmdag, Display), dysk lub system plików (disk,
+  stornvme, storahci, Ntfs), brak pamięci albo awaria lub zawieszenie programu,
 - **sterownik (nazwa pliku)** - procedury DPC/ISR zajęły procesor na co
   najmniej 2 ms i 20 % czasu klatki; wskazywany jest sterownik z największym
   udziałem,
 - **skanowanie antywirusa** - antywirus Windows skanował przez co najmniej
-  5 ms i 20 % czasu klatki,
+  5 ms i 20 % czasu klatki albo proces antywirusa (także innego producenta)
+  zajmował co najmniej pół rdzenia,
+- **brak pamięci RAM / wirtualnej** - co najmniej 10 twardych błędów stron,
+  gdy wolnego RAM było poniżej 5 % albo pamięć wirtualna (RAM + plik
+  stronicowania) była zajęta w co najmniej 95 %, albo kompresja pamięci
+  Windows zajmowała co najmniej pół rdzenia,
 - **stronicowanie pamięci** - co najmniej 30 twardych błędów stron,
+- **długi odczyt z dysku** - pojedynczy odczyt zlecony przez grę trwał co
+  najmniej 8 ms i 20 % czasu klatki (dysk talerzowy, zapełniony albo
+  przegrzany SSD, dysk zajęty przez inny program),
 - **doczytywanie z dysku** - gra przeczytała co najmniej 4 MB,
 - **zapis na dysk** - gra zapisała co najmniej 256 KB,
-- **ograniczenie procesora** - firmware ograniczał szybkość procesora
-  (temperatura albo limit mocy), a nie było bliższej przyczyny,
+- **program (nazwa pliku)** - procesor był zajęty w co najmniej 80 %, a inny
+  program niż gra zużywał co najmniej 20 % całego procesora,
+- **dławienie termiczne procesora** - Intel zgłaszał ograniczenie z powodu
+  temperatury (PROCHOT, temperatura rdzeni albo układu zasilania), a w
+  procesorze AMD temperatura Tctl była przy swoim limicie,
+- **limit mocy procesora (nazwa)** - procesor pracował na limicie mocy albo
+  prądu: Intel PL1, PL2 lub ICC/VR, AMD PPT, TDC lub EDC (co najmniej 98 %
+  limitu),
+- **ograniczenie procesora** - Windows zgłosił, że firmware ograniczał
+  szybkość procesora, a program nie ustalił powodu,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
+
+Zajęcie procesora przez programy, pamięć i powód ograniczenia procesora
+program odczytuje co pół sekundy, więc wskazują one stan z okolic zacięcia, a
+przyczyny związane z procesorem wygrywają dopiero wtedy, gdy nie ma bliższej.
+Powód ograniczenia procesora pochodzi z rejestru 0x64F procesora Intel albo z
+tabeli PM i temperatury Tctl procesora AMD (PawnIO, tylko odczyt); limity
+PPT, TDC i EDC są rozpoznawane tylko dla wersji tabeli PM potwierdzonych na
+sprzęcie. Bez PawnIO zostaje ogólne "ograniczenie procesora".
+
+Pod nazwą mierzonego programu jest silnik gry rozpoznany po plikach w jej
+folderze (Unreal Engine, Unity, Source 2 i pozostałe silniki znane ze strony
+kompilacji shaderów), najmniejsza ilość wolnego RAM i największe zajęcie
+pamięci wirtualnej. Silnik trafia też do podpowiedzi przyczyn - z opisem
+zacięć typowych dla Unreal Engine i Unity. Wiersz "Dziennik Windows" wymienia
+wszystkie ostrzeżenia i błędy z wymienionych wyżej źródeł zapisane w trakcie
+pomiaru, także te, które nie trafiły w żadne zacięcie; w historii mają osobną
+kolumnę.
 
 Przyczyny widać pod kafelkami w trakcie pomiaru i w kolumnie "Przyczyny
 zacięć" historii; podpowiedź przy każdej wyjaśnia, co oznacza i co może pomóc.

@@ -114,6 +114,54 @@ fn name_of(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Sam silnik gry z folderu `dir` - po nazwach plików i nagłówkach, bez spisu
+/// shaderów (pomiar FPS pyta o to w trakcie gry). Kolejność jak w [`inspect`].
+pub fn quick(dir: &Path) -> Option<&'static str> {
+    if super::red3::detect(dir) {
+        return Some(Engine::RedEngine3.name());
+    }
+    if let Some((_, d)) = super::readers::detect(dir) {
+        return Some(d.engine);
+    }
+    let mut entries = Vec::new();
+    walk(dir, 3, &mut entries);
+    let any = |test: &dyn Fn(&Path, &str) -> bool| entries.iter().any(|(p, is_dir, _)| !is_dir && test(p, &name_of(p)));
+    if any(&|_, n| n.ends_with(".shdump.bin")) {
+        return Some(Engine::Dagor.name());
+    }
+    if dir.join("game").join("bin").join("win64").is_dir() && any(&|_, n| n.starts_with("shaders") && n.ends_with("_dir.vpk")) {
+        return Some(Engine::Source2.name());
+    }
+    if any(&|_, n| n == "unityplayer.dll") {
+        return Some(Engine::Unity.name());
+    }
+    let pak = |p: &Path, n: &str| {
+        n.ends_with(".ushaderbytecode") || (n.ends_with(".utoc") || n.ends_with(".pak")) && p.parent().is_some_and(|parent| name_of(parent) == "paks")
+    };
+    (dir.join("Engine").is_dir() && any(&pak)).then(|| Engine::Unreal.name())
+}
+
+/// Silnik gry, której plik .exe to `exe`: folder gry z listy (`game_dir`)
+/// albo - dla gry spoza listy - folder pliku i najwyżej trzy foldery nad nim
+/// (Unreal trzyma plik w `<gra>\Binaries\Win64`). Foldery zbiorcze sklepów
+/// i dysk nie są przeglądane.
+pub fn quick_for_exe(exe: &Path, game_dir: Option<&Path>) -> Option<&'static str> {
+    if let Some(found) = game_dir.and_then(quick) {
+        return Some(found);
+    }
+    exe.ancestors()
+        .skip(1)
+        .take(4)
+        .take_while(|dir| {
+            let shared = matches!(
+                name_of(dir).as_str(),
+                "" | "common" | "steamapps" | "games" | "program files" | "program files (x86)" | "windows" | "system32" | "users"
+            );
+            !shared && dir.parent().is_some()
+        })
+        .find_map(quick)
+}
+
 pub fn inspect(dir: &Path) -> Info {
     let mut entries = Vec::new();
     walk(dir, 3, &mut entries);
@@ -503,6 +551,35 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_engine_from_folder() {
+        let root = std::env::temp_dir().join(format!("tc-engine-quick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = |path: &str| {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        // Unity: UnityPlayer.dll obok pliku gry.
+        file("unity/Game.exe");
+        file("unity/UnityPlayer.dll");
+        // Unreal: folder Engine i paczki w <Gra>\Content\Paks, plik gry w Binaries\Win64.
+        file("unreal/Engine/Binaries/Win64/x.dll");
+        file("unreal/Game/Content/Paks/pakchunk0.pak");
+        file("unreal/Game/Binaries/Win64/Game-Win64-Shipping.exe");
+        // Zwykły program.
+        file("plain/app/tool.exe");
+        assert_eq!(quick(&root.join("unity")), Some("Unity"));
+        assert_eq!(quick(&root.join("unreal")), Some("Unreal Engine"));
+        assert_eq!(quick(&root.join("plain")), None);
+        // Gra spoza listy: szukanie w górę od pliku .exe.
+        assert_eq!(quick_for_exe(&root.join("unreal/Game/Binaries/Win64/Game-Win64-Shipping.exe"), None), Some("Unreal Engine"));
+        assert_eq!(quick_for_exe(&root.join("unity/Game.exe"), None), Some("Unity"));
+        // Folder gry z listy wygrywa.
+        assert_eq!(quick_for_exe(&root.join("plain/app/tool.exe"), Some(&root.join("unity"))), Some("Unity"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn finds_unity_version_in_header_bytes() {

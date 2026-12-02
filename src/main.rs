@@ -53,6 +53,7 @@ mod fastload_trace;
 mod fastload_ui;
 mod fps;
 mod fps_ui;
+mod fps_watch;
 mod osd;
 mod repair;
 mod whea;
