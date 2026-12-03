@@ -77,7 +77,7 @@ Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Ma
 - Intel graphics: the tab is called INTEL – 3D settings (global or per game), ARC SYNC and display from the Intel driver (IGCL, Intel Xe and Arc). Graphics older than 11th-gen processors get a basic panel instead: display mode, scaling and HDR, HAGS, windowed game optimizations, Windows VRR and the GPU chosen for a game. Without an NVIDIA or AMD card the Overclock page is hidden.
 
 ### CPU
-- **Intel** (12th–14th gen): PL1, PL2 and Tau, voltage offset per domain, Core IccMax, active-core turbo ratios (like XTU), live monitor (package/core temperatures, RAPL power, VID, clocks, throttling reasons).
+- **Intel** (12th–14th gen): PL1, PL2 and Tau, voltage offset per domain, Core IccMax, active-core turbo ratios (like XTU), live monitor (package/core temperatures, RAPL power, VID, clocks, throttling reasons); named profiles of these settings (save, apply, load into the fields, rename, delete), one of which can be applied at Windows startup (turned off by itself after a freeze).
 - **AMD Ryzen** 5000/7000/9000: Curve Optimizer per core (optionally applied at Windows startup, turned off by itself after a freeze), PPT/TDC/EDC, temperature limit and PBO scalar; Ryzen 9000: 15-point Curve Shaper (not yet tested on hardware); Ryzen 3000: PBO limits.
 - Every write is verified by reading it back; settings last until reboot and are never applied automatically.
 

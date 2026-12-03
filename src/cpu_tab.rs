@@ -6,8 +6,9 @@
 //!
 //! Zmiany trafiają do procesora dopiero po kliknięciu "Zastosuj" w danej
 //! sekcji i znikają po restarcie komputera - program niczego nie zapisuje
-//! na stałe w procesorze. Wyjątek: Curve Optimizer Ryzena można stosować
-//! przy starcie programu (`amd_tab`).
+//! na stałe w procesorze. Ustawienia Intela można zapisać jako nazwane
+//! profile (`cpu_profiles`), a jeden z nich stosować przy starcie programu;
+//! Curve Optimizer Ryzena też można stosować przy starcie (`amd_tab`).
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Vec2};
 
@@ -15,6 +16,7 @@ use crate::amd_tab::AmdTab;
 use crate::cpu::intel::{self, State, OFFSET_MAX_MV, OFFSET_MIN_MV};
 use crate::cpu::pawnio::PawnIo;
 use crate::cpu::{cpu_info, CpuInfo};
+use crate::cpu_profiles::{self, Profile};
 use crate::icons::Icon;
 use crate::theme::{self, accent, hot, muted, warn};
 
@@ -34,6 +36,8 @@ enum Action {
     Voltages,
     IccMax,
     Ratios,
+    /// Zastosuj zapisany profil o tej nazwie.
+    Profile(String),
 }
 
 /// Zakładka dopasowana do producenta procesora.
@@ -92,6 +96,24 @@ pub struct IntelTab {
     status: String,
     /// Odczyty jak w XTU (osobny wątek).
     monitor: Option<crate::cpu::monitor::Monitor>,
+    /// Zapisane profile (`cpu-intel.json`).
+    profiles: cpu_profiles::Settings,
+    /// Profil wybrany na liście.
+    selected: String,
+    /// Pole nazwy (zapis nowego profilu, zmiana nazwy).
+    name_edit: String,
+    /// Pierwsze kliknięcie "Usuń" czeka na potwierdzenie.
+    confirm_delete: bool,
+}
+
+impl Drop for IntelTab {
+    /// Zwykłe zamknięcie programu to nie zawieszenie: usuwamy znacznik
+    /// profilu zastosowanego przy starcie.
+    fn drop(&mut self) {
+        if let Some(marker) = cpu_profiles::pending_marker() {
+            let _ = std::fs::remove_file(marker);
+        }
+    }
 }
 
 fn module_path() -> Option<std::path::PathBuf> {
@@ -132,11 +154,22 @@ impl IntelTab {
             armed: true,
             status: String::new(),
             monitor: None,
+            profiles: cpu_profiles::Settings::load(),
+            selected: String::new(),
+            name_edit: String::new(),
+            confirm_delete: false,
         };
+        tab.selected = tab
+            .profiles
+            .startup
+            .clone()
+            .or_else(|| tab.profiles.profiles.keys().next().cloned())
+            .unwrap_or_default();
         if tab.driver.is_ok() {
             tab.monitor = module_path().map(crate::cpu::monitor::Monitor::start);
         }
         tab.reload();
+        tab.auto_apply_on_start();
         tab
     }
 
@@ -312,10 +345,15 @@ impl IntelTab {
                 action = Some(Action::Ratios);
             }
 
+            ui.add_space(18.0);
+            if let Some(name) = self.profile_section(ui, &state) {
+                action = Some(Action::Profile(name));
+            }
+
             ui.add_space(12.0);
             theme::info(
                 ui,
-                crate::i18n::tr("Ustawienia działają do restartu komputera i nie są stosowane automatycznie. Zamknij Intel XTU i ThrottleStop - korzystają z tych samych rejestrów. Zmieniaj napięcie po 5-10 mV i testuj stabilność po każdej zmianie.", "Settings last until the computer restarts and are not applied automatically. Close Intel XTU and ThrottleStop - they use the same registers. Change voltage 5-10 mV at a time and test stability after each change."),
+                crate::i18n::tr("Ustawienia działają do restartu komputera; automatycznie stosowany jest tylko profil wybrany do startu (sekcja Profile). Zamknij Intel XTU i ThrottleStop - korzystają z tych samych rejestrów. Zmieniaj napięcie po 5-10 mV i testuj stabilność po każdej zmianie.", "Settings last until the computer restarts; only the profile chosen for startup (Profiles section) is applied automatically. Close Intel XTU and ThrottleStop - they use the same registers. Change voltage 5-10 mV at a time and test stability after each change."),
             );
             ui.add_space(12.0);
         });
@@ -333,6 +371,9 @@ impl IntelTab {
             Some(Action::Voltages) => self.apply_voltages(),
             Some(Action::IccMax) => self.apply_iccmax(),
             Some(Action::Ratios) => self.apply_ratios(),
+            Some(Action::Profile(name)) => {
+                self.apply_named_profile(&name);
+            }
             None => {}
         }
     }
@@ -888,4 +929,442 @@ fn ratio_editor(
                 });
         }
     });
+}
+
+/// Profile ustawień (`cpu_profiles`): zapis, wczytywanie, zmiana nazwy,
+/// usuwanie i stosowanie przy starcie programu.
+impl IntelTab {
+    /// Wartości z pól "Nowa wartość" jako profil. Sekcje, których procesor
+    /// nie pozwolił odczytać, zostają puste.
+    fn current_profile(&self, state: &State) -> Profile {
+        Profile {
+            cpu: self.info.name.trim().to_owned(),
+            limits: state.limits.is_ok().then_some(cpu_profiles::Limits {
+                pl1_w: self.pl1_w,
+                pl2_w: self.pl2_w,
+                tau_s: self.tau_s,
+            }),
+            offsets_mv: state
+                .voltages
+                .iter()
+                .zip(&self.offsets_mv)
+                .filter(|((_, v), _)| v.is_ok())
+                .map(|((d, _), mv)| (d.id, *mv))
+                .collect(),
+            iccmax_a: matches!(state.iccmax_a, Some(Ok(_))).then_some(self.iccmax_a),
+            p_ratios: state.p_turbo.is_ok().then_some(self.p_ratios),
+            e_ratios: matches!(state.e_turbo, Some(Ok(_))).then_some(self.e_ratios),
+        }
+    }
+
+    /// Profil z innego procesora nie jest stosowany (inne mnożniki i domeny).
+    fn check_cpu(&self, profile: &Profile) -> Result<(), String> {
+        if profile.cpu.is_empty() || profile.cpu == self.info.name.trim() {
+            Ok(())
+        } else {
+            Err(crate::trf!(
+                "profil zapisano na innym procesorze ({})",
+                "the profile was saved on a different processor ({})",
+                profile.cpu
+            ))
+        }
+    }
+
+    /// Offsety z profilu do pól edycji (domeny, których profil nie ma, bez zmian).
+    fn load_offsets(&mut self, profile: &Profile) {
+        let Some(state) = &self.state else { return };
+        for ((domain, _), field) in state.voltages.iter().zip(self.offsets_mv.iter_mut()) {
+            if let Some((_, mv)) = profile.offsets_mv.iter().find(|(id, _)| *id == domain.id) {
+                *field = *mv;
+            }
+        }
+    }
+
+    /// Wpisuje profil do pól edycji bez zapisu do procesora.
+    fn load_into_fields(&mut self, profile: &Profile) {
+        if let Some(l) = profile.limits {
+            self.pl1_w = l.pl1_w;
+            self.pl2_w = l.pl2_w;
+            self.tau_s = l.tau_s;
+        }
+        self.load_offsets(profile);
+        if let Some(a) = profile.iccmax_a {
+            self.iccmax_a = a;
+        }
+        if let Some(r) = profile.p_ratios {
+            self.p_ratios = r;
+        }
+        if let Some(r) = profile.e_ratios {
+            self.e_ratios = r;
+        }
+    }
+
+    /// Zapisuje do procesora te sekcje profilu, które różnią się od bieżących
+    /// ustawień, sekcja po sekcji (każdy zapis kończy się odczytem kontrolnym,
+    /// który nadpisuje pola edycji - dlatego pola każdej sekcji są ustawiane
+    /// tuż przed jej zapisem). Zwraca komunikaty z kolejnych sekcji.
+    fn apply_profile(&mut self, profile: &Profile) -> Vec<String> {
+        let mut messages = Vec::new();
+        if self.driver.is_err() || self.state.is_none() {
+            return messages;
+        }
+        // Niezastosowane zmiany w polach nie mogą trafić do procesora razem
+        // z profilem: zaczynamy od wartości odczytanych z procesora.
+        self.reload();
+        if let Some(l) = profile.limits {
+            let locked = matches!(self.state.as_ref().map(|s| &s.limits), Some(Ok(x)) if x.locked);
+            if locked {
+                messages.push(
+                    crate::i18n::tr(
+                        "Limity mocy zablokowane przez BIOS - pominięto.",
+                        "Power limits locked by the BIOS - skipped.",
+                    )
+                    .to_owned(),
+                );
+            } else {
+                self.pl1_w = l.pl1_w;
+                self.pl2_w = l.pl2_w;
+                self.tau_s = l.tau_s;
+                if self.limits_changed() {
+                    self.apply_limits();
+                    messages.push(std::mem::take(&mut self.status));
+                }
+            }
+        }
+        self.load_offsets(profile);
+        if self.voltages_changed() {
+            self.apply_voltages();
+            messages.push(std::mem::take(&mut self.status));
+        }
+        if let Some(a) = profile.iccmax_a {
+            self.iccmax_a = a;
+            if self.iccmax_changed() {
+                self.apply_iccmax();
+                messages.push(std::mem::take(&mut self.status));
+            }
+        }
+        if let Some(r) = profile.p_ratios {
+            self.p_ratios = r;
+        }
+        if let Some(r) = profile.e_ratios {
+            self.e_ratios = r;
+        }
+        if let Some(state) = self.state.clone() {
+            if self.ratios_changed(&state) {
+                self.apply_ratios();
+                messages.push(std::mem::take(&mut self.status));
+            }
+        }
+        messages
+    }
+
+    /// Stosuje zapisany profil i ustawia komunikat. Zwraca false, gdy
+    /// profilu nie dało się zastosować (brak profilu, inny procesor).
+    fn apply_named_profile(&mut self, name: &str) -> bool {
+        let Some(profile) = self.profiles.profiles.get(name).cloned() else {
+            self.status = crate::trf!("Nie ma profilu „{name}”.", "There is no profile “{name}”.");
+            return false;
+        };
+        if let Err(e) = self.check_cpu(&profile) {
+            self.status = crate::trf!(
+                "Profil „{name}” nie został zastosowany: {e}.",
+                "Profile “{name}” was not applied: {e}."
+            );
+            return false;
+        }
+        let messages = self.apply_profile(&profile);
+        self.status = if messages.is_empty() {
+            crate::trf!(
+                "Profil „{name}”: procesor ma już te ustawienia.",
+                "Profile “{name}”: the CPU already has these settings."
+            )
+        } else {
+            crate::trf!("Profil „{name}”: {}", "Profile “{name}”: {}", messages.join(" "))
+        };
+        true
+    }
+
+    /// Przy starcie programu stosuje profil startowy. Jeśli poprzednie takie
+    /// zastosowanie skończyło się zawieszeniem albo restartem w ciągu minuty,
+    /// stosowanie przy starcie wyłącza się samo.
+    fn auto_apply_on_start(&mut self) {
+        let Some(name) = self.profiles.startup_profile().map(|(n, _)| n.to_owned()) else {
+            return;
+        };
+        if self.driver.is_err() || self.state.is_none() {
+            return;
+        }
+        let Some(marker) = cpu_profiles::pending_marker() else {
+            return;
+        };
+        if marker.exists() {
+            let _ = std::fs::remove_file(&marker);
+            self.profiles.set_startup(None);
+            let _ = self.profiles.save();
+            self.status = crate::trf!(
+                "Stosowanie profilu „{name}” przy starcie zostało wyłączone: po poprzednim zastosowaniu program nie przepracował minuty (zawieszenie albo restart). Procesor działa na ustawieniach z BIOS-u.",
+                "Applying profile “{name}” at startup has been turned off: after the previous apply the program did not stay up for a minute (freeze or restart). The CPU runs the BIOS settings."
+            );
+            return;
+        }
+        if let Some(Err(e)) = self.profiles.profiles.get(&name).map(|p| self.check_cpu(p)) {
+            self.status = crate::trf!(
+                "Profil startowy „{name}” nie został zastosowany: {e}.",
+                "Startup profile “{name}” was not applied: {e}."
+            );
+            return;
+        }
+        let _ = std::fs::write(&marker, b"");
+        let applied = self.apply_named_profile(&name);
+        self.status = crate::trf!(
+            "Przy starcie: {}",
+            "At startup: {}",
+            std::mem::take(&mut self.status)
+        );
+        if applied {
+            // Po minucie stabilnej pracy uznajemy ustawienia za bezpieczne.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(cpu_profiles::GRACE_SECS));
+                let _ = std::fs::remove_file(marker);
+            });
+        } else {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+
+    fn save_profiles(&mut self) -> bool {
+        match self.profiles.save() {
+            Ok(()) => true,
+            Err(e) => {
+                self.status = crate::trf!(
+                    "Nie udało się zapisać profili: {e}.",
+                    "Could not save the profiles: {e}."
+                );
+                false
+            }
+        }
+    }
+
+    /// Sekcja "Profile". Zwraca nazwę profilu do zastosowania po kliknięciu
+    /// "Zastosuj profil".
+    fn profile_section(&mut self, ui: &mut egui::Ui, state: &State) -> Option<String> {
+        use crate::i18n::tr;
+        let mut apply = None;
+        theme::heading(ui, Icon::Save, tr("Profile", "Profiles"));
+
+        let names: Vec<String> = self.profiles.profiles.keys().cloned().collect();
+        if !names.contains(&self.selected) {
+            self.selected = names.first().cloned().unwrap_or_default();
+        }
+        if names.is_empty() {
+            ui.label(
+                RichText::new(tr(
+                    "Nie ma jeszcze zapisanych profili. Ustaw wartości w polach powyżej, wpisz nazwę i kliknij „Zapisz bieżące jako profil”.",
+                    "There are no saved profiles yet. Set the values in the fields above, enter a name and click “Save current as profile”.",
+                ))
+                .color(muted()),
+            );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let before = self.selected.clone();
+                egui::ComboBox::from_id_salt("intel_cpu_profile")
+                    .selected_text(self.selected.as_str())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for name in &names {
+                            let label = if self.profiles.startup.as_deref() == Some(name) {
+                                crate::trf!("{name} (przy starcie)", "{name} (at startup)")
+                            } else {
+                                name.clone()
+                            };
+                            ui.selectable_value(&mut self.selected, name.clone(), label);
+                        }
+                    });
+                if self.selected != before {
+                    self.confirm_delete = false;
+                    self.name_edit = self.selected.clone();
+                }
+                if theme::primary_button(
+                    ui,
+                    Some(Icon::Check),
+                    tr("Zastosuj profil", "Apply profile"),
+                    self.armed,
+                )
+                .on_hover_text(tr(
+                    "Zapisuje do procesora te ustawienia profilu, które różnią się od obecnych.",
+                    "Writes to the CPU those profile settings that differ from the current ones.",
+                ))
+                .clicked()
+                {
+                    self.confirm_delete = false;
+                    apply = Some(self.selected.clone());
+                }
+                if ui
+                    .button(tr("Wczytaj do pól", "Load into fields"))
+                    .on_hover_text(tr(
+                        "Wpisuje wartości profilu w pola „Nowa wartość” bez zapisu do procesora - potem można je poprawić i zastosować przyciskami sekcji.",
+                        "Puts the profile's values into the “New value” fields without writing to the CPU - you can then adjust them and apply with the section buttons.",
+                    ))
+                    .clicked()
+                {
+                    self.confirm_delete = false;
+                    if let Some(profile) = self.profiles.profiles.get(&self.selected).cloned() {
+                        self.status = match self.check_cpu(&profile) {
+                            Err(e) => crate::trf!(
+                                "Profil „{}” nie został wczytany: {e}.",
+                                "Profile “{}” was not loaded: {e}.",
+                                self.selected
+                            ),
+                            Ok(()) => {
+                                self.load_into_fields(&profile);
+                                crate::trf!(
+                                    "Wczytano profil „{}” do pól. Do procesora trafi po kliknięciu „Zastosuj” w sekcjach.",
+                                    "Profile “{}” loaded into the fields. It reaches the CPU after you click “Apply” in the sections.",
+                                    self.selected
+                                )
+                            }
+                        };
+                    }
+                }
+                let delete_label = if self.confirm_delete {
+                    tr("Potwierdź usunięcie", "Confirm delete")
+                } else {
+                    tr("Usuń", "Delete")
+                };
+                let delete = egui::Button::new(if self.confirm_delete {
+                    RichText::new(delete_label).color(hot())
+                } else {
+                    RichText::new(delete_label)
+                });
+                if ui.add(delete).clicked() {
+                    if self.confirm_delete {
+                        let name = self.selected.clone();
+                        self.confirm_delete = false;
+                        if self.profiles.delete(&name) && self.save_profiles() {
+                            self.status =
+                                crate::trf!("Usunięto profil „{name}”.", "Profile “{name}” deleted.");
+                        }
+                    } else {
+                        self.confirm_delete = true;
+                    }
+                }
+            });
+            if let Some(profile) = self.profiles.profiles.get(&self.selected) {
+                ui.label(RichText::new(profile.summary()).size(11.5).color(muted()));
+                if let Err(e) = self.check_cpu(profile) {
+                    ui.label(RichText::new(crate::trf!("Uwaga: {e}.", "Note: {e}.")).size(11.5).color(warn()));
+                }
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(tr("Nazwa:", "Name:"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.name_edit)
+                    .char_limit(cpu_profiles::NAME_MAX)
+                    .desired_width(220.0),
+            );
+            let typed = self.name_edit.trim().to_owned();
+            let exists = self.profiles.profiles.contains_key(&typed);
+            let save_label = if exists {
+                tr("Nadpisz profil", "Overwrite profile")
+            } else {
+                tr("Zapisz bieżące jako profil", "Save current as profile")
+            };
+            if theme::primary_button(ui, Some(Icon::Save), save_label, !typed.is_empty())
+                .on_hover_text(tr(
+                    "Zapisuje wartości z pól „Nowa wartość” wszystkich sekcji: limity mocy, offsety napięcia, Core IccMax i mnożniki turbo.",
+                    "Saves the “New value” fields of all sections: power limits, voltage offsets, Core IccMax and turbo ratios.",
+                ))
+                .clicked()
+            {
+                self.confirm_delete = false;
+                let profile = self.current_profile(state);
+                match self.profiles.store(&typed, profile) {
+                    Err(e) => self.status = e,
+                    Ok(name) => {
+                        if self.save_profiles() {
+                            self.status = if exists {
+                                crate::trf!("Nadpisano profil „{name}”.", "Profile “{name}” overwritten.")
+                            } else {
+                                crate::trf!("Zapisano profil „{name}”.", "Profile “{name}” saved.")
+                            };
+                        }
+                        self.selected = name;
+                    }
+                }
+            }
+            let can_rename = !self.selected.is_empty() && !typed.is_empty() && !exists;
+            if ui
+                .add_enabled(can_rename, egui::Button::new(tr("Zmień nazwę wybranego", "Rename selected")))
+                .clicked()
+            {
+                self.confirm_delete = false;
+                let old = self.selected.clone();
+                match self.profiles.rename(&old, &typed) {
+                    Err(e) => self.status = e,
+                    Ok(new) => {
+                        if self.save_profiles() {
+                            self.status = crate::trf!(
+                                "Zmieniono nazwę profilu „{old}” na „{new}”.",
+                                "Profile “{old}” renamed to “{new}”."
+                            );
+                        }
+                        self.selected = new;
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(tr("Przy starcie Windows stosuj:", "Apply at Windows startup:"));
+            let none = tr("żaden profil", "no profile");
+            let mut startup = self.profiles.startup.clone();
+            egui::ComboBox::from_id_salt("intel_cpu_startup_profile")
+                .selected_text(startup.as_deref().unwrap_or(none))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut startup, None, none);
+                    for name in &names {
+                        ui.selectable_value(&mut startup, Some(name.clone()), name.as_str());
+                    }
+                });
+            if startup != self.profiles.startup {
+                self.confirm_delete = false;
+                self.profiles.set_startup(startup.as_deref());
+                if self.save_profiles() {
+                    self.status = match &self.profiles.startup {
+                        None => tr(
+                            "Wyłączono stosowanie profilu przy starcie.",
+                            "Applying a profile at startup turned off.",
+                        )
+                        .to_owned(),
+                        Some(name) if crate::autostart::is_enabled() => crate::trf!(
+                            "Profil „{name}” będzie stosowany przy każdym starcie Windows.",
+                            "Profile “{name}” will be applied at every Windows startup."
+                        ),
+                        Some(name) => crate::trf!(
+                            "Profil „{name}” będzie stosowany przy każdym uruchomieniu programu. Aby działo się to przy starcie Windows, włącz „Uruchamiaj z Windows” w zakładce OPTIONS.",
+                            "Profile “{name}” will be applied every time the program starts. To make that happen at Windows startup, turn on “Start with Windows” in the OPTIONS tab."
+                        ),
+                    };
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        theme::info(
+            ui,
+            tr(
+                "Profil zapamiętuje wartości z pól „Nowa wartość” (limity mocy, offsety napięcia, Core IccMax, mnożniki turbo); sekcje, których procesor nie pozwala odczytać, są pomijane. „Zastosuj profil” zapisuje do procesora tylko to, co się różni. Profil startowy jest stosowany przy każdym uruchomieniu programu - przy starcie Windows, gdy w OPTIONS włączone jest „Uruchamiaj z Windows” (program startuje wtedy z uprawnieniami administratora). Jeśli w ciągu minuty po takim zastosowaniu komputer się zawiesi albo zrestartuje, stosowanie przy starcie wyłączy się samo. Profil zapisany na innym procesorze nie jest stosowany.",
+                "A profile remembers the “New value” fields (power limits, voltage offsets, Core IccMax, turbo ratios); sections the CPU does not allow reading are skipped. “Apply profile” writes to the CPU only what differs. The startup profile is applied every time the program starts - at Windows startup when “Start with Windows” is on in OPTIONS (the program then starts with administrator rights). If the computer freezes or restarts within a minute after such an apply, applying at startup turns itself off. A profile saved on a different processor is not applied.",
+            ),
+        );
+        apply
+    }
 }

@@ -31,6 +31,7 @@ mod bench_tab;
 mod bridge;
 mod config;
 mod cpu;
+mod cpu_profiles;
 mod cpu_tab;
 mod crash;
 mod curve;
@@ -921,7 +922,7 @@ impl App {
             }
             option_note(
                 ui,
-                crate::i18n::tr("Program startuje przy logowaniu, zminimalizowany, i od razu stosuje profil wentylatorów.", "The program starts at sign-in, minimized, and applies the fan profile right away."),
+                crate::i18n::tr("Program startuje przy logowaniu, zminimalizowany, z uprawnieniami administratora i od razu stosuje profil wentylatorów oraz profil procesora wybrany do startu (zakładka CPU).", "The program starts at sign-in, minimized, with administrator rights and applies the fan profile and the CPU profile chosen for startup (CPU tab) right away."),
             );
 
             let mut to_tray = self.fans.config.tray;

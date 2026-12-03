@@ -16,7 +16,8 @@ przełącza się przyciskami w nagłówku, obok logo:
     z grafiką Intel - INTEL (ustawienia 3D, ARC SYNC, ekran; starsze grafiki
     Intel dostają podstawowy panel z ustawieniami Windows). Bez karty Nvidia
     i AMD podzakładka Overclock jest ukryta.
-- **CPU** - Intel: limity mocy, offsety napięcia i Core IccMax;
+- **CPU** - Intel: limity mocy, offsety napięcia, Core IccMax i mnożniki turbo,
+  zapisywane jako profile (jeden może być stosowany przy starcie Windows);
   AMD Ryzen: Curve Optimizer dla każdego rdzenia i limity PBO.
 - **FAN** - sterowanie wentylatorami płyty głównej: ręcznie lub krzywą
   zależną od temperatury, z profilami, także automatycznie dla gier
@@ -474,7 +475,17 @@ Jak to działa:
   zmieniane pole, zapisuje i odczytuje ponownie. Jeśli procesor nie przyjął
   wartości, pojawia się błąd z tym, co zadano i co odczytano.
 - Ustawienia działają do restartu komputera. Program nie zapisuje ich na
-  stałe i nie stosuje przy starcie systemu - po zawieszeniu wystarczy restart.
+  stałe w procesorze - po zawieszeniu wystarczy restart.
+- **Profile**: bieżące wartości z pól "Nowa wartość" (limity mocy, offsety
+  napięcia, Core IccMax, mnożniki turbo) można zapisać jako nazwany profil
+  (`cpu-intel.json`), a potem go zastosować, wczytać do pól, zmienić mu
+  nazwę albo usunąć. "Zastosuj profil" zapisuje do procesora tylko sekcje,
+  które się różnią. Profil zapisany na innym procesorze nie jest stosowany.
+- **Przy starcie Windows stosuj**: wybrany profil jest stosowany przy każdym
+  uruchomieniu programu - przy starcie Windows razem z "Uruchamiaj
+  z Windows" w OPTIONS (zadanie Harmonogramu z najwyższymi uprawnieniami).
+  Jeśli komputer zawiesi się albo zrestartuje w ciągu minuty po takim
+  zastosowaniu, stosowanie przy starcie wyłącza się samo.
 - Zamknij Intel XTU i ThrottleStop; korzystają z tych samych rejestrów.
 
 Czego nie ma i dlaczego:
