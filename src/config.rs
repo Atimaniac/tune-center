@@ -137,6 +137,9 @@ pub struct Config {
     /// testu (`gpu_bench_history`) mają inną skalę i nie są wczytywane.
     #[serde(default)]
     pub tunemark_history: Vec<crate::tunemark::Record>,
+    /// Zmiany zastosowane przez Auto Tune (do cofania i porównania pomiarów).
+    #[serde(default)]
+    pub auto_tune: crate::auto_tune::Saved,
     /// Cena energii za kWh do kosztu sesji w zakładce POWER (0 = nie pokazuj).
     #[serde(default = "default_price")]
     pub energy_price: f32,
@@ -203,6 +206,7 @@ impl Default for Config {
             skydimo_brightness: full(),
             bench_history: Vec::new(),
             tunemark_history: Vec::new(),
+            auto_tune: Default::default(),
             energy_price: default_price(),
             energy_currency: default_currency(),
             active: String::new(),

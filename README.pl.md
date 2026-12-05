@@ -665,6 +665,40 @@ nadpisywać ustawienia - najlepiej, żeby nie działały jednocześnie.
   karty nie są obsługiwane - zapis w złe miejsce tej magistrali mógłby
   uszkodzić kartę.
 
+## TUNE - Auto Tune (przegląd systemu)
+
+Pierwsza strona zakładki TUNE. Po otwarciu program sam przegląda komputer i
+zbiera w jednej liście wszystko, co warto zmienić:
+
+- **pozycje strony System** w stanie innym niż zalecany: Windows, plan i
+  ustawienia zasilania, karta sieciowa, karta NVIDIA, tryb MSI przerwań,
+- **ustawienia zmienione przez programy do "optymalizacji"** (jak w sekcji
+  naprawy na stronie System) - do przywrócenia domyślnych,
+- **HAGS** - zalecany tylko na kartach RTX 40 i 50, bo bez niego nie działa
+  generowanie klatek DLSS.
+
+Każda pozycja ma **efekt** (co da, z typowymi wartościami z dokumentacji i
+testów) i **koszt** (co się traci, czy potrzebny jest restart). Zmiany
+sprawdzone (udokumentowane przez Microsoft albo producentów) i naprawy są
+zaznaczone od razu; zmiany zależne od sprzętu ("Do sprawdzenia") - nie.
+"Zastosuj zaznaczone" zapisuje je z kopią oryginalnych wartości, a "Cofnij
+zmiany Auto Tune" przywraca stan sprzed nich (naprawy przywracają domyślne
+Windows, więc nie są cofane). Lista "Już ustawione" pokazuje, co jest w
+porządku.
+
+Poniżej strona pokazuje programy w tle znane z powodowania zacięć, które
+działają teraz (RGB, monitorowanie, nagrywanie, launchery, WebView2 - tylko
+informacja, nic nie jest zamykane), i wnioski z ostatnich pomiarów FPS
+(najczęstsza przyczyna zacięć, obraz przez kompozycję pulpitu, nakładki,
+obce biblioteki bez podpisu).
+
+**Różnica przed i po**: program zapamiętuje, kiedy zastosowano zmiany
+(`auto_tune` w `tunecenter-config.json`). Gdy jest pomiar gry na stronie FPS
+sprzed zmian i pomiar tej samej gry po nich, strona pokazuje tabelę: średni
+FPS, 1% low, 0,1% low, płynność, zacięcia na minutę i udział klatek
+wyświetlanych bezpośrednio, ze zmianą w procentach (zielony = lepiej). To
+faktyczna różnica na tym komputerze, a nie obietnica.
+
 ## TUNE - System (opóźnienia i DPC)
 
 Ustawienia Windows, które wpływają na opóźnienie wejścia i czasy DPC. Każda

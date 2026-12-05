@@ -25,6 +25,7 @@
 //!            `--demo` (symulowana karta graficzna).
 
 mod amd_tab;
+mod auto_tune;
 mod autostart;
 mod bench;
 mod bench_tab;
@@ -379,6 +380,7 @@ struct App {
     whea: whea::Panel,
     osd: osd::Osd,
     repair: repair::Panel,
+    auto_tune: auto_tune::AutoTune,
     /// Zakładka BENCH (test wydajności procesora i karty graficznej).
     bench: bench_tab::BenchTab,
     /// Temperatura procesora z kafelków SENSORS (co sekundę).
@@ -549,6 +551,7 @@ impl App {
             fps: fps::Meter::default(),
             whea: whea::Panel::default(),
             repair: Default::default(),
+            auto_tune: Default::default(),
             osd: {
                 let ctx = cc.egui_ctx.clone();
                 osd::Osd::start(if demo { None } else { Some(osd_settings) }, move || ctx.request_repaint())
@@ -668,6 +671,7 @@ impl App {
                 "powerplan" => 3,
                 "fps" => 4,
                 "osd" => 5,
+                "autotune" => 6,
                 _ => 0,
             };
             self.gpu.open_page(&page);
@@ -1736,7 +1740,8 @@ impl eframe::App for App {
                 Tab::Tune => {
                     ui.horizontal(|ui| {
                         for (page, icon, label) in [
-                            (0u8, Icon::Options, "System"),
+                            (6u8, Icon::Target, "Auto Tune"),
+                            (0, Icon::Options, "System"),
                             (1, Icon::Gauge, "Stutter"),
                             (4, Icon::Bench, "FPS"),
                             (2, Icon::Memory, "Fast Load (32GB RAM+)"),
@@ -1776,6 +1781,14 @@ impl eframe::App for App {
                                 setup.push(crate::i18n::tr("rdzeń karty", "GPU core awake"));
                             }
                             self.fps.ui(ui, self.elevated, &setup.join(", "));
+                        }
+                        6 => {
+                            let saved = &mut self.fans.config.auto_tune;
+                            match self.auto_tune.ui(ui, &mut self.tune, &self.fps.history.runs, saved, self.elevated) {
+                                auto_tune::Action::Save => self.fans.config.save(),
+                                auto_tune::Action::OpenFps => self.tune_page = 4,
+                                auto_tune::Action::None => {}
+                            }
                         }
                         5 => {
                             let nvidia = !matches!(shaders::vendor(), Some(shaders::Vendor::Amd) | Some(shaders::Vendor::Intel));

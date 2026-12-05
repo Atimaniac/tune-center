@@ -83,7 +83,7 @@ fn duration(secs: f32) -> String {
 }
 
 /// Nazwa przyczyny zacięcia.
-fn cause_name(cause: &Cause) -> String {
+pub(crate) fn cause_name(cause: &Cause) -> String {
     match cause {
         Cause::Shader => tr("kompilacja shaderów", "shader compilation").to_owned(),
         Cause::Driver(name) => crate::trf!("sterownik {name}", "driver {name}"),
