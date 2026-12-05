@@ -277,6 +277,8 @@ pub struct Context {
     /// Programy w tle znane z powodowania zacięć, które działały w trakcie
     /// pomiaru (produkt -> rodzaj).
     background: std::collections::BTreeMap<String, crate::hitch_apps::Group>,
+    /// Tryby wyświetlania klatek każdego procesu (bezpośrednio, kompozycja).
+    pub display: crate::present_mode::Tracker,
     /// Liczba odebranych zdarzeń każdego z czterech źródeł (diagnostyka).
     pub raw: [u64; 4],
 }
@@ -904,6 +906,10 @@ pub struct Run {
     /// podpisu cyfrowego - pełne ścieżki.
     #[serde(default)]
     pub unsigned: Vec<String>,
+    /// Jak klatki gry trafiały na ekran: bezpośrednio, przez kompozycję
+    /// pulpitu, pełny ekran wyłączny, kopia; i klatki odrzucone.
+    #[serde(default)]
+    pub display: Option<crate::present_mode::Modes>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     #[serde(default)]
     pub background: Vec<BackgroundApp>,
@@ -978,6 +984,52 @@ mod sys {
     const POWER_LONG_CAP: u16 = 37;
     /// Microsoft-Antimalware-Engine: pary start/stop (kody operacji 1 i 2).
     const ANTIMALWARE: GUID = GUID::from_u128(0x0A002690_3839_4E3A_B3B6_96D8DF868D99);
+    /// Microsoft-Windows-Win32k, słowo kluczowe "Updates": ramki kompozycji
+    /// (201 - proces oddał ramkę, 301 - zmiana jej stanu) do ustalenia, czy
+    /// klatka gry szła na ekran bezpośrednio, czy przez kompozycję pulpitu.
+    const WIN32K: GUID = GUID::from_u128(0x8C416C79_D49B_4F01_A467_E56D3AA8234C);
+    const WIN32K_KEYWORDS: u64 = 0x1000;
+    const WIN32K_SURFACE: u16 = 201;
+    const WIN32K_TOKEN_STATE: u16 = 301;
+    /// DxgKrnl: kopia klatki do bufora DWM (Blit) i flip klasyczny (Flip).
+    const DXGKRNL_BLIT: u16 = 166;
+    const DXGKRNL_FLIP: u16 = 168;
+
+    /// Układ pól zdarzenia (z opisu TDH, raz na rodzaj i wersję zdarzenia).
+    fn event_layout(r: &EVENT_RECORD) -> Option<crate::present_mode::Layout> {
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<Mutex<HashMap<(u128, u16, u8, u16), Option<crate::present_mode::Layout>>>> = OnceLock::new();
+        let h = &r.EventHeader;
+        let key = (h.ProviderId.to_u128(), h.EventDescriptor.Id, h.EventDescriptor.Version, h.Flags & 0x20);
+        let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+        cache.entry(key).or_insert_with(|| crate::present_mode::sys::record_layout(r)).clone()
+    }
+
+    /// Włącza Win32k tylko dla zdarzeń 201 i 301 (filtr numerów zdarzeń);
+    /// bez filtra słowo kluczowe "Updates" przysyłałoby też inne zdarzenia
+    /// okien, które wywołanie zwrotne i tak pomija.
+    fn enable_win32k(handle: CONTROLTRACE_HANDLE) {
+        use windows::Win32::System::Diagnostics::Etw::{ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_FILTER_DESCRIPTOR};
+        const EVENT_FILTER_TYPE_EVENT_ID: u32 = 0x8000_0200;
+        // EVENT_FILTER_EVENT_ID: FilterIn, Reserved, Count, Events[].
+        let mut ids = [0u8; 8];
+        ids[0] = 1;
+        ids[2..4].copy_from_slice(&2u16.to_le_bytes());
+        ids[4..6].copy_from_slice(&WIN32K_SURFACE.to_le_bytes());
+        ids[6..8].copy_from_slice(&WIN32K_TOKEN_STATE.to_le_bytes());
+        let mut filter = EVENT_FILTER_DESCRIPTOR { Ptr: ids.as_ptr() as u64, Size: ids.len() as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
+        let params = ENABLE_TRACE_PARAMETERS {
+            Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+            EnableFilterDesc: &mut filter,
+            FilterDescCount: 1,
+            ..Default::default()
+        };
+        let code =
+            unsafe { EnableTraceEx2(handle, &WIN32K, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, WIN32K_KEYWORDS, 0, 0, Some(&params)) }.0;
+        if code != 0 {
+            let _ = unsafe { EnableTraceEx2(handle, &WIN32K, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, WIN32K_KEYWORDS, 0, 0, None) };
+        }
+    }
 
 
     const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -1138,7 +1190,36 @@ mod sys {
             }
             return;
         }
+        if h.ProviderId == WIN32K {
+            if !matches!(id, WIN32K_SURFACE | WIN32K_TOKEN_STATE) {
+                return;
+            }
+            let Some(layout) = event_layout(r) else { return };
+            let field = |name: &str| layout.uint(data, name);
+            let (Some(luid), Some(count), Some(bind)) = (field("CompositionSurfaceLuid"), field("PresentCount"), field("BindId")) else {
+                return;
+            };
+            if let Ok(mut c) = collector.lock() {
+                if id == WIN32K_SURFACE {
+                    c.context.display.surface(h.ProcessId, luid, count, bind);
+                } else if let Some(state) = field("NewState") {
+                    let independent = field("IndependentFlip").is_some_and(|v| v != 0);
+                    c.context.display.state(luid, count as u32, bind, state, independent);
+                }
+            }
+            return;
+        }
         if h.ProviderId == DXGKRNL {
+            if matches!(id, DXGKRNL_BLIT | DXGKRNL_FLIP) {
+                if let Ok(mut c) = collector.lock() {
+                    if id == DXGKRNL_FLIP {
+                        c.context.display.legacy_flip(h.ProcessId);
+                    } else {
+                        c.context.display.blit(h.ProcessId);
+                    }
+                }
+                return;
+            }
             if id == DXGKRNL_DEMOTED {
                 if let (Some(now), Some(old)) = (u64_at(data, 0), u64_at(data, 8)) {
                     let pid = u32_at(data, 24).filter(|p| *p != 0).unwrap_or(h.ProcessId);
@@ -1299,6 +1380,7 @@ mod sys {
             {
                 let _ = unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, level, keywords, 0, 0, None) };
             }
+            enable_win32k(handle);
         }
         let context = Arc::as_ptr(collector) as usize;
         let keep = collector.clone();
@@ -1417,6 +1499,9 @@ pub struct Live {
     /// Obce biblioteki w grze (spoza jej folderu i Windows) bez ważnego
     /// podpisu cyfrowego - pełne ścieżki.
     pub unsigned: Vec<String>,
+    /// Jak klatki gry trafiały na ekran: bezpośrednio, przez kompozycję
+    /// pulpitu, pełny ekran wyłączny, kopia; i klatki odrzucone.
+    pub display: Option<crate::present_mode::Modes>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
 }
@@ -1644,6 +1729,7 @@ impl Meter {
             live.log = c.context.log_notes();
             live.memory = c.context.memory;
             live.background = c.context.background_list();
+            live.display = live.pid.and_then(|pid| c.context.display.modes(pid));
         }
         let mut game_dir = String::new();
         if let Some((_, exe)) = processes.iter().find(|(pid, _)| Some(*pid) == live.pid) {
@@ -1782,6 +1868,7 @@ impl Meter {
             hooks_hidden: live.hooks_hidden,
             fossilize: live.fossilize,
             unsigned: live.unsigned,
+            display: live.display,
             background: live.background,
         };
         self.history.push(run.clone());
@@ -1825,6 +1912,22 @@ fn local_time() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tryby wyświetlania klatek wszystkich procesów przez 5 s (wymaga
+    /// administratora; najlepiej z grą na pełnym ekranie albo w oknie bez
+    /// ramek): `cargo test fps_display_modes_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn fps_display_modes_live() {
+        let trace = Trace::start().expect("trace");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let names = process_names();
+        let c = trace.collector.lock().unwrap();
+        for (pid, m) in c.context.display.all() {
+            eprintln!("{pid} {}: {m:?}", names.get(&pid).map(String::as_str).unwrap_or("?"));
+        }
+    }
 
     /// Lekki pomiar OSD: uruchamia się obok pełnego pomiaru i sprząta po
     /// sobie (wymaga uprawnień administratora):

@@ -73,6 +73,7 @@ mod nvdriver;
 mod oled_fix;
 mod power;
 mod power_plan;
+mod present_mode;
 mod power_tab;
 mod radeon;
 mod rebar;

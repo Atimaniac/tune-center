@@ -836,6 +836,24 @@ różnice do około 2 % mieszczą się w rozrzucie między przebiegami. Żeby
 porównanie miało sens, mierz to samo miejsce w grze przez minutę lub dłużej i
 zmieniaj jedno ustawienie naraz.
 
+Kafelek **Płynność** to średnia różnica czasu między kolejnymi klatkami (w
+ms). Pokazuje nierówne tempo klatek, którego nie widać w średnim FPS ani w
+1% low: klatki po 4 i 6 ms na zmianę dają 200 FPS, ale płynność 2 ms, a
+równe klatki po 5 ms - 0 ms. Mniej znaczy płynniej. W historii obok wartości
+jest zmiana wobec poprzedniego pomiaru tej samej gry.
+
+Wiersz **Obraz** mówi, jak klatki gry trafiały na ekran (zdarzenia Windows
+o ramkach pulpitu, Win32k i DxgKrnl): **bezpośrednio** (flip niezależny -
+bez kompozycji pulpitu, najmniejsze opóźnienie, działa G-SYNC/FreeSync),
+**pełny ekran wyłączny**, **przez kompozycję pulpitu** (Windows składa klatkę
+z resztą pulpitu - zwykle o klatkę większe opóźnienie i często bez G-SYNC)
+albo **kopia przez pulpit** (starszy model wyświetlania), z udziałem każdego
+trybu w klatkach i liczbą klatek odrzuconych bez wyświetlenia. Gdy ponad
+połowa klatek szła przez pulpit, wiersz jest wyróżniony, a podpowiedź mówi,
+co pomaga (pełny ekran albo okno bez ramek, zamknięcie nakładek rysowanych
+nad grą, „Optymalizacje dla okien” dla starszych gier DirectX 11). W historii
+ma kolumnę "Obraz".
+
 ### Przyczyny zacięć
 
 W trakcie pomiaru program zbiera też zdarzenia tła i dla każdego zacięcia
@@ -927,6 +945,11 @@ pokazują też:
   warstwie Vulkan zapisywać użycie potoków w każdej klatce
   (`STEAM_FOSSILIZE_PIPELINE_USE_DUMP_PATH` w środowisku gry), co obniża
   1% low,
+- **obce biblioteki bez podpisu** - biblioteki DLL wczytane do gry spoza
+  jej folderu i spoza Windows, które nie mają ważnego podpisu cyfrowego
+  (sprawdzanego bez łączenia z siecią, każda raz): zwykle mody, wtyczki
+  nagrywania albo programy wstrzykujące się do gier, rzadziej szkodliwe
+  oprogramowanie; podpowiedź podaje ich pełne ścieżki,
 - **w tle** - wszystkie programy z powyższej listy, które działały w trakcie
   pomiaru, nawet jeśli nie trafiły w żadne zacięcie.
 

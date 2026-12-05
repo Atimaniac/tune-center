@@ -7,7 +7,50 @@ use crate::fps::{BackgroundApp, Cause, CauseCount, Graph, LogNote, MemoryPeak, M
 use crate::hitch_apps::Hook;
 use crate::i18n::tr;
 use crate::icons::Icon;
+use crate::present_mode::{Mode, Modes};
 use crate::theme;
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Independent => tr("bezpośrednio", "directly"),
+        Mode::Legacy => tr("pełny ekran wyłączny", "exclusive full screen"),
+        Mode::Composed => tr("przez kompozycję pulpitu", "through desktop composition"),
+        Mode::Copy => tr("kopia przez pulpit", "copied through the desktop"),
+    }
+}
+
+/// Jak klatki trafiały na ekran: "bezpośrednio 97 %, przez kompozycję
+/// pulpitu 3 %, odrzucone 12". Pusty tekst - brak danych.
+fn display_text(m: &Modes) -> String {
+    let mut parts: Vec<String> = m.shares().iter().map(|(mode, pct)| format!("{} {pct:.0} %", mode_name(*mode))).collect();
+    if m.dropped > 0 {
+        parts.push(crate::trf!("odrzucone klatki: {}", "dropped frames: {}", m.dropped));
+    }
+    parts.join(", ")
+}
+
+/// Obraz szedł głównie przez pulpit (kompozycja albo kopia) - warto to poprawić.
+fn display_warn(m: &Modes) -> bool {
+    m.composed_pct() >= 50.0
+}
+
+fn display_hint(m: &Modes) -> String {
+    let mut text = vec![tr(
+        "Jak klatki gry trafiały na ekran (dane Windows o ramkach pulpitu):\n- bezpośrednio (flip niezależny): z pominięciem kompozycji pulpitu - najmniejsze opóźnienie, działa G-SYNC / FreeSync; tak powinno być w grze na pełnym ekranie i w oknie bez ramek,\n- pełny ekran wyłączny: gra sama przełącza obraz, też bez kompozycji,\n- przez kompozycję pulpitu: Windows (DWM) składa klatkę gry z resztą pulpitu - zwykle o jedną klatkę większe opóźnienie i często bez G-SYNC,\n- kopia przez pulpit: starszy model wyświetlania - klatka jest kopiowana, największe opóźnienie.\nOdrzucone klatki gra wyrenderowała, ale nie zostały pokazane (zastąpiła je nowsza klatka przed odświeżeniem ekranu) - przy wyłączonej synchronizacji to normalne.",
+        "How the game's frames reached the screen (Windows data about desktop frames):\n- directly (independent flip): bypassing desktop composition - the lowest latency, G-SYNC / FreeSync work; this is what a game in full screen or a borderless window should get,\n- exclusive full screen: the game flips the picture itself, also without composition,\n- through desktop composition: Windows (DWM) puts the game's frame together with the rest of the desktop - usually one frame more latency and often no G-SYNC,\n- copied through the desktop: an older presentation model - the frame is copied, the highest latency.\nDropped frames were rendered by the game but never shown (a newer frame replaced them before the screen refreshed) - normal with sync turned off.",
+    )
+    .to_owned()];
+    if display_warn(m) {
+        text.push(
+            tr(
+                "Większość klatek szła przez pulpit. Pomaga: pełny ekran albo okno bez ramek zamiast okna z ramką, zamknięcie nakładek rysowanych nad grą (Discord, Steam, nagrywanie, liczniki FPS), wyłączenie powiadomień i okien na wierzchu, a dla starszych gier DirectX 11 - opcja „Optymalizacje dla okien” w Ustawieniach Windows (Ekran > Grafika).",
+                "Most frames went through the desktop. What helps: full screen or a borderless window instead of a window with a frame, closing overlays drawn over the game (Discord, Steam, recording, FPS counters), turning off notifications and windows on top, and for older DirectX 11 games the \"Optimizations for windowed games\" option in Windows Settings (Display > Graphics).",
+            )
+            .to_owned(),
+        );
+    }
+    text.join("\n\n")
+}
 
 fn fps(v: f32) -> String {
     if v >= 100.0 {
@@ -493,6 +536,11 @@ impl Meter {
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
                     .on_hover_text(causes_hint(&live.causes, &live.engine));
             }
+            if let Some(m) = live.display.filter(|m| m.total() > 0) {
+                let color = if display_warn(&m) { theme::warn() } else { theme::muted() };
+                ui.label(RichText::new(crate::trf!("Obraz: {}", "Picture: {}", display_text(&m))).size(12.5).color(color))
+                    .on_hover_text(display_hint(&m));
+            }
             let extras = extras_text(&live.hooks, live.hooks_hidden, live.fossilize, &live.unsigned, &live.background);
             if !extras.is_empty() {
                 let color = if live.hooks.is_empty() && !live.fossilize && live.unsigned.is_empty() { theme::muted() } else { theme::warn() };
@@ -533,7 +581,7 @@ impl Meter {
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::Grid::new("fps_runs").striped(true).num_columns(15).spacing([18.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("fps_runs").striped(true).num_columns(16).spacing([18.0, 6.0]).show(ui, |ui| {
                 for title in [
                     tr("Data", "Date"),
                     tr("Gra", "Game"),
@@ -547,6 +595,7 @@ impl Meter {
                     tr("Płynność", "Smoothness"),
                     tr("Przyczyny zacięć", "Hitch causes"),
                     tr("Dziennik Windows", "Windows log"),
+                    tr("Obraz", "Picture"),
                     tr("Nakładki i programy w tle", "Overlays and background programs"),
                     tr("Ustawienia", "Setup"),
                     "",
@@ -622,6 +671,16 @@ impl Meter {
                         ui.label(RichText::new("-").color(theme::muted()));
                     } else {
                         ui.label(RichText::new(log_text(&r.log)).size(12.0)).on_hover_text(log_hint(&r.log));
+                    }
+                    match r.display.filter(|m| m.total() > 0) {
+                        Some(m) => {
+                            let (mode, pct) = m.shares()[0];
+                            let text = RichText::new(format!("{} {pct:.0} %", mode_name(mode))).size(12.0);
+                            ui.label(if display_warn(&m) { text.color(theme::warn()) } else { text }).on_hover_text(format!("{}\n\n{}", display_text(&m), display_hint(&m)));
+                        }
+                        None => {
+                            ui.label(RichText::new("-").color(theme::muted()));
+                        }
                     }
                     let extras = extras_text(&r.hooks, r.hooks_hidden, r.fossilize, &r.unsigned, &r.background);
                     if extras.is_empty() {
