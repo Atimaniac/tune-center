@@ -1,8 +1,10 @@
 //! OSD: informacje rysowane na ekranie gry - FPS, 1% low, zacięcia, odczyty
-//! karty graficznej i procesora, wersja DLSS gry. Nakładka to zwykłe okno
-//! Windows zawsze na wierzchu, przepuszczające kliknięcia; do gry nic nie
-//! jest wstrzykiwane. Włączanie skrótem klawiszowym działającym w całym
-//! systemie; drugi skrót przełącza wskaźnik DLSS sterownika NVIDIA.
+//! karty graficznej i procesora oraz DLSS, którego gra właśnie używa (wersja
+//! z biblioteki wczytanej przez grę, także kopii podmienionej przez
+//! sterownik, z generowaniem klatek i Ray Reconstruction). Nakładka to
+//! zwykłe okno Windows zawsze na wierzchu, przepuszczające kliknięcia; do
+//! gry nic nie jest wstrzykiwane. Włączanie skrótem klawiszowym działającym
+//! w całym systemie.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -150,10 +152,10 @@ pub struct Settings {
     /// Wysokość tekstu w pikselach.
     pub size: u8,
     pub items: Items,
-    /// Skrót: pokaż / ukryj nakładkę.
+    /// Skrót: pokaż / ukryj nakładkę. (Do 0.58 był też osobny skrót
+    /// wskaźnika DLSS sterownika; nakładka sama pokazuje teraz używany DLSS,
+    /// a zapisany skrót jest pomijany przy odczycie.)
     pub hotkey_show: Option<Hotkey>,
-    /// Skrót: wskaźnik DLSS sterownika.
-    pub hotkey_dlss: Option<Hotkey>,
 }
 
 impl Default for Settings {
@@ -165,7 +167,6 @@ impl Default for Settings {
             size: 18,
             items: Items::default(),
             hotkey_show: None,
-            hotkey_dlss: None,
         }
     }
 }
@@ -180,8 +181,9 @@ pub struct Data {
     pub gpu_temp: Option<f32>,
     pub gpu_mem_mb: Option<u32>,
     pub cpu_temp: Option<f32>,
-    /// Wersja DLSS z pliku gry.
-    pub dlss: Option<String>,
+    /// DLSS używany przez grę: wersja, generowanie klatek, Ray
+    /// Reconstruction (np. "310.4.0", "FG 310.4.0"); pusto - gra go nie używa.
+    pub dlss: Vec<String>,
 }
 
 /// Odczyty czujników przekazywane z programu.
@@ -202,7 +204,7 @@ pub struct Group {
 
 /// Grupy w kolejności jak w popularnych nakładkach: najpierw klatki, potem
 /// karta graficzna, procesor i na końcu DLSS. Brak odczytu to "--"; DLSS
-/// znika, gdy gra nie ma tej biblioteki.
+/// znika, gdy gra go nie używa.
 pub fn groups(items: &Items, d: &Data) -> Vec<Group> {
     let dash = || "--".to_owned();
     let mut out = Vec::new();
@@ -234,8 +236,8 @@ pub fn groups(items: &Items, d: &Data) -> Vec<Group> {
     if items.cpu_temp {
         add("CPU", vec![d.cpu_temp.map(|v| format!("{v:.0} °C")).unwrap_or_else(dash)]);
     }
-    if let (true, Some(v)) = (items.dlss, &d.dlss) {
-        add("DLSS", vec![v.clone()]);
+    if items.dlss {
+        add("DLSS", d.dlss.clone());
     }
     out
 }
@@ -326,26 +328,23 @@ pub enum Status {
     Taken,
 }
 
-/// Skróty: 0 - pokaż / ukryj nakładkę, 1 - wskaźnik DLSS sterownika.
-const SHOW: usize = 0;
-const DLSS: usize = 1;
+/// Numer skrótu "pokaż / ukryj" w systemie.
+const SHOW_ID: i32 = 1;
 
 /// Działająca gra.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Game {
     pids: Vec<u32>,
-    /// Wersja DLSS z biblioteki w folderze gry.
-    dlss: Option<String>,
+    /// DLSS używany przez grę (wartości grupy DLSS na nakładce).
+    dlss: Vec<String>,
 }
 
 #[derive(Default)]
 struct Shared {
-    hotkeys: [Option<Hotkey>; 2],
-    status: [Status; 2],
+    hotkey: Option<Hotkey>,
+    status: Status,
     /// Skrót "pokaż / ukryj" naciśnięty od ostatniego odczytu.
     toggled: bool,
-    /// Wynik ostatniego użycia skrótu wskaźnika DLSS.
-    last: Option<Result<bool, String>>,
     frame: Frame,
     /// Wątek szukający gry pracuje tylko przy włączonej nakładce.
     watch: bool,
@@ -354,16 +353,89 @@ struct Shared {
     thread: u32,
 }
 
-/// Przełącza wskaźnik DLSS; zwraca nowy stan.
-pub fn toggle() -> Result<bool, String> {
-    let on = !indicator::enabled(indicator::read());
-    indicator::set(on)?;
-    Ok(on)
+/// Rodzaj biblioteki DLSS wczytanej przez grę: po nazwie pliku
+/// (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`) albo - dla kopii
+/// pobranej i podmienionej przez sterownik NVIDIA (plik `.bin`) - po folderze
+/// w `NVIDIA\NGX\models` (`dlss`, `dlssg`, `dlssd`, także z końcówką
+/// `_override`).
+pub fn dlss_kind(path: &str) -> Option<upscalers::Kind> {
+    use upscalers::Kind;
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    let file = lower.rsplit('\\').next().unwrap_or(&lower);
+    if let Some(kind) = upscalers::kind(file).filter(|k| matches!(k, Kind::Dlss | Kind::DlssFg | Kind::DlssRr)) {
+        return Some(kind);
+    }
+    let rest = &lower[lower.find("\\ngx\\models\\")? + "\\ngx\\models\\".len()..];
+    let folder = rest.split('\\').next()?;
+    match folder.strip_suffix("_override").unwrap_or(folder) {
+        "dlss" => Some(Kind::Dlss),
+        "dlssg" => Some(Kind::DlssFg),
+        "dlssd" => Some(Kind::DlssRr),
+        _ => None,
+    }
 }
 
-/// Najnowsza wersja DLSS Super Resolution w folderze gry.
-fn dlss_version(dir: &std::path::Path) -> Option<String> {
-    upscalers::scan(dir).iter().filter(|l| l.kind == upscalers::Kind::Dlss).filter_map(|l| l.version).max().map(upscalers::text)
+/// Wartości grupy DLSS z bibliotek wczytanych przez grę: wersja DLSS
+/// (Super Resolution), potem "FG wersja" (generowanie klatek) i "RR wersja"
+/// (Ray Reconstruction); przy kilku plikach jednego rodzaju - najnowszy.
+/// `version` czyta wersję pliku.
+pub fn dlss_values(modules: &[String], version: &dyn Fn(&str) -> Option<[u16; 4]>) -> Vec<String> {
+    use upscalers::Kind;
+    let mut out = Vec::new();
+    for (kind, prefix) in [(Kind::Dlss, ""), (Kind::DlssFg, "FG "), (Kind::DlssRr, "RR ")] {
+        let files: Vec<&String> = modules.iter().filter(|m| dlss_kind(m) == Some(kind)).collect();
+        if files.is_empty() {
+            continue;
+        }
+        let text = match files.iter().filter_map(|m| version(m)).max() {
+            Some(v) => upscalers::text(v),
+            None => tr("jest", "on").to_owned(),
+        };
+        out.push(format!("{prefix}{text}"));
+    }
+    out
+}
+
+/// Najnowsza wersja DLSS Super Resolution w folderze gry - gdy gra nie
+/// pozwala odczytać listy wczytanych bibliotek (anty-cheat).
+fn dlss_in_folder(dir: &std::path::Path) -> Vec<String> {
+    upscalers::scan(dir)
+        .iter()
+        .filter(|l| l.kind == upscalers::Kind::Dlss)
+        .filter_map(|l| l.version)
+        .max()
+        .map(upscalers::text)
+        .into_iter()
+        .collect()
+}
+
+/// DLSS używany przez procesy gry: z bibliotek wczytanych do nich (wersje
+/// plików zapamiętane w `versions`), a gdy listy nie da się odczytać - z
+/// folderu gry (`folder`, liczone raz).
+fn dlss_now(
+    pids: &[u32],
+    dir: &std::path::Path,
+    versions: &mut std::collections::HashMap<String, Option<[u16; 4]>>,
+    folder: &mut Option<Vec<String>>,
+) -> Vec<String> {
+    let mut modules = Vec::new();
+    let mut readable = false;
+    for pid in pids {
+        if let Some(list) = crate::hitch_apps::sys::modules(*pid) {
+            readable = true;
+            modules.extend(list.into_iter().filter(|m| dlss_kind(m).is_some()));
+        }
+    }
+    if !readable {
+        return folder.get_or_insert_with(|| dlss_in_folder(dir)).clone();
+    }
+    for m in &modules {
+        if !versions.contains_key(m) {
+            let v = upscalers::file_version(std::path::Path::new(m));
+            versions.insert(m.clone(), v);
+        }
+    }
+    dlss_values(&modules, &|m| versions.get(m).copied().flatten())
 }
 
 /// Wątek szukający działającej gry: co 3 s porównuje procesy z folderami
@@ -372,7 +444,11 @@ fn watch(shared: &Mutex<Shared>) {
     // Lista gier: foldery z końcowym "\" małymi literami; odnawiana co 10
     // minut, żeby świeżo zainstalowana gra też była rozpoznana.
     let mut games: Option<(Instant, Vec<(String, std::path::PathBuf)>)> = None;
-    let mut seen: Option<(String, Option<String>)> = None;
+    // Wykryta gra (klucz folderu), wersje jej bibliotek DLSS i - gdy gra
+    // ukrywa listę bibliotek - wersja DLSS z jej folderu.
+    let mut seen: Option<String> = None;
+    let mut versions = std::collections::HashMap::new();
+    let mut folder: Option<Vec<String>> = None;
     let mut was_on = false;
     loop {
         // Włączenie nakładki (np. skrótem) zauważane w pół sekundy.
@@ -408,15 +484,19 @@ fn watch(shared: &Mutex<Shared>) {
         }
         let game = found.map(|(i, pids)| {
             let (key, dir) = &list[i];
-            // Folder gry przeglądany raz, przy jej wykryciu.
-            if seen.as_ref().map(|s| &s.0) != Some(key) {
-                seen = Some((key.clone(), dlss_version(dir)));
+            if seen.as_ref() != Some(key) {
+                seen = Some(key.clone());
+                versions.clear();
+                folder = None;
             }
-            Game { pids, dlss: seen.as_ref().and_then(|s| s.1.clone()) }
+            // DLSS sprawdzany przy każdym obiegu: gra wczytuje go dopiero
+            // po włączeniu w ustawieniach.
+            let dlss = dlss_now(&pids, dir, &mut versions, &mut folder);
+            Game { pids, dlss }
         });
         if game.is_none() {
-            // Po zamknięciu gry jej folder zostanie przejrzany od nowa
-            // (wersja DLSS mogła się zmienić po podmianie biblioteki).
+            // Po zamknięciu gry wszystko jest czytane od nowa (biblioteka
+            // DLSS mogła zostać podmieniona).
             seen = None;
         }
         if let Ok(mut s) = shared.lock() {
@@ -429,7 +509,7 @@ fn watch(shared: &Mutex<Shared>) {
 pub struct Osd {
     shared: Arc<Mutex<Shared>>,
     /// Skrót, który właśnie jest wybierany (czekamy na naciśnięcie klawisza).
-    capturing: Option<usize>,
+    capturing: bool,
     note: Option<String>,
     /// Własny lekki pomiar klatek (same klatki, bez historii), używany, gdy
     /// nie działa pomiar ze strony FPS.
@@ -459,7 +539,7 @@ fn sample() -> Data {
         gpu_temp: Some(64.0),
         gpu_mem_mb: Some(7372),
         cpu_temp: Some(71.0),
-        dlss: Some("310.4.0".to_owned()),
+        dlss: vec!["310.4.0".to_owned(), "FG 310.4.0".to_owned()],
     }
 }
 
@@ -469,7 +549,7 @@ impl Osd {
         let disabled = settings.is_none();
         let mut initial = Shared::default();
         if let Some(s) = settings {
-            initial.hotkeys = [s.hotkey_show.filter(Hotkey::usable), s.hotkey_dlss.filter(Hotkey::usable)];
+            initial.hotkey = s.hotkey_show.filter(Hotkey::usable);
             initial.watch = s.enabled;
         }
         let shared = Arc::new(Mutex::new(initial));
@@ -477,7 +557,7 @@ impl Osd {
         crate::spawn("osd-window", move || sys::run(&window, &repaint));
         let watcher = shared.clone();
         crate::spawn("osd-games", move || watch(&watcher));
-        Self { shared, capturing: None, note: None, trace: None, trace_retry: None, ticked: None, ui_seen: None, indicator: None, dirty: false, preview: None, disabled }
+        Self { shared, capturing: false, note: None, trace: None, trace_retry: None, ticked: None, ui_seen: None, indicator: None, dirty: false, preview: None, disabled }
     }
 
     /// Wołane z pętli programu (także przy oknie w zasobniku): odświeża
@@ -502,8 +582,8 @@ impl Osd {
         let game = self.shared.lock().ok().and_then(|sh| sh.game.clone()).filter(|_| s.enabled);
         let wants_frames = s.items.fps || s.items.low || s.items.hitches;
         // Porzucone wybieranie skrótu (strona OSD zamknięta): skróty wracają.
-        if self.capturing.is_some() && self.ui_seen.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
-            self.capturing = None;
+        if self.capturing && self.ui_seen.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.capturing = false;
         }
         // Klatki: z pomiaru strony FPS, gdy działa; inaczej własny lekki
         // pomiar samych klatek, tylko na czas gry.
@@ -555,20 +635,20 @@ impl Osd {
             if !s.enabled {
                 sh.game = None;
             }
-            if self.capturing.is_none() {
-                sh.hotkeys = [s.hotkey_show, s.hotkey_dlss];
+            if !self.capturing {
+                sh.hotkey = s.hotkey_show;
             }
         }
         toggled
     }
 
     /// Wiersz skrótu; `true`, gdy skrót się zmienił.
-    fn hotkey_row(&mut self, ui: &mut egui::Ui, which: usize, label: &str, hotkey: &mut Option<Hotkey>) -> bool {
+    fn hotkey_row(&mut self, ui: &mut egui::Ui, label: &str, hotkey: &mut Option<Hotkey>) -> bool {
         let mut changed = false;
-        let status = self.shared.lock().map(|s| s.status[which]).unwrap_or_default();
+        let status = self.shared.lock().map(|s| s.status).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(label);
-            if self.capturing == Some(which) {
+            if self.capturing {
                 ui.label(RichText::new(tr("naciśnij klawisze... (Esc anuluje)", "press the keys... (Esc cancels)")).color(accent()));
                 let pressed = ui.input(|i| {
                     i.events.iter().find_map(|e| match e {
@@ -578,12 +658,12 @@ impl Osd {
                 });
                 if let Some((key, m)) = pressed {
                     if key == egui::Key::Escape {
-                        self.capturing = None;
+                        self.capturing = false;
                     } else if let Some(vk) = vk_of(key) {
                         let new = Hotkey { ctrl: m.ctrl, alt: m.alt, shift: m.shift, vk };
                         if new.usable() {
                             *hotkey = Some(new);
-                            self.capturing = None;
+                            self.capturing = false;
                             self.note = None;
                             changed = true;
                         } else {
@@ -603,12 +683,12 @@ impl Osd {
                     None => ui.label(RichText::new(tr("brak", "none")).color(muted())),
                 };
                 if ui.button(tr("Ustaw...", "Set...")).clicked() {
-                    self.capturing = Some(which);
+                    self.capturing = true;
                     self.note = None;
                     // Skróty zwolnione na czas wybierania, żeby dało się
                     // wybrać ten sam ponownie.
                     if let Ok(mut s) = self.shared.lock() {
-                        s.hotkeys = [None, None];
+                        s.hotkey = None;
                     }
                 }
                 if hotkey.is_some() && ui.button(tr("Usuń", "Remove")).clicked() {
@@ -641,7 +721,7 @@ impl Osd {
         if s.enabled && !elevated {
             ui.label(RichText::new(tr("Bez uprawnień administratora nakładka pokaże tylko odczyty czujników.", "Without administrator rights the overlay shows sensor readings only.")).color(warn()));
         }
-        let mut changed = self.hotkey_row(ui, SHOW, tr("Skrót pokaż / ukryj:", "Show / hide shortcut:"), &mut s.hotkey_show);
+        let changed = self.hotkey_row(ui, tr("Skrót pokaż / ukryj:", "Show / hide shortcut:"), &mut s.hotkey_show);
 
         ui.add_space(8.0);
         ui.label(RichText::new(tr("Układ", "Layout")).strong().color(accent()));
@@ -691,8 +771,8 @@ impl Osd {
             ui.checkbox(&mut s.items.gpu_temp, tr("Temperatura GPU", "GPU temperature"));
             ui.checkbox(&mut s.items.cpu_temp, tr("Temperatura CPU", "CPU temperature"));
             ui.checkbox(&mut s.items.dlss, "DLSS").on_hover_text(tr(
-                "Wersja DLSS z pliku w folderze gry. Przy nadpisaniu DLSS w sterowniku gra może używać nowszej - faktyczną pokazuje wskaźnik DLSS sterownika (niżej).",
-                "The DLSS version from the file in the game folder. With a driver DLSS override the game may use a newer one - the driver's DLSS indicator (below) shows the real one.",
+                "Pokazuje się sam, gdy gra używa DLSS - bez żadnego skrótu: wersja z biblioteki, którą gra faktycznie wczytała (także nowszej, podmienionej przez sterownik NVIDIA), a obok FG (generowanie klatek) i RR (Ray Reconstruction), gdy są włączone. Gra wczytuje DLSS po włączeniu go w swoich ustawieniach. Gry z anti-cheatem ukrywają listę bibliotek - wtedy to wersja z pliku w folderze gry.",
+                "Appears by itself when the game uses DLSS - no shortcut needed: the version of the library the game actually loaded (also a newer one swapped in by the NVIDIA driver), plus FG (frame generation) and RR (Ray Reconstruction) when they are on. A game loads DLSS once it is turned on in its settings. Games with anti-cheat hide their library list - then it is the version of the file in the game folder.",
             ));
         });
 
@@ -739,8 +819,8 @@ impl Osd {
         } else {
             ui.label(
                 RichText::new(tr(
-                    "Sterownik sam rysuje w rogu ekranu gry faktycznie działającą wersję DLSS, ustawienie wstępne i rozdzielczość renderowania. Gra może odczytywać to ustawienie tylko przy uruchomieniu - wtedy zmiana jest widoczna po ponownym uruchomieniu gry. Zmiana wymaga uprawnień administratora.",
-                    "The driver itself draws the DLSS version really in use, the preset and the render resolution in the corner of the game screen. A game may read this setting only at start - then a change shows after the game is restarted. Changing it needs administrator rights.",
+                    "Wersję DLSS używaną przez grę pokazuje już samo OSD. Wskaźnik sterownika dodaje ustawienie wstępne i rozdzielczość renderowania - rysuje go sterownik w rogu ekranu gry. Gra może odczytywać to ustawienie tylko przy uruchomieniu - wtedy zmiana jest widoczna po ponownym uruchomieniu gry. Zmiana wymaga uprawnień administratora.",
+                    "The OSD itself already shows the DLSS version the game uses. The driver's indicator adds the preset and the render resolution - the driver draws it in the corner of the game screen. A game may read this setting only at start - then a change shows after the game is restarted. Changing it needs administrator rights.",
                 ))
                 .small()
                 .color(muted()),
@@ -755,17 +835,6 @@ impl Osd {
             if ui.add_enabled(!self.disabled, egui::Checkbox::new(&mut on, tr("Wskaźnik DLSS włączony", "DLSS indicator on"))).changed() {
                 self.note = indicator::set(on).err();
                 self.indicator = None;
-            }
-            changed |= self.hotkey_row(ui, DLSS, tr("Skrót wskaźnika DLSS:", "DLSS indicator shortcut:"), &mut s.hotkey_dlss);
-            match self.shared.lock().ok().and_then(|sh| sh.last.clone()) {
-                Some(Ok(on)) => {
-                    let text = if on { tr("Skrót: wskaźnik włączony.", "Shortcut: indicator on.") } else { tr("Skrót: wskaźnik wyłączony.", "Shortcut: indicator off.") };
-                    ui.label(RichText::new(text).small().color(muted()));
-                }
-                Some(Err(e)) => {
-                    ui.label(RichText::new(e).color(warn()));
-                }
-                None => {}
             }
         }
         if let Some(n) = &self.note {
@@ -1025,8 +1094,8 @@ mod sys {
     /// Pętla wątku OSD: skróty klawiszowe i okno nakładki. Zmianę skrótu lub
     /// treści zauważa najpóźniej po ćwierć sekundy.
     pub fn run(shared: &Mutex<Shared>, repaint: &dyn Fn()) {
-        let mut current: [Option<Hotkey>; 2] = [None, None];
-        let mut registered = [false, false];
+        let mut current: Option<Hotkey> = None;
+        let mut registered = false;
         // SAFETY: funkcja bez argumentów; okno należy do tego wątku.
         let window = unsafe {
             if let Ok(mut s) = shared.lock() {
@@ -1037,21 +1106,18 @@ mod sys {
         let mut visible = false;
         let mut drawn = Frame::default();
         loop {
-            let (want, frame) = shared.lock().map(|s| (s.hotkeys, s.frame.clone())).unwrap_or_default();
-            for id in 0..2 {
-                if want[id] == current[id] {
-                    continue;
-                }
-                // SAFETY: skróty należą do tego wątku (hwnd = 0).
+            let (want, frame) = shared.lock().map(|s| (s.hotkey, s.frame.clone())).unwrap_or_default();
+            if want != current {
+                // SAFETY: skrót należy do tego wątku (hwnd = 0).
                 unsafe {
-                    if registered[id] {
-                        UnregisterHotKey(0, id as i32 + 1);
+                    if registered {
+                        UnregisterHotKey(0, super::SHOW_ID);
                     }
-                    registered[id] = want[id].map(|h| RegisterHotKey(0, id as i32 + 1, h.modifiers(), h.vk) != 0).unwrap_or(false);
+                    registered = want.map(|h| RegisterHotKey(0, super::SHOW_ID, h.modifiers(), h.vk) != 0).unwrap_or(false);
                 }
-                current[id] = want[id];
+                current = want;
                 if let Ok(mut s) = shared.lock() {
-                    s.status[id] = match (want[id], registered[id]) {
+                    s.status = match (want, registered) {
                         (None, _) => Status::Off,
                         (Some(_), true) => Status::Active,
                         (Some(_), false) => Status::Taken,
@@ -1089,14 +1155,9 @@ mod sys {
                 let mut msg: Msg = std::mem::zeroed();
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                     if msg.message == WM_HOTKEY && msg.hwnd == 0 {
-                        if msg.wparam == super::SHOW + 1 {
+                        if msg.wparam == super::SHOW_ID as usize {
                             if let Ok(mut s) = shared.lock() {
                                 s.toggled = true;
-                            }
-                        } else {
-                            let result = super::toggle();
-                            if let Ok(mut s) = shared.lock() {
-                                s.last = Some(result);
                             }
                         }
                         repaint();
@@ -1167,6 +1228,73 @@ mod tests {
         assert_eq!(s.hotkey_show, Some(Hotkey { vk: 0x79, ..Default::default() }));
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
+        // Skrót wskaźnika DLSS z 0.58 i wcześniejszych jest pomijany.
+        let old: Settings =
+            serde_json::from_str(r#"{"enabled":true,"hotkey_show":{"vk":113},"hotkey_dlss":{"vk":113}}"#).unwrap();
+        assert_eq!(old.hotkey_show, Some(Hotkey { vk: 113, ..Default::default() }));
+        assert!(!serde_json::to_string(&old).unwrap().contains("hotkey_dlss"));
+    }
+
+    #[test]
+    fn dlss_in_use() {
+        use upscalers::Kind;
+        assert_eq!(dlss_kind(r"D:\Games\X\nvngx_dlss.dll"), Some(Kind::Dlss));
+        assert_eq!(dlss_kind(r"D:\Games\X\NVNGX_DLSSG.DLL"), Some(Kind::DlssFg));
+        assert_eq!(dlss_kind(r"D:\Games\X\nvngx_dlssd.dll"), Some(Kind::DlssRr));
+        // Kopie pobrane przez sterownik (podmiana DLSS w aplikacji NVIDIA).
+        let driver = r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\20316673\files\160_E658700.bin";
+        assert_eq!(dlss_kind(driver), Some(Kind::Dlss));
+        assert_eq!(dlss_kind(r"C:\ProgramData\NVIDIA\NGX\models\dlssg\versions\1\files\a.bin"), Some(Kind::DlssFg));
+        assert_eq!(dlss_kind(r"C:\ProgramData\NVIDIA\NGX\models\dlss_override\versions\1\files\a.bin"), Some(Kind::Dlss));
+        assert_eq!(dlss_kind(r"C:\ProgramData\NVIDIA\NGX\models\sl_deepdvc_0\versions\1\files\a.bin"), None);
+        assert_eq!(dlss_kind(r"C:\Windows\System32\nvngx.dll"), None);
+        assert_eq!(dlss_kind(r"D:\Games\X\libxess.dll"), None);
+
+        let modules: Vec<String> = [
+            r"D:\Games\X\game.exe",
+            r"D:\Games\X\nvngx_dlss.dll",
+            driver,
+            r"D:\Games\X\nvngx_dlssg.dll",
+            r"D:\Games\X\nvngx_dlssd.dll",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Dwie biblioteki DLSS (gry i sterownika): pokazywana nowsza; RR bez wersji.
+        let version = |m: &str| -> Option<[u16; 4]> {
+            if m.ends_with("nvngx_dlss.dll") {
+                Some([3, 7, 10, 0])
+            } else if m.ends_with(".bin") {
+                Some([310, 4, 0, 0])
+            } else if m.ends_with("nvngx_dlssg.dll") {
+                Some([310, 2, 1, 0])
+            } else {
+                None
+            }
+        };
+        let values = dlss_values(&modules, &version);
+        assert_eq!(values[..2], ["310.4.0", "FG 310.2.1"]);
+        // Bez wersji w pliku: "RR jest" / "RR on" (zależnie od języka).
+        assert!(values.len() == 3 && values[2].starts_with("RR "));
+        // Gra bez wczytanego DLSS - pusto, więc nakładka nie ma wiersza DLSS.
+        assert!(dlss_values(&modules[..1], &version).is_empty());
+    }
+
+    /// DLSS używany przez działające gry z listy zainstalowanych (tylko
+    /// odczyt listy bibliotek): `cargo test osd_dlss_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn osd_dlss_live() {
+        let games = crate::shaders::games::find_all();
+        for (pid, path) in crate::game_watch::process_list() {
+            let lower = path.to_lowercase();
+            let Some(g) = games.iter().find(|g| lower.starts_with(&g.dir.to_string_lossy().to_lowercase())) else { continue };
+            let mut versions = std::collections::HashMap::new();
+            let mut folder = None;
+            let values = dlss_now(&[pid], &g.dir, &mut versions, &mut folder);
+            eprintln!("{pid} {path}: modules readable: {}, DLSS {values:?}", folder.is_none());
+        }
     }
 
     fn data() -> Data {
@@ -1178,7 +1306,7 @@ mod tests {
             gpu_temp: Some(64.2),
             gpu_mem_mb: Some(7372),
             cpu_temp: Some(71.0),
-            dlss: Some("310.4.0".into()),
+            dlss: vec!["310.4.0".into(), "FG 310.4.0".into()],
         }
     }
 
@@ -1191,7 +1319,7 @@ mod tests {
         assert_eq!(flat[2].1, "3");
         assert_eq!(flat[3], ("GPU".into(), "97 %|64 °C|7.2 GB".into()));
         assert_eq!(flat[4], ("CPU".into(), "71 °C".into()));
-        assert_eq!(flat[5], ("DLSS".into(), "310.4.0".into()));
+        assert_eq!(flat[5], ("DLSS".into(), "310.4.0|FG 310.4.0".into()));
     }
 
     #[test]
@@ -1312,10 +1440,8 @@ mod tests {
         assert!(unsafe { IsWindowVisible(FindWindowW(class.as_ptr(), std::ptr::null())) } == 0, "not hidden");
     }
 
-    /// Rejestracja skrótów w systemie i reakcja wątku na ich komunikaty, bez
-    /// wysyłania klawiszy i bez pokazywania okna. Bez uprawnień
-    /// administratora przełączenie wskaźnika kończy się błędem zapisu; z nimi
-    /// wskaźnik wraca do stanu sprzed testu:
+    /// Rejestracja skrótu w systemie i reakcja wątku na jego komunikat, bez
+    /// wysyłania klawiszy i bez pokazywania okna:
     /// `cargo test osd_hotkey_live -- --ignored --nocapture`.
     #[cfg(windows)]
     #[test]
@@ -1331,26 +1457,15 @@ mod tests {
             false
         };
         let show = Hotkey { ctrl: true, alt: true, shift: true, vk: 0x86 };
-        let dlss = Hotkey { ctrl: true, alt: true, shift: true, vk: 0x87 };
-        let settings = Settings { hotkey_show: Some(show), hotkey_dlss: Some(dlss), ..Default::default() };
+        let settings = Settings { hotkey_show: Some(show), ..Default::default() };
         let first = Osd::start(Some(settings), || {});
-        assert!(wait(&first, &|s| s.status == [Status::Active, Status::Active]), "not registered");
-        // Te same skróty drugi raz: system odmawia.
+        assert!(wait(&first, &|s| s.status == Status::Active), "not registered");
+        // Ten sam skrót drugi raz: system odmawia.
         let second = Osd::start(Some(settings), || {});
-        assert!(wait(&second, &|s| s.status == [Status::Taken, Status::Taken]), "second registration");
+        assert!(wait(&second, &|s| s.status == Status::Taken), "second registration");
 
         let thread = first.shared.lock().unwrap().thread;
-        assert!(unsafe { sys::PostThreadMessageW(thread, sys::WM_HOTKEY, SHOW + 1, 0) } != 0);
+        assert!(unsafe { sys::PostThreadMessageW(thread, sys::WM_HOTKEY, SHOW_ID as usize, 0) } != 0);
         assert!(wait(&first, &|s| s.toggled), "show shortcut");
-
-        let before = indicator::read();
-        assert!(unsafe { sys::PostThreadMessageW(thread, sys::WM_HOTKEY, DLSS + 1, 0) } != 0);
-        assert!(wait(&first, &|s| s.last.is_some()), "no reaction");
-        let last = first.shared.lock().unwrap().last.clone();
-        eprintln!("indicator before: {before:?}, shortcut result: {last:?}");
-        if last == Some(Ok(!indicator::enabled(before))) {
-            assert_eq!(toggle(), Ok(indicator::enabled(before)));
-        }
-        eprintln!("indicator after: {:?}", indicator::read());
     }
 }

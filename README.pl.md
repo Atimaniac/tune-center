@@ -32,7 +32,7 @@ przełącza się przyciskami w nagłówku, obok logo:
   1% low, wykresem czasu klatek i przyczynami zacięć, Fast Load (gry w
   pamięci RAM, gotowość do DirectStorage), plan zasilania przełączany dla
   gier oraz OSD - własna nakładka w grze (FPS, 1% low, zacięcia, odczyty
-  karty i procesora, wersja DLSS) włączana skrótem klawiszowym, bez
+  karty i procesora, używany DLSS) włączana skrótem klawiszowym, bez
   wstrzykiwania czegokolwiek do gry.
 - **RGB** - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart
   NVIDIA i (nietestowane) ASUS Aura, Gigabyte RGB Fusion 2, Corsair i MSI
@@ -1026,21 +1026,27 @@ pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
 
 - **Odczyty** (każdy można wyłączyć): FPS, 1% low (z ostatnich kilku minut
   gry), liczba zacięć od uruchomienia gry, użycie rdzenia GPU, temperatura
-  GPU, zajęta pamięć GPU, temperatura CPU i wersja DLSS z pliku gry. FPS,
+  GPU, zajęta pamięć GPU, temperatura CPU i DLSS, gdy gra go używa. FPS,
   1% low i zacięcia pochodzą z tego samego pomiaru co strona FPS (wymaga
   uprawnień administratora); pomiar uruchomiony przez nakładkę nie trafia do
   historii.
+- **DLSS** pokazuje się sam, bez żadnego skrótu, gdy gra wczytała
+  bibliotekę DLSS (czyli po włączeniu DLSS w jej ustawieniach): wersja
+  biblioteki faktycznie wczytanej przez grę - także nowszej kopii, którą
+  podmienia sterownik NVIDIA (pliki w `NVIDIA\NGX\models`) - a obok FG
+  (generowanie klatek) i RR (Ray Reconstruction), gdy są włączone. Gry
+  z anti-cheatem ukrywają listę bibliotek - wtedy pokazywana jest wersja
+  z pliku w folderze gry.
 - **Układ**: kolumna (wiersze w rogu ekranu) albo pasek (jeden wiersz przy
   krawędzi), cztery rogi ekranu, wielkość tekstu 12-36 px. Strona pokazuje
   podgląd, a przycisk "Pokaż próbkę na ekranie" wyświetla nakładkę z
   przykładowymi danymi na 5 sekund.
-- **Skróty klawiszowe** działające w całym systemie, także w grze i przy oknie
-  programu w zasobniku: pokaż / ukryj nakładkę oraz wskaźnik DLSS sterownika
-  NVIDIA. Litera lub cyfra wymaga Ctrl albo Alt; bez modyfikatora można użyć
+- **Skrót klawiszowy** działający w całym systemie, także w grze i przy oknie
+  programu w zasobniku: pokaż / ukryj nakładkę. Litera lub cyfra wymaga Ctrl albo Alt; bez modyfikatora można użyć
   F1-F12, Insert, Delete, Home, End, Page Up, Page Down. Gdy skrót zajął inny
   program, strona to pokazuje.
-- **Wskaźnik DLSS sterownika** (wersja faktycznie działającego DLSS, preset,
-  rozdzielczość renderowania) rysuje sam sterownik. Zmiana wymaga uprawnień
+- **Wskaźnik DLSS sterownika** (włączany polem wyboru na stronie OSD; dodaje
+  ustawienie wstępne i rozdzielczość renderowania) rysuje sam sterownik. Zmiana wymaga uprawnień
   administratora; gra może odczytywać to ustawienie tylko przy uruchomieniu -
   wtedy zmiana jest widoczna po ponownym uruchomieniu gry.
 

@@ -89,6 +89,12 @@ pub struct Row {
     pub anticheat: Option<String>,
 }
 
+/// Wersja z zasobów pliku (także pliku `.bin` - kopii DLSS pobranej przez
+/// sterownik NVIDIA); `None`, gdy plik jej nie podaje.
+pub fn file_version(path: &Path) -> Option<[u16; 4]> {
+    sys::version(path)
+}
+
 /// Wersja jako tekst: co najmniej trzy człony, czwarty tylko gdy niezerowy.
 pub fn text(v: [u16; 4]) -> String {
     if v[3] == 0 {
