@@ -1925,7 +1925,8 @@ mod tests {
         let names = process_names();
         let c = trace.collector.lock().unwrap();
         for (pid, m) in c.context.display.all() {
-            eprintln!("{pid} {}: {m:?}", names.get(&pid).map(String::as_str).unwrap_or("?"));
+            let frames = c.counts().iter().find(|(p, _)| *p == pid).map_or(0, |(_, n)| *n);
+            eprintln!("{pid} {}: {frames} frames, {m:?}", names.get(&pid).map(String::as_str).unwrap_or("?"));
         }
     }
 
