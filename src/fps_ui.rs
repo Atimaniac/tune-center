@@ -17,6 +17,19 @@ fn fps(v: f32) -> String {
     }
 }
 
+/// Płynność: "0,42 ms".
+fn jitter_text(ms: f32) -> String {
+    format!("{ms:.2} ms")
+}
+
+/// Opis miary płynności.
+fn jitter_hint() -> &'static str {
+    tr(
+        "Średnia różnica czasu między kolejnymi klatkami. Im mniej, tym równiejsze tempo klatek i płynniejszy obraz - nawet przy tym samym średnim FPS i 1% low. Na przykład klatki po 4 i 6 ms na zmianę dają 200 FPS, ale płynność 2 ms; równe klatki po 5 ms - 0 ms. W historii w nawiasie zmiana wobec poprzedniego pomiaru tej gry (ujemna = płynniej).",
+        "The average difference in time between consecutive frames. The lower, the more even the frame pacing and the smoother the picture - even at the same average FPS and 1% low. For example, frames alternating 4 and 6 ms give 200 FPS but 2 ms here; even 5 ms frames give 0 ms. In the history, the change against the previous run of the same game is in brackets (negative = smoother).",
+    )
+}
+
 fn duration(secs: f32) -> String {
     let s = secs as u64;
     if s >= 3600 {
@@ -238,7 +251,7 @@ fn background_hint(apps: &[BackgroundApp]) -> String {
 }
 
 /// Wiersz o tym, co wczytała gra i co działało w tle (pusty tekst - nic).
-fn extras_text(hooks: &[Hook], hidden: bool, fossilize: bool, background: &[BackgroundApp]) -> String {
+fn extras_text(hooks: &[Hook], hidden: bool, fossilize: bool, unsigned: &[String], background: &[BackgroundApp]) -> String {
     let mut parts = Vec::new();
     if !hooks.is_empty() {
         parts.push(crate::trf!("nakładki w grze: {}", "overlays in the game: {}", hooks_text(hooks)));
@@ -248,13 +261,17 @@ fn extras_text(hooks: &[Hook], hidden: bool, fossilize: bool, background: &[Back
     if fossilize {
         parts.push(tr("Steam Fossilize w każdej klatce", "Steam Fossilize in every frame").to_owned());
     }
+    if !unsigned.is_empty() {
+        let names: Vec<&str> = unsigned.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or(p)).collect();
+        parts.push(crate::trf!("obce biblioteki bez podpisu: {}", "unsigned foreign libraries: {}", names.join(", ")));
+    }
     if !background.is_empty() {
         parts.push(crate::trf!("w tle: {}", "in the background: {}", background_text(background)));
     }
     parts.join("  ·  ")
 }
 
-fn extras_hint(hooks: &[Hook], hidden: bool, fossilize: bool, background: &[BackgroundApp]) -> String {
+fn extras_hint(hooks: &[Hook], hidden: bool, fossilize: bool, unsigned: &[String], background: &[BackgroundApp]) -> String {
     let mut text = Vec::new();
     if !hooks.is_empty() || fossilize {
         text.push(hooks_hint(hooks, fossilize));
@@ -267,6 +284,17 @@ fn extras_hint(hooks: &[Hook], hidden: bool, fossilize: bool, background: &[Back
             )
             .to_owned(),
         );
+    }
+    if !unsigned.is_empty() {
+        let mut lines = unsigned.to_vec();
+        lines.push(
+            tr(
+                "Te biblioteki wczytały się do gry spoza jej folderu i spoza Windows, a nie mają ważnego podpisu cyfrowego - nie wiadomo, kto je wydał. Zwykle to mody, wtyczki nagrywania albo programy wstrzykujące się do gier; rzadziej szkodliwe oprogramowanie. Sprawdź folder każdej z nich: jeśli nie wiesz, skąd jest, zamknij program, do którego należy, albo przeskanuj ją antywirusem.",
+                "These libraries were loaded into the game from outside its folder and outside Windows, and they have no valid digital signature - it is unknown who published them. Usually they are mods, recording plug-ins or programs that inject into games; less often malware. Check each one's folder: if you don't know where it comes from, close the program it belongs to or scan it with an antivirus.",
+            )
+            .to_owned(),
+        );
+        text.push(lines.join("\n"));
     }
     if !background.is_empty() {
         text.push(background_hint(background));
@@ -457,6 +485,7 @@ impl Meter {
                         "Frames at least 3 times longer than the game's typical frame (and by at least 8 ms), and always those from 50 ms. At 280 fps that is about 12 ms, at 144 about 21 ms. Runs saved before this change counted only frames from 50 ms.",
                     ),
                 );
+                tile(ui, tr("Płynność", "Smoothness"), jitter_text(s.jitter_ms), theme::text(), jitter_hint());
                 tile(ui, tr("Czas", "Time"), duration(live.secs), theme::text(), tr("Czas od kliknięcia Start.", "Time since Start was clicked."));
             });
             if !live.causes.is_empty() {
@@ -464,11 +493,11 @@ impl Meter {
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
                     .on_hover_text(causes_hint(&live.causes, &live.engine));
             }
-            let extras = extras_text(&live.hooks, live.hooks_hidden, live.fossilize, &live.background);
+            let extras = extras_text(&live.hooks, live.hooks_hidden, live.fossilize, &live.unsigned, &live.background);
             if !extras.is_empty() {
-                let color = if live.hooks.is_empty() && !live.fossilize { theme::muted() } else { theme::warn() };
+                let color = if live.hooks.is_empty() && !live.fossilize && live.unsigned.is_empty() { theme::muted() } else { theme::warn() };
                 ui.label(RichText::new(extras).size(12.5).color(color))
-                    .on_hover_text(extras_hint(&live.hooks, live.hooks_hidden, live.fossilize, &live.background));
+                    .on_hover_text(extras_hint(&live.hooks, live.hooks_hidden, live.fossilize, &live.unsigned, &live.background));
             }
             if !live.log.is_empty() {
                 ui.label(RichText::new(crate::trf!("Dziennik Windows: {}", "Windows log: {}", log_text(&live.log))).color(theme::warn()))
@@ -504,7 +533,7 @@ impl Meter {
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::Grid::new("fps_runs").striped(true).num_columns(14).spacing([18.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("fps_runs").striped(true).num_columns(15).spacing([18.0, 6.0]).show(ui, |ui| {
                 for title in [
                     tr("Data", "Date"),
                     tr("Gra", "Game"),
@@ -515,6 +544,7 @@ impl Meter {
                     "0.1% low",
                     "Min",
                     tr("Zacięcia", "Hitches"),
+                    tr("Płynność", "Smoothness"),
                     tr("Przyczyny zacięć", "Hitch causes"),
                     tr("Dziennik Windows", "Windows log"),
                     tr("Nakładki i programy w tle", "Overlays and background programs"),
@@ -561,6 +591,28 @@ impl Meter {
                     ui.label(fps(r.stats.low01));
                     ui.label(fps(r.stats.min));
                     ui.label(r.stats.hitches.to_string());
+                    // Płynność i jej zmiana wobec poprzedniego pomiaru tej gry
+                    // (mniej = lepiej); pomiary sprzed tej miary mają 0.
+                    if r.stats.jitter_ms > 0.0 {
+                        let before = previous(runs, i).map(|p| p.stats.jitter_ms).filter(|j| *j > 0.0);
+                        let (text, color) = match before {
+                            Some(b) => {
+                                let pct = (r.stats.jitter_ms / b - 1.0) * 100.0;
+                                let color = if pct <= -5.0 {
+                                    theme::ok()
+                                } else if pct >= 5.0 {
+                                    theme::warn()
+                                } else {
+                                    theme::text()
+                                };
+                                (format!("{} ({pct:+.0} %)", jitter_text(r.stats.jitter_ms)), color)
+                            }
+                            None => (jitter_text(r.stats.jitter_ms), theme::text()),
+                        };
+                        ui.label(RichText::new(text).color(color)).on_hover_text(jitter_hint());
+                    } else {
+                        ui.label(RichText::new("-").color(theme::muted()));
+                    }
                     if r.causes.is_empty() {
                         ui.label(RichText::new("-").color(theme::muted()));
                     } else {
@@ -571,12 +623,12 @@ impl Meter {
                     } else {
                         ui.label(RichText::new(log_text(&r.log)).size(12.0)).on_hover_text(log_hint(&r.log));
                     }
-                    let extras = extras_text(&r.hooks, r.hooks_hidden, r.fossilize, &r.background);
+                    let extras = extras_text(&r.hooks, r.hooks_hidden, r.fossilize, &r.unsigned, &r.background);
                     if extras.is_empty() {
                         ui.label(RichText::new("-").color(theme::muted()));
                     } else {
                         ui.label(RichText::new(extras).size(12.0))
-                            .on_hover_text(extras_hint(&r.hooks, r.hooks_hidden, r.fossilize, &r.background));
+                            .on_hover_text(extras_hint(&r.hooks, r.hooks_hidden, r.fossilize, &r.unsigned, &r.background));
                     }
                     ui.label(RichText::new(&r.setup).size(12.0).color(theme::muted()));
                     if ui.small_button(tr("Usuń", "Delete")).clicked() {

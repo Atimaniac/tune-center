@@ -291,6 +291,30 @@ pub fn fossilize_per_frame(env: &[String]) -> bool {
     })
 }
 
+/// Czy `path` leży w folderze `dir` (wielkość liter i ukośniki bez znaczenia).
+fn inside(path: &str, dir: &str) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let (path, dir) = (norm(path), norm(dir));
+    !dir.is_empty() && path.len() > dir.len() && path.starts_with(&dir) && path.as_bytes()[dir.len()] == b'\\'
+}
+
+/// Obce biblioteki gry do sprawdzenia podpisu: spoza folderu gry
+/// (`game_dir`) i folderu Windows (`windows_dir`), z pominięciem nakładek
+/// z katalogu (te są pokazywane osobno). Bez powtórzeń, w kolejności z listy.
+pub fn foreign(modules: &[String], game_dir: &str, windows_dir: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in modules {
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".dll") || hook(path).is_some() || inside(path, game_dir) || inside(path, windows_dir) {
+            continue;
+        }
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
 /// Odczyt bibliotek i środowiska działającego procesu (tylko odczyt).
 #[cfg(windows)]
 pub mod sys {
@@ -478,6 +502,32 @@ mod tests {
                 Hook { product: "Steam Overlay".into(), file: "GameOverlayRenderer64.dll".into() },
             ]
         );
+    }
+
+    #[test]
+    fn foreign_libraries() {
+        let modules: Vec<String> = [
+            r"D:\Games\Game\Binaries\Win64\Game-Win64-Shipping.exe",
+            r"D:\Games\Game\Binaries\Win64\dxgi.dll",
+            r"D:\Games\Game\Engine\Binaries\ThirdParty\x.dll",
+            r"C:\WINDOWS\System32\ntdll.dll",
+            r"C:\Windows\System32\DriverStore\FileRepository\nv\nvwgf2umx.dll",
+            r"C:\Program Files (x86)\Steam\GameOverlayRenderer64.dll",
+            r"C:\Program Files\Some Tool\hook64.dll",
+            r"C:\Program Files\Some Tool\HOOK64.dll",
+            r"C:\Windows2\other.dll",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            foreign(&modules, r"D:\Games\Game\", r"C:\Windows"),
+            vec![r"C:\Program Files\Some Tool\hook64.dll".to_string(), r"C:\Windows2\other.dll".to_string()]
+        );
+        // Bez znanego folderu gry wszystko spoza Windows jest obce.
+        assert_eq!(foreign(&modules, "", r"C:\Windows").len(), 4);
+        assert!(inside(r"c:/windows/system32/x.dll", r"C:\Windows"));
+        assert!(!inside(r"C:\Windows", r"C:\Windows"));
     }
 
     #[test]

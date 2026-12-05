@@ -36,6 +36,29 @@ pub struct Stats {
     /// Zacięcia: klatki 3 razy dłuższe niż typowa (i o co najmniej 8 ms),
     /// a zawsze te od 50 ms.
     pub hitches: u32,
+    /// Płynność: średnia różnica czasu między kolejnymi klatkami (ms).
+    /// Im mniej, tym równiejsze tempo klatek; średni FPS i 1% low tego nie
+    /// pokazują. 0 w pomiarach sprzed tej miary.
+    #[serde(default)]
+    pub jitter_ms: f32,
+}
+
+/// Średnia różnica czasu między kolejnymi klatkami (ms); pary z przerwą
+/// (ekran ładowania, inne okno) są pomijane.
+fn jitter(frame_ms: &[f32]) -> f32 {
+    let valid = |v: f32| v > 0.0 && v < GAP_MS;
+    let (mut sum, mut n) = (0.0f64, 0u64);
+    for pair in frame_ms.windows(2) {
+        if valid(pair[0]) && valid(pair[1]) {
+            sum += (pair[1] - pair[0]).abs() as f64;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        0.0
+    } else {
+        (sum / n as f64) as f32
+    }
 }
 
 /// Średni FPS z najwolniejszej części klatek (`share` = 0,01 dla 1% low).
@@ -66,6 +89,7 @@ pub fn stats(frame_ms: &[f32]) -> Stats {
         min: 1000.0 / sorted[sorted.len() - 1],
         max: 1000.0 / sorted[0],
         hitches: sorted.iter().filter(|v| **v >= HITCH_MS).count() as u32,
+        jitter_ms: jitter(frame_ms),
     }
 }
 
@@ -876,6 +900,10 @@ pub struct Run {
     /// Steam włączył grze zapis potoków Fossilize w każdej klatce.
     #[serde(default)]
     pub fossilize: bool,
+    /// Obce biblioteki w grze (spoza jej folderu i Windows) bez ważnego
+    /// podpisu cyfrowego - pełne ścieżki.
+    #[serde(default)]
+    pub unsigned: Vec<String>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     #[serde(default)]
     pub background: Vec<BackgroundApp>,
@@ -1386,6 +1414,9 @@ pub struct Live {
     pub hooks_hidden: bool,
     /// Steam włączył grze zapis potoków Fossilize w każdej klatce.
     pub fossilize: bool,
+    /// Obce biblioteki w grze (spoza jej folderu i Windows) bez ważnego
+    /// podpisu cyfrowego - pełne ścieżki.
+    pub unsigned: Vec<String>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
 }
@@ -1455,7 +1486,15 @@ struct Inspection {
     denied: bool,
     hooks: Vec<crate::hitch_apps::Hook>,
     fossilize: bool,
+    /// Obce biblioteki (spoza folderu gry i Windows), których podpis już
+    /// sprawdzono (małymi literami), i te bez ważnego podpisu (pełne ścieżki).
+    checked: std::collections::HashSet<String>,
+    unsigned: Vec<String>,
 }
+
+/// Najwięcej obcych bibliotek sprawdzanych w jednym odczycie (podpis
+/// sprawdza się kilka milisekund).
+const SIGNATURE_CHECKS: usize = 64;
 
 /// Co ile sekund ponawiany jest odczyt bibliotek gry (nakładki ładowane w trakcie gry).
 const INSPECT_EVERY_SECS: u64 = 10;
@@ -1606,18 +1645,27 @@ impl Meter {
             live.memory = c.context.memory;
             live.background = c.context.background_list();
         }
+        let mut game_dir = String::new();
         if let Some((_, exe)) = processes.iter().find(|(pid, _)| Some(*pid) == live.pid) {
             live.engine = self.engine(exe, &games);
+            // Folder gry z listy sklepów, a bez niej - folder pliku .exe.
+            game_dir = games
+                .iter()
+                .find(|(dir, _)| crate::game_watch::matches(dir, exe))
+                .map(|(dir, _)| dir.clone())
+                .or_else(|| std::path::Path::new(exe).parent().map(|p| p.to_string_lossy().into_owned()))
+                .unwrap_or_default();
         }
         if let Some(pid) = live.pid {
-            self.inspect(pid, &mut live);
+            self.inspect(pid, game_dir, &mut live);
         }
         self.live = live;
     }
 
-    /// Nakładki wczytane do gry `pid` i tryb Steam Fossilize - z ostatniego
-    /// odczytu; co `INSPECT_EVERY_SECS` uruchamia w tle kolejny odczyt.
-    fn inspect(&self, pid: u32, live: &mut Live) {
+    /// Nakładki wczytane do gry `pid`, obce biblioteki bez podpisu i tryb
+    /// Steam Fossilize - z ostatniego odczytu; co `INSPECT_EVERY_SECS`
+    /// uruchamia w tle kolejny odczyt. `game_dir` - folder gry.
+    fn inspect(&self, pid: u32, game_dir: String, live: &mut Live) {
         let Ok(mut state) = self.inspection.lock() else { return };
         if state.pid != pid {
             *state = Inspection { pid, ..Default::default() };
@@ -1625,6 +1673,7 @@ impl Meter {
         live.hooks = state.hooks.clone();
         live.hooks_hidden = state.denied && !state.readable;
         live.fossilize = state.fossilize;
+        live.unsigned = state.unsigned.clone();
         if state.busy || state.at.is_some_and(|t| t.elapsed().as_secs() < INSPECT_EVERY_SECS) {
             return;
         }
@@ -1634,6 +1683,27 @@ impl Meter {
         crate::spawn("fps-hooks", move || {
             let modules = crate::hitch_apps::sys::modules(pid);
             let fossilize = crate::hitch_apps::sys::environment(pid).is_some_and(|env| crate::hitch_apps::fossilize_per_frame(&env));
+            let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+            // Obce biblioteki jeszcze niesprawdzone - zaznaczane od razu, żeby
+            // kolejny odczyt nie sprawdzał ich drugi raz.
+            let fresh: Vec<String> = {
+                let Ok(mut state) = shared.lock() else { return };
+                if state.pid != pid {
+                    return;
+                }
+                let candidates = modules.as_deref().map(|list| crate::hitch_apps::foreign(list, &game_dir, &windows)).unwrap_or_default();
+                let fresh: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|p| !state.checked.contains(&p.to_lowercase()))
+                    .take(SIGNATURE_CHECKS)
+                    .collect();
+                for p in &fresh {
+                    state.checked.insert(p.to_lowercase());
+                }
+                fresh
+            };
+            let unsigned: Vec<String> =
+                fresh.into_iter().filter(|p| crate::nvcp::upscalers::signer(std::path::Path::new(p)).is_err()).collect();
             let Ok(mut state) = shared.lock() else { return };
             if state.pid != pid {
                 return;
@@ -1647,6 +1717,8 @@ impl Meter {
                 None => state.denied = true,
             }
             state.fossilize |= fossilize;
+            state.unsigned.extend(unsigned);
+            state.unsigned.sort_by_key(|p| p.to_lowercase());
         });
     }
 
@@ -1709,6 +1781,7 @@ impl Meter {
             hooks: live.hooks,
             hooks_hidden: live.hooks_hidden,
             fossilize: live.fossilize,
+            unsigned: live.unsigned,
             background: live.background,
         };
         self.history.push(run.clone());
@@ -1814,9 +1887,15 @@ mod tests {
         assert!((s.low01 - 25.0).abs() < 0.01);
         assert!((s.min - 25.0).abs() < 0.01 && (s.max - 100.0).abs() < 0.01);
         assert_eq!(s.hitches, 0);
-        // Przerwa (ładowanie) nie jest klatką, zacięcie 60 ms jest.
+        // Płynność: jedna zmiana 10 -> 40 ms na 999 par kolejnych klatek.
+        assert!((s.jitter_ms - 30.0 / 999.0).abs() < 0.0001);
+        // Przerwa (ładowanie) nie jest klatką, zacięcie 60 ms jest; pary
+        // z przerwą nie liczą się do płynności (zostaje para 10, 10).
         let s = stats(&[10.0, 10.0, 3000.0, 60.0]);
         assert_eq!((s.frames, s.hitches), (3, 1));
+        assert_eq!(s.jitter_ms, 0.0);
+        // Naprzemienne 4 i 6 ms: równy FPS, ale nierówne tempo - 2 ms.
+        assert!((stats(&[4.0, 6.0, 4.0, 6.0, 4.0]).jitter_ms - 2.0).abs() < 0.0001);
         assert_eq!(stats(&[]), Stats::default());
         assert_eq!(stats(&[5000.0]).frames, 0);
     }
