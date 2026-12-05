@@ -840,7 +840,7 @@ zmieniaj jedno ustawienie naraz.
 
 W trakcie pomiaru program zbiera też zdarzenia tła i dla każdego zacięcia
 sprawdza, co działo się w systemie w tej samej
-chwili. Wynik to przyczyna prawdopodobna - program nie zagląda do gry:
+chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
 
 - **kompilacja shaderów** - gra czytała albo zapisywała pamięć podręczną
   shaderów sterownika karty (NVIDIA DXCache/GLCache, D3DSCache, foldery AMD i
@@ -878,6 +878,20 @@ chwili. Wynik to przyczyna prawdopodobna - program nie zagląda do gry:
   limitu),
 - **ograniczenie procesora** - Windows zgłosił, że firmware ograniczał
   szybkość procesora, a program nie ustalił powodu,
+- **program w tle (nazwa)** - w czasie klatki pracował (co najmniej 5 %
+  rdzenia) program znany z powodowania zacięć: oprogramowanie RGB, peryferiów
+  i płyt głównych (m.in. Corsair iCUE, ASUS Armoury Crate i Aura, Logitech
+  G HUB, Razer Synapse, SteelSeries GG, NZXT CAM, SignalRGB, OpenRGB, MSI
+  Center, GIGABYTE Control Center, ASRock Polychrome, Wallpaper Engine),
+  monitorowanie sprzętu (HWiNFO, AIDA64, MSI Afterburner i RTSS, Ryzen
+  Master, FanControl), nagrywanie i nakładki (NVIDIA Overlay i ShadowPlay,
+  AMD Software i ReLive, OBS, Medal, Overwolf, Discord), launchery
+  (przeglądarka Steam, Epic, EA, Ubisoft, GOG, Battle.net, Riot, Xbox),
+  ukryte aplikacje WWW (WebView2, Widżety) albo kompilacja shaderów Steam
+  w tle. Programy RGB i monitorujące mało zajmują procesor, ale czytają
+  czujniki przez wolne magistrale (SMBus, kontroler płyty) i wstrzymują
+  rdzeń gry. To najsłabszy ślad, więc wskazywany jest dopiero wtedy, gdy nic
+  innego nie tłumaczy zacięcia,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
 
 Zajęcie procesora przez programy, pamięć i powód ograniczenia procesora
@@ -896,6 +910,25 @@ zacięć typowych dla Unreal Engine i Unity. Wiersz "Dziennik Windows" wymienia
 wszystkie ostrzeżenia i błędy z wymienionych wyżej źródeł zapisane w trakcie
 pomiaru, także te, które nie trafiły w żadne zacięcie; w historii mają osobną
 kolumnę.
+
+Wiersz pod kafelkami i kolumna "Nakładki i programy w tle" w historii
+pokazują też:
+
+- **nakładki w grze** - biblioteki nakładek i przechwytywania obrazu, które
+  wczytały się do gry, często także przy nakładce wyłączonej w ustawieniach
+  programu: Steam (nakładka i warstwy Vulkan, Fossilize), Discord, EA app /
+  Origin, Epic Online Services, Ubisoft Connect, GOG Galaxy, Overwolf, OBS,
+  RivaTuner (RTSS), przechwytywanie NVIDIA, AMD ReLive i AMD Software,
+  narzędzia DualSense. Program czyta listę bibliotek gry co 10 s (także
+  nakładki dołączone w trakcie gry) i niczego w grze nie zmienia. Gry
+  chronione przez anty-cheat zwykle ukrywają tę listę - wtedy wiersz mówi to
+  wprost,
+- **Steam Fossilize w każdej klatce** - Steam w części uruchomień każe
+  warstwie Vulkan zapisywać użycie potoków w każdej klatce
+  (`STEAM_FOSSILIZE_PIPELINE_USE_DUMP_PATH` w środowisku gry), co obniża
+  1% low,
+- **w tle** - wszystkie programy z powyższej listy, które działały w trakcie
+  pomiaru, nawet jeśli nie trafiły w żadne zacięcie.
 
 Przyczyny widać pod kafelkami w trakcie pomiaru i w kolumnie "Przyczyny
 zacięć" historii; podpowiedź przy każdej wyjaśnia, co oznacza i co może pomóc.

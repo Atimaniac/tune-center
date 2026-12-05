@@ -7,8 +7,9 @@
 //!   oba przez PawnIO, tylko odczyt,
 //! - pamięć: wolny RAM i zajęcie pamięci wirtualnej (GlobalMemoryStatusEx),
 //! - procesy: czas procesora każdego procesu i lista wątków
-//!   (NtQuerySystemInformation) - programy zajmujące procesor i przypisanie
-//!   długich odczytów z dysku do gry,
+//!   (NtQuerySystemInformation) - programy zajmujące procesor, programy w tle
+//!   znane z powodowania zacięć (`hitch_apps`) i przypisanie długich odczytów
+//!   z dysku do gry,
 //! - dziennik Windows: ostrzeżenia i błędy sprzętu, sterowników karty i
 //!   dysków, pamięci oraz programów zapisane w trakcie pomiaru.
 //!
@@ -145,6 +146,11 @@ pub fn parse_processes(buf: &[u8], base: usize) -> Vec<ProcTimes> {
     out
 }
 
+/// Najmniejsze zużycie procesora (w rdzeniach) programu w tle z katalogu
+/// `hitch_apps`, przy którym pracował w danym odcinku (5 % rdzenia, czyli
+/// 25 ms czasu procesora na pół sekundy).
+pub const KNOWN_CORES: f64 = 0.05;
+
 /// Poprzednie czasy procesora procesów - do liczenia zużycia w odcinku.
 #[derive(Default)]
 pub struct CpuTracker {
@@ -153,14 +159,17 @@ pub struct CpuTracker {
 
 impl CpuTracker {
     /// Zajęcie procesora w odcinku trwającym `secs` na komputerze z `cpus`
-    /// procesorami logicznymi: łączne (0-1) i procesy, które wzięły co
-    /// najmniej pół rdzenia, od najbardziej zajętego. Proces bezczynności
-    /// (0) jest pomijany. Pierwsze wywołanie tylko zapamiętuje liczniki.
-    pub fn sample(&mut self, procs: &[ProcTimes], secs: f64, cpus: usize) -> (f32, Vec<Hog>) {
+    /// procesorami logicznymi: łączne (0-1), procesy, które wzięły co
+    /// najmniej pół rdzenia, od najbardziej zajętego, i programy w tle znane
+    /// z powodowania zacięć (`hitch_apps`), które pracowały w odcinku (nazwa:
+    /// produkt). Proces bezczynności (0) jest pomijany. Pierwsze wywołanie
+    /// tylko zapamiętuje liczniki.
+    pub fn sample(&mut self, procs: &[ProcTimes], secs: f64, cpus: usize) -> (f32, Vec<Hog>, Vec<Hog>) {
         let first = self.last.is_empty();
         let mut now = HashMap::with_capacity(procs.len());
         let mut total = 0.0f64;
         let mut top = Vec::new();
+        let mut known: Vec<Hog> = Vec::new();
         for p in procs.iter().filter(|p| p.pid != 0) {
             now.insert(p.pid, p.cpu);
             // Mniejszy licznik niż poprzednio: numer procesu użyty ponownie.
@@ -175,14 +184,25 @@ impl CpuTracker {
                 };
                 top.push(Hog { pid: p.pid, name, cores: cores as f32 });
             }
+            if cores >= KNOWN_CORES {
+                if let Some(k) = crate::hitch_apps::background(&p.name) {
+                    // Procesy jednego produktu (np. kilka procesów WebView2) razem.
+                    match known.iter_mut().find(|h| h.name == k.product) {
+                        Some(h) => h.cores += cores as f32,
+                        None => known.push(Hog { pid: p.pid, name: k.product.to_owned(), cores: cores as f32 }),
+                    }
+                }
+            }
         }
         self.last = now;
         if first {
-            return (0.0, Vec::new());
+            return (0.0, Vec::new(), Vec::new());
         }
         top.sort_by(|a, b| b.cores.total_cmp(&a.cores).then(a.pid.cmp(&b.pid)));
         top.truncate(4);
-        ((total / cpus.max(1) as f64).min(1.0) as f32, top)
+        known.sort_by(|a, b| b.cores.total_cmp(&a.cores).then(a.name.cmp(&b.name)));
+        known.truncate(4);
+        ((total / cpus.max(1) as f64).min(1.0) as f32, top, known)
     }
 }
 
@@ -477,7 +497,7 @@ mod sys {
                     let mut memory = MemoryStatus { length: size_of::<MemoryStatus>() as u32, ..Default::default() };
                     let memory_ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
                     let procs = processes(&mut buf);
-                    let (load, top) = tracker.sample(&procs, secs, cpus);
+                    let (load, top, known) = tracker.sample(&procs, secs, cpus);
                     let threads: HashMap<u32, u32> = procs.iter().flat_map(|p| p.threads.iter().map(|t| (*t, p.pid))).collect();
                     if let Ok(mut c) = c.lock() {
                         let ctx = &mut c.context;
@@ -493,7 +513,8 @@ mod sys {
                                 memory_low(memory.total_phys, memory.avail_phys, memory.total_page_file, memory.avail_page_file),
                             );
                         }
-                        ctx.cpu_sample(CpuSample { from: last, to: now, load, cpus: cpus as f32, top });
+                        ctx.cpu_sample(CpuSample { from: last, to: now, load, cpus: cpus as f32, top, known });
+                        ctx.background_running(procs.iter().filter_map(|p| crate::hitch_apps::background(&p.name)));
                         ctx.resolve_reads(&threads);
                     }
                     if round % LOG_EVERY == 0 {
@@ -647,10 +668,10 @@ mod tests {
         let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new() };
         let mut t = CpuTracker::default();
         // Pierwszy odczyt tylko zapamiętuje liczniki.
-        assert_eq!(t.sample(&[p(0, "", 0), p(10, "a.exe", 0), p(11, "b.exe", 0), p(4, "", 0)], 0.5, 8), (0.0, Vec::new()));
+        assert_eq!(t.sample(&[p(0, "", 0), p(10, "a.exe", 0), p(11, "b.exe", 0), p(4, "", 0)], 0.5, 8), (0.0, Vec::new(), Vec::new()));
         // Pół sekundy: a.exe 2 rdzenie, b.exe 0,2 rdzenia, System 1 rdzeń,
         // bezczynność pominięta, nowy proces bez poprzedniego licznika też.
-        let (load, top) = t.sample(
+        let (load, top, known) = t.sample(
             &[p(0, "", 90_000_000), p(10, "a.exe", 10_000_000), p(11, "b.exe", 1_000_000), p(4, "", 5_000_000), p(12, "new.exe", 50_000_000)],
             0.5,
             8,
@@ -659,9 +680,38 @@ mod tests {
         assert_eq!(top.len(), 2);
         assert_eq!((top[0].pid, top[0].name.as_str(), top[0].cores), (10, "a.exe", 2.0));
         assert_eq!((top[1].pid, top[1].name.as_str(), top[1].cores), (4, "System", 1.0));
+        assert!(known.is_empty());
         // Numer procesu użyty ponownie (licznik mniejszy) nie daje zużycia.
-        let (load, top) = t.sample(&[p(10, "c.exe", 5)], 0.5, 8);
+        let (load, top, _) = t.sample(&[p(10, "c.exe", 5)], 0.5, 8);
         assert_eq!((load, top.len()), (0.0, 0));
+    }
+
+    #[test]
+    fn known_background_programs() {
+        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new() };
+        let mut t = CpuTracker::default();
+        let start = [p(20, "iCUE.exe", 0), p(21, "msedgewebview2.exe", 0), p(22, "msedgewebview2.exe", 0), p(23, "HWiNFO64.EXE", 0), p(24, "game.exe", 0)];
+        t.sample(&start, 0.5, 8);
+        // Pół sekundy: iCUE 0,1 rdzenia, dwa procesy WebView2 po 0,03 (razem
+        // 0,06 - ale każdy osobno poniżej progu), HWiNFO 0,02 (poniżej progu),
+        // gra 1 rdzeń (nie jest w katalogu).
+        let (_, _, known) = t.sample(
+            &[p(20, "iCUE.exe", 500_000), p(21, "msedgewebview2.exe", 150_000), p(22, "msedgewebview2.exe", 150_000), p(23, "HWiNFO64.EXE", 100_000), p(24, "game.exe", 5_000_000)],
+            0.5,
+            8,
+        );
+        assert_eq!(known.len(), 1);
+        assert_eq!((known[0].pid, known[0].name.as_str()), (20, "Corsair iCUE"));
+        assert!((known[0].cores - 0.1).abs() < 0.001);
+        // Dwa procesy jednego produktu nad progiem są sumowane.
+        let (_, _, known) = t.sample(
+            &[p(20, "iCUE.exe", 500_000), p(21, "msedgewebview2.exe", 650_000), p(22, "msedgewebview2.exe", 650_000)],
+            0.5,
+            8,
+        );
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].name, "Microsoft Edge WebView2");
+        assert!((known[0].cores - 0.2).abs() < 0.001);
     }
 
     const DISK: &str = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='disk'/><EventID Qualifiers='32772'>153</EventID><Version>0</Version><Level>3</Level><Task>0</Task><Opcode>0</Opcode><Keywords>0x80000000000000</Keywords><TimeCreated SystemTime='2026-12-02T15:04:05.2500000Z'/><EventRecordID>4711</EventRecordID><Correlation/><Execution ProcessID='4' ThreadID='8'/><Channel>System</Channel><Computer>pc</Computer><Security/></System><EventData><Data>\\Device\\Harddisk1\\DR1</Data><Data>0x2a</Data><Binary>0F01</Binary></EventData></Event>";

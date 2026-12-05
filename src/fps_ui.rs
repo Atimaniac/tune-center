@@ -3,7 +3,8 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::fps::{Cause, CauseCount, Graph, LogNote, MemoryPeak, Meter, Run};
+use crate::fps::{BackgroundApp, Cause, CauseCount, Graph, LogNote, MemoryPeak, Meter, Run};
+use crate::hitch_apps::Hook;
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme;
@@ -43,6 +44,7 @@ fn cause_name(cause: &Cause) -> String {
         Cause::SlowDisk => tr("długi odczyt z dysku", "slow disk read").to_owned(),
         Cause::App(name) => crate::trf!("program {name}", "program {name}"),
         Cause::Log(label) => crate::trf!("dziennik Windows: {label}", "Windows log: {label}"),
+        Cause::Background(name) => crate::trf!("program w tle {name}", "background program {name}"),
     }
 }
 
@@ -89,6 +91,13 @@ fn cause_hint(cause: &Cause) -> &'static str {
             "W chwili zacięcia Windows zapisał w dzienniku ostrzeżenie albo błąd tego źródła: błąd sprzętowy (WHEA), sterownik karty graficznej, dysk lub system plików, brak pamięci albo awaria programu. Szczegóły: Podgląd zdarzeń > Dzienniki systemu Windows (System, Aplikacja).",
             "At the moment of the hitch Windows logged a warning or an error from this source: a hardware error (WHEA), the graphics driver, a drive or the file system, low memory or a program crash. Details: Event Viewer > Windows Logs (System, Application).",
         ),
+        Cause::Background(name) => match crate::hitch_apps::group_of(name) {
+            Some(group) => group.hint(),
+            None => tr(
+                "W czasie tej klatki pracował program w tle znany z powodowania zacięć. Zamknij go na czas gry.",
+                "At the time of this frame a background program known to cause hitches was working. Close it while playing.",
+            ),
+        },
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",
             "During the long frame this driver's DPC/ISR routines held a processor for at least 2 ms and 20 % of the frame time. A measurement on the Stutter page shows the details.",
@@ -165,14 +174,123 @@ fn memory_text(m: &MemoryPeak) -> String {
     crate::trf!("wolny RAM min. {gb:.1} GB, pamięć wirtualna do {} %", "free RAM min. {gb:.1} GB, virtual memory up to {} %", m.max_commit_pct)
 }
 
+/// Nazwy produktów bez powtórzeń, w kolejności z listy.
+fn products<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for n in names {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out.join(", ")
+}
+
+/// Nakładki w grze: "Steam Overlay, NVIDIA Capture".
+fn hooks_text(hooks: &[Hook]) -> String {
+    products(hooks.iter().map(|h| h.product.as_str()))
+}
+
+fn hooks_hint(hooks: &[Hook], fossilize: bool) -> String {
+    let mut text: Vec<String> = hooks.iter().map(|h| format!("{}: {}", h.product, h.file)).collect();
+    if !hooks.is_empty() {
+        text.push(
+            tr(
+                "Te biblioteki nakładek i przechwytywania obrazu wczytały się do gry - często także wtedy, gdy nakładka jest wyłączona w ustawieniach programu. Siedzą na drodze każdej klatki i mogą dodawać zacięcia i opóźnienie. Jeśli z nich nie korzystasz, zamknij program, do którego należą, albo wyłącz w nim nakładkę i nagrywanie w tle, i porównaj 1% low w kolejnym pomiarze.",
+                "These overlay and capture libraries were loaded into the game - often even when the overlay is turned off in the program's settings. They sit in the path of every frame and can add hitches and latency. If you don't use them, close the program they belong to or turn off its overlay and background recording, then compare the 1% low in the next run.",
+            )
+            .to_owned(),
+        );
+    }
+    if fossilize {
+        text.push(
+            tr(
+                "Steam Fossilize: w tym uruchomieniu Steam kazał warstwie Vulkan zapisywać użycie potoków w każdej klatce (STEAM_FOSSILIZE_PIPELINE_USE_DUMP_PATH), co dodaje pracy procesora do każdej klatki i obniża 1% low. Steam decyduje o tym przy każdym uruchomieniu gry; pomaga wyłączenie w Steam „Wstępne buforowanie shaderów” (Ustawienia > Pobieranie) albo ponowne uruchomienie gry.",
+                "Steam Fossilize: in this launch Steam told its Vulkan layer to record pipeline use in every frame (STEAM_FOSSILIZE_PIPELINE_USE_DUMP_PATH), which adds processor work to every frame and lowers the 1% low. Steam decides this at every game launch; turning off \"Shader Pre-Caching\" in Steam (Settings > Downloads) or restarting the game helps.",
+            )
+            .to_owned(),
+        );
+    }
+    text.join("\n\n")
+}
+
+/// Programy w tle: "Corsair iCUE, HWiNFO".
+fn background_text(apps: &[BackgroundApp]) -> String {
+    products(apps.iter().map(|a| a.product.as_str()))
+}
+
+/// Programy w tle pogrupowane z wyjaśnieniem każdego rodzaju.
+fn background_hint(apps: &[BackgroundApp]) -> String {
+    let mut groups: Vec<crate::hitch_apps::Group> = apps.iter().map(|a| a.group).collect();
+    groups.sort();
+    groups.dedup();
+    let mut text: Vec<String> = groups
+        .iter()
+        .map(|g| format!("{} - {}: {}", g.label(), products(apps.iter().filter(|a| a.group == *g).map(|a| a.product.as_str())), g.hint()))
+        .collect();
+    text.push(
+        tr(
+            "Programy znane z powodowania zacięć, które działały w trakcie pomiaru. Zacięcie jest przypisane takiemu programowi tylko wtedy, gdy w czasie klatki pracował (co najmniej 5 % rdzenia), a nic innego w systemie go nie tłumaczy.",
+            "Programs known to cause hitches that were running during the measurement. A hitch is put down to such a program only when it was working at the time of the frame (at least 5 % of a core) and nothing else in the system explains it.",
+        )
+        .to_owned(),
+    );
+    text.join("\n\n")
+}
+
+/// Wiersz o tym, co wczytała gra i co działało w tle (pusty tekst - nic).
+fn extras_text(hooks: &[Hook], hidden: bool, fossilize: bool, background: &[BackgroundApp]) -> String {
+    let mut parts = Vec::new();
+    if !hooks.is_empty() {
+        parts.push(crate::trf!("nakładki w grze: {}", "overlays in the game: {}", hooks_text(hooks)));
+    } else if hidden {
+        parts.push(tr("gra ukrywa listę bibliotek (anty-cheat)", "the game hides its library list (anti-cheat)").to_owned());
+    }
+    if fossilize {
+        parts.push(tr("Steam Fossilize w każdej klatce", "Steam Fossilize in every frame").to_owned());
+    }
+    if !background.is_empty() {
+        parts.push(crate::trf!("w tle: {}", "in the background: {}", background_text(background)));
+    }
+    parts.join("  ·  ")
+}
+
+fn extras_hint(hooks: &[Hook], hidden: bool, fossilize: bool, background: &[BackgroundApp]) -> String {
+    let mut text = Vec::new();
+    if !hooks.is_empty() || fossilize {
+        text.push(hooks_hint(hooks, fossilize));
+    }
+    if hidden && hooks.is_empty() {
+        text.push(
+            tr(
+                "Gra nie pozwala odczytać listy wczytanych bibliotek - tak robią gry chronione przez anty-cheat (Easy Anti-Cheat, BattlEye, Vanguard). Nakładek w tej grze nie da się sprawdzić.",
+                "The game doesn't allow reading the list of loaded libraries - games protected by anti-cheat (Easy Anti-Cheat, BattlEye, Vanguard) do that. Overlays in this game can't be checked.",
+            )
+            .to_owned(),
+        );
+    }
+    if !background.is_empty() {
+        text.push(background_hint(background));
+    }
+    text.join("\n\n")
+}
+
 /// Podpowiedź z wyjaśnieniem każdej przyczyny z listy; `engine` - silnik gry.
 fn causes_hint(causes: &[CauseCount], engine: &str) -> String {
     let mut text: Vec<String> = causes.iter().map(|c| format!("{} ({}): {}", cause_name(&c.cause), c.count, cause_hint(&c.cause))).collect();
+    if causes.iter().any(|c| matches!(c.cause, Cause::Background(_))) {
+        text.push(
+            tr(
+                "Program w tle: zacięcie przypisane programowi znanemu z powodowania zacięć, który pracował w czasie klatki (co najmniej 5 % rdzenia), gdy nic innego w systemie go nie tłumaczy.",
+                "Background program: the hitch is put down to a program known to cause hitches that was working at the time of the frame (at least 5 % of a core), when nothing else in the system explains it.",
+            )
+            .to_owned(),
+        );
+    }
     text.extend(engine_hint(engine));
     text.push(
         tr(
-            "To przyczyny prawdopodobne: program sprawdza, co działo się w systemie w chwili zacięcia, a nie zagląda do gry.",
-            "These are likely causes: the program checks what happened in the system at the moment of the hitch and does not look inside the game.",
+            "To przyczyny prawdopodobne: program sprawdza, co działo się w systemie w chwili zacięcia, i niczego w grze nie zmienia.",
+            "These are likely causes: the program checks what happened in the system at the moment of the hitch and changes nothing in the game.",
         )
         .to_owned(),
     );
@@ -346,6 +464,12 @@ impl Meter {
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
                     .on_hover_text(causes_hint(&live.causes, &live.engine));
             }
+            let extras = extras_text(&live.hooks, live.hooks_hidden, live.fossilize, &live.background);
+            if !extras.is_empty() {
+                let color = if live.hooks.is_empty() && !live.fossilize { theme::muted() } else { theme::warn() };
+                ui.label(RichText::new(extras).size(12.5).color(color))
+                    .on_hover_text(extras_hint(&live.hooks, live.hooks_hidden, live.fossilize, &live.background));
+            }
             if !live.log.is_empty() {
                 ui.label(RichText::new(crate::trf!("Dziennik Windows: {}", "Windows log: {}", log_text(&live.log))).color(theme::warn()))
                     .on_hover_text(log_hint(&live.log));
@@ -380,7 +504,7 @@ impl Meter {
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::Grid::new("fps_runs").striped(true).num_columns(13).spacing([18.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("fps_runs").striped(true).num_columns(14).spacing([18.0, 6.0]).show(ui, |ui| {
                 for title in [
                     tr("Data", "Date"),
                     tr("Gra", "Game"),
@@ -393,6 +517,7 @@ impl Meter {
                     tr("Zacięcia", "Hitches"),
                     tr("Przyczyny zacięć", "Hitch causes"),
                     tr("Dziennik Windows", "Windows log"),
+                    tr("Nakładki i programy w tle", "Overlays and background programs"),
                     tr("Ustawienia", "Setup"),
                     "",
                 ] {
@@ -445,6 +570,13 @@ impl Meter {
                         ui.label(RichText::new("-").color(theme::muted()));
                     } else {
                         ui.label(RichText::new(log_text(&r.log)).size(12.0)).on_hover_text(log_hint(&r.log));
+                    }
+                    let extras = extras_text(&r.hooks, r.hooks_hidden, r.fossilize, &r.background);
+                    if extras.is_empty() {
+                        ui.label(RichText::new("-").color(theme::muted()));
+                    } else {
+                        ui.label(RichText::new(extras).size(12.0))
+                            .on_hover_text(extras_hint(&r.hooks, r.hooks_hidden, r.fossilize, &r.background));
                     }
                     ui.label(RichText::new(&r.setup).size(12.0).color(theme::muted()));
                     if ui.small_button(tr("Usuń", "Delete")).clicked() {

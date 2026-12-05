@@ -48,6 +48,7 @@ mod gpu;
 mod gpu_fans;
 mod gsp;
 mod hags;
+mod hitch_apps;
 mod history;
 mod fastload;
 mod fastload_trace;

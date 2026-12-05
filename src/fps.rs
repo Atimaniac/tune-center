@@ -250,6 +250,9 @@ pub struct Context {
     io_resolved: usize,
     /// Ostrzeżenia i błędy z dziennika Windows zapisane w trakcie pomiaru.
     log: Vec<LogEntry>,
+    /// Programy w tle znane z powodowania zacięć, które działały w trakcie
+    /// pomiaru (produkt -> rodzaj).
+    background: std::collections::BTreeMap<String, crate::hitch_apps::Group>,
     /// Liczba odebranych zdarzeń każdego z czterech źródeł (diagnostyka).
     pub raw: [u64; 4],
 }
@@ -292,6 +295,9 @@ pub struct CpuSample {
     /// Liczba procesorów logicznych.
     pub cpus: f32,
     pub top: Vec<Hog>,
+    /// Programy w tle znane z powodowania zacięć (`hitch_apps`), które
+    /// pracowały w odcinku; nazwa to produkt.
+    pub known: Vec<Hog>,
 }
 
 /// Wpis dziennika Windows z czasu pomiaru.
@@ -462,9 +468,23 @@ impl Context {
     /// Procesy zajmujące procesor w odcinku pomiaru (tylko odcinki, w
     /// których któryś proces coś znaczył).
     pub fn cpu_sample(&mut self, sample: CpuSample) {
-        if !sample.top.is_empty() && self.cpu.len() < 400_000 {
+        if (!sample.top.is_empty() || !sample.known.is_empty()) && self.cpu.len() < 400_000 {
             self.cpu.push(sample);
         }
+    }
+
+    /// Programy w tle z katalogu `hitch_apps` działające teraz.
+    pub fn background_running(&mut self, programs: impl Iterator<Item = crate::hitch_apps::Known>) {
+        for k in programs {
+            if self.background.len() < 200 {
+                self.background.entry(k.product.to_owned()).or_insert(k.group);
+            }
+        }
+    }
+
+    /// Programy w tle z katalogu, które działały w trakcie pomiaru.
+    pub fn background_list(&self) -> Vec<BackgroundApp> {
+        self.background.iter().map(|(product, group)| BackgroundApp { product: product.clone(), group: *group }).collect()
     }
 
     /// Odczyt z dysku trwający `ms`, zlecony przez wątek `tid`.
@@ -554,6 +574,16 @@ pub enum Cause {
     App(String),
     /// Windows zapisał w dzienniku ostrzeżenie albo błąd (źródło i numer).
     Log(String),
+    /// Pracował program w tle znany z powodowania zacięć (RGB, monitorowanie
+    /// sprzętu, nagrywanie, launcher, ukryta aplikacja WWW) - nazwa produktu.
+    Background(String),
+}
+
+/// Program w tle znany z powodowania zacięć, działający w trakcie pomiaru.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundApp {
+    pub product: String,
+    pub group: crate::hitch_apps::Group,
 }
 
 /// Przyczyna i liczba zacięć.
@@ -678,6 +708,20 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     }
     if ctx.throttles.iter().any(|(from, to)| touches(*from, *to)) {
         return Cause::Throttle;
+    }
+    // Program w tle znany z powodowania zacięć, który w odcinku obejmującym
+    // okno pracował (co najmniej 5 % rdzenia): odczyty czujników i sterowanie
+    // RGB przez wolne magistrale wstrzymują rdzeń, choć mało go zajmują.
+    // Najsłabszy ślad, więc dopiero przed "nieustalona".
+    if let Some(h) = ctx
+        .cpu
+        .iter()
+        .filter(|s| touches(s.from, s.to))
+        .flat_map(|s| s.known.iter())
+        .filter(|h| h.pid != pid)
+        .max_by(|a, b| a.cores.total_cmp(&b.cores).then(b.name.cmp(&a.name)))
+    {
+        return Cause::Background(h.name.clone());
     }
     Cause::Unknown
 }
@@ -823,6 +867,18 @@ pub struct Run {
     /// Skrajne wartości pamięci w trakcie pomiaru.
     #[serde(default)]
     pub memory: Option<MemoryPeak>,
+    /// Nakładki i przechwytywanie obrazu wczytane do gry.
+    #[serde(default)]
+    pub hooks: Vec<crate::hitch_apps::Hook>,
+    /// Gra nie pozwoliła odczytać listy swoich bibliotek (zwykle anty-cheat).
+    #[serde(default)]
+    pub hooks_hidden: bool,
+    /// Steam włączył grze zapis potoków Fossilize w każdej klatce.
+    #[serde(default)]
+    pub fossilize: bool,
+    /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
+    #[serde(default)]
+    pub background: Vec<BackgroundApp>,
 }
 
 /// Historia pomiarów (najnowsze na początku).
@@ -1324,6 +1380,14 @@ pub struct Live {
     pub log: Vec<LogNote>,
     /// Skrajne wartości pamięci w trakcie pomiaru.
     pub memory: Option<MemoryPeak>,
+    /// Nakładki i przechwytywanie obrazu wczytane do gry.
+    pub hooks: Vec<crate::hitch_apps::Hook>,
+    /// Gra nie pozwoliła odczytać listy swoich bibliotek (zwykle anty-cheat).
+    pub hooks_hidden: bool,
+    /// Steam włączył grze zapis potoków Fossilize w każdej klatce.
+    pub fossilize: bool,
+    /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
+    pub background: Vec<BackgroundApp>,
 }
 
 #[cfg(windows)]
@@ -1372,8 +1436,38 @@ pub struct Meter {
     /// Silniki gier według ścieżki pliku .exe (małymi literami); pusty tekst -
     /// rozpoznawanie trwa albo silnik jest nieznany.
     engines: Arc<Mutex<HashMap<String, String>>>,
+    /// Biblioteki i środowisko mierzonej gry, odczytywane w tle.
+    inspection: Arc<Mutex<Inspection>>,
     pub history: History,
     pub error: Option<String>,
+}
+
+/// Co wczytała mierzona gra: nakładki z jej listy bibliotek i tryb Steam
+/// Fossilize z jej zmiennych środowiskowych.
+#[derive(Default)]
+struct Inspection {
+    pid: u32,
+    /// Kiedy zaczął się ostatni odczyt; trwający odczyt blokuje kolejny.
+    at: Option<Instant>,
+    busy: bool,
+    /// Odczyt listy bibliotek się udał (choć raz) / nie udał się.
+    readable: bool,
+    denied: bool,
+    hooks: Vec<crate::hitch_apps::Hook>,
+    fossilize: bool,
+}
+
+/// Co ile sekund ponawiany jest odczyt bibliotek gry (nakładki ładowane w trakcie gry).
+const INSPECT_EVERY_SECS: u64 = 10;
+
+/// Dopisuje nowe nakładki do znanych (bez powtórzeń).
+fn merge_hooks(known: &mut Vec<crate::hitch_apps::Hook>, found: Vec<crate::hitch_apps::Hook>) {
+    for h in found {
+        if !known.iter().any(|k| k.file.eq_ignore_ascii_case(&h.file)) {
+            known.push(h);
+        }
+    }
+    known.sort();
 }
 
 impl Default for Meter {
@@ -1387,6 +1481,7 @@ impl Default for Meter {
             games: Arc::default(),
             modules: Vec::new(),
             engines: Arc::default(),
+            inspection: Arc::default(),
             history: History::load(),
             error: None,
         }
@@ -1454,6 +1549,9 @@ impl Meter {
                 self.ticked = None;
                 // Sterowniki jądra - do nazwania winnego długich DPC.
                 self.modules = crate::dpc::kernel_modules();
+                if let Ok(mut state) = self.inspection.lock() {
+                    *state = Inspection::default();
+                }
                 // Lista gier do rozpoznania procesu - w tle, żeby nie blokować okna.
                 let games = self.games.clone();
                 crate::spawn("fps-games", move || {
@@ -1506,11 +1604,50 @@ impl Meter {
             }
             live.log = c.context.log_notes();
             live.memory = c.context.memory;
+            live.background = c.context.background_list();
         }
         if let Some((_, exe)) = processes.iter().find(|(pid, _)| Some(*pid) == live.pid) {
             live.engine = self.engine(exe, &games);
         }
+        if let Some(pid) = live.pid {
+            self.inspect(pid, &mut live);
+        }
         self.live = live;
+    }
+
+    /// Nakładki wczytane do gry `pid` i tryb Steam Fossilize - z ostatniego
+    /// odczytu; co `INSPECT_EVERY_SECS` uruchamia w tle kolejny odczyt.
+    fn inspect(&self, pid: u32, live: &mut Live) {
+        let Ok(mut state) = self.inspection.lock() else { return };
+        if state.pid != pid {
+            *state = Inspection { pid, ..Default::default() };
+        }
+        live.hooks = state.hooks.clone();
+        live.hooks_hidden = state.denied && !state.readable;
+        live.fossilize = state.fossilize;
+        if state.busy || state.at.is_some_and(|t| t.elapsed().as_secs() < INSPECT_EVERY_SECS) {
+            return;
+        }
+        state.busy = true;
+        state.at = Some(Instant::now());
+        let shared = self.inspection.clone();
+        crate::spawn("fps-hooks", move || {
+            let modules = crate::hitch_apps::sys::modules(pid);
+            let fossilize = crate::hitch_apps::sys::environment(pid).is_some_and(|env| crate::hitch_apps::fossilize_per_frame(&env));
+            let Ok(mut state) = shared.lock() else { return };
+            if state.pid != pid {
+                return;
+            }
+            state.busy = false;
+            match modules {
+                Some(list) => {
+                    state.readable = true;
+                    merge_hooks(&mut state.hooks, crate::hitch_apps::hooks_in(&list));
+                }
+                None => state.denied = true,
+            }
+            state.fossilize |= fossilize;
+        });
     }
 
     /// Silnik gry z pliku `exe`; pierwsze pytanie uruchamia rozpoznanie w tle
@@ -1569,6 +1706,10 @@ impl Meter {
             engine: live.engine,
             log: live.log,
             memory: live.memory,
+            hooks: live.hooks,
+            hooks_hidden: live.hooks_hidden,
+            fossilize: live.fossilize,
+            background: live.background,
         };
         self.history.push(run.clone());
         Some(run)
@@ -1998,7 +2139,7 @@ mod cause_tests {
             classify((1000, 100.0), 7, &ctx, 1.0, &driver)
         };
         let hog = |pid: u32, name: &str, cores: f32| Hog { pid, name: name.into(), cores };
-        let sample = |load: f32, top: Vec<Hog>| CpuSample { from: 600, to: 1100, load, cpus: 16.0, top };
+        let sample = |load: f32, top: Vec<Hog>| CpuSample { from: 600, to: 1100, load, cpus: 16.0, top, known: Vec::new() };
         let entry = |at: i64| LogEntry { at, label: "disk 153".into(), detail: "\\Device\\Harddisk1\\DR1".into() };
 
         // Ustalony powód ograniczenia procesora; temperatura wygrywa z mocą,
@@ -2096,9 +2237,31 @@ mod cause_tests {
         assert_eq!(run(&|c| c.cpu_sample(sample(0.85, vec![hog(300, "encoder.exe", 2.0)]))), Cause::Unknown);
         // Odcinek pomiaru poza oknem zacięcia.
         assert_eq!(
-            run(&|c| c.cpu_sample(CpuSample { from: 0, to: 500, load: 0.9, cpus: 16.0, top: vec![hog(300, "encoder.exe", 6.0)] })),
+            run(&|c| c.cpu_sample(CpuSample { from: 0, to: 500, load: 0.9, cpus: 16.0, top: vec![hog(300, "encoder.exe", 6.0)], known: Vec::new() })),
             Cause::Unknown
         );
+        // Program w tle z katalogu (RGB), który pracował w odcinku okna -
+        // tylko gdy nic innego nie tłumaczy zacięcia.
+        let known = |cores: f32| CpuSample { from: 600, to: 1100, load: 0.3, cpus: 16.0, top: Vec::new(), known: vec![hog(500, "Corsair iCUE", cores), hog(501, "Microsoft Edge WebView2", 0.06)] };
+        assert_eq!(run(&|c| c.cpu_sample(known(0.1))), Cause::Background("Corsair iCUE".into()));
+        assert_eq!(run(&|c| c.cpu_sample(known(0.05))), Cause::Background("Microsoft Edge WebView2".into()));
+        assert_eq!(
+            run(&|c| {
+                c.cpu_sample(known(0.1));
+                c.limited(500, 1000, Limit::Power("PL1"));
+            }),
+            Cause::PowerLimit("PL1".into())
+        );
+        assert_eq!(
+            run(&|c| c.cpu_sample(CpuSample { from: 0, to: 500, ..known(0.1) })),
+            Cause::Unknown
+        );
+        // Lista programów w tle działających w trakcie pomiaru, bez powtórzeń.
+        let mut ctx = Context::default();
+        ctx.background_running(["iCUE.exe", "lghub.exe", "Corsair.Service.exe", "game.exe"].iter().filter_map(|n| crate::hitch_apps::background(n)));
+        let list = ctx.background_list();
+        assert_eq!(list.iter().map(|b| b.product.as_str()).collect::<Vec<_>>(), ["Corsair iCUE", "Logitech G HUB"]);
+        assert_eq!(list[0].group, crate::hitch_apps::Group::Rgb);
         // Antywirus innego producenta zajmujący pół rdzenia.
         assert_eq!(run(&|c| c.cpu_sample(sample(0.2, vec![hog(400, "ekrn.exe", 0.6)]))), Cause::Antivirus);
         assert!(is_antivirus("MsMpEng.exe") && !is_antivirus("game.exe"));
