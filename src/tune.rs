@@ -1428,6 +1428,24 @@ impl NicPower {
                 .all(|p| p.allow != "Enabled" && p.suspend != "Enabled")
     }
 
+    /// Selective Suspend z Get-NetAdapterPowerManagement da się zmienić tylko
+    /// wtedy, gdy sterownik ma słowo kluczowe *SelectiveSuspend (wtedy i tak
+    /// obsługuje je `adv`). Bez niego, np. Realtek 2.5GbE na PCIe, Windows
+    /// zgłasza "Enabled", przyjmuje Set-NetAdapterPowerManagement bez błędu,
+    /// a stan się nie zmienia - nawet po wpisie w rejestrze i restarcie karty.
+    fn settable(mut self) -> Self {
+        for p in &mut self.pm {
+            let keyword = self
+                .adv
+                .iter()
+                .any(|k| k.name == p.name && k.keyword == "*SelectiveSuspend");
+            if !keyword {
+                p.suspend = "Unsupported".into();
+            }
+        }
+        self
+    }
+
     fn empty(&self) -> bool {
         self.adv.is_empty()
             && self
@@ -1490,7 +1508,9 @@ fn nic_power() -> Result<NicPower, String> {
          ConvertTo-Json -InputObject @{{ adv = $adv; pm = $pm }} -Compress -Depth 4"
     );
     let out = powershell(&script)?;
-    serde_json::from_str(out.trim()).map_err(|e| e.to_string())
+    serde_json::from_str::<NicPower>(out.trim())
+        .map(NicPower::settable)
+        .map_err(|e| e.to_string())
 }
 
 /// Zapisuje stan `target` (słowa kluczowe i zarządzanie energią) na kartach.
@@ -2717,6 +2737,37 @@ mod tests {
     fn guid_roundtrip() {
         let s = "e9a42b02-d5df-448d-aa00-03f14749eb61";
         assert_eq!(Guid::parse(s).text(), s);
+    }
+
+    /// Selective Suspend bez słowa kluczowego sterownika nie jest do zmiany.
+    #[test]
+    fn nic_suspend_needs_driver_keyword() {
+        use super::{NicKeyword, NicPm, NicPower};
+        let pm = |name: &str| NicPm {
+            name: name.into(),
+            allow: "Disabled".into(),
+            suspend: "Enabled".into(),
+        };
+        let p = NicPower {
+            adv: vec![NicKeyword {
+                name: "USB".into(),
+                keyword: "*SelectiveSuspend".into(),
+                value: "1".into(),
+            }],
+            pm: vec![pm("Ethernet"), pm("USB")],
+        }
+        .settable();
+        assert_eq!(p.pm[0].suspend, "Unsupported");
+        assert_eq!(p.pm[1].suspend, "Enabled");
+        assert!(!p.off());
+
+        let realtek = NicPower {
+            adv: Vec::new(),
+            pm: vec![pm("Ethernet")],
+        }
+        .settable();
+        assert!(realtek.off());
+        assert!(!realtek.text().contains("Selective"));
     }
 
     /// Odczyt wszystkich pozycji bez zmian: `cargo test tune_read -- --ignored --nocapture`.
