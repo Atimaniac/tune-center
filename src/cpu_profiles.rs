@@ -112,6 +112,22 @@ pub struct Settings {
 /// Błąd operacji na profilach (gotowy komunikat dla użytkownika).
 pub type Error = String;
 
+/// Czy profil zapisany na procesorze `saved` pasuje do procesora `current`.
+/// Ten sam procesor bywa opisany różnie: CPUID podaje "Intel(R) Core(TM)",
+/// Windows często "Intel® Core™", a w próbkach inżynierskich nazwa zależy
+/// od tego, czy w chwili startu programu Windows (albo zadanie użytkownika)
+/// zdążył już wpisać właściwą nazwę do rejestru. Porównywany jest więc sam
+/// model ("i7-13850HX"), bez znaków towarowych i generacji.
+pub fn same_cpu(saved: &str, current: &str) -> bool {
+    let (saved, current) = (saved.trim(), current.trim());
+    if saved.is_empty() || saved == current {
+        return true;
+    }
+    let model = |name: &str| crate::hw_names::cpu_model(name).to_ascii_lowercase();
+    let (a, b) = (model(saved), model(current));
+    !a.is_empty() && a == b
+}
+
 /// Sprawdza i porządkuje nazwę profilu.
 pub fn clean_name(name: &str) -> Result<String, Error> {
     let name = name.trim();
@@ -263,6 +279,22 @@ mod tests {
         // Nieistniejący profil nie może zostać startowym.
         s.set_startup(Some("Brak"));
         assert_eq!(s.startup, None);
+    }
+
+    #[test]
+    fn same_processor_under_different_names() {
+        // Nazwa z rejestru (po nadpisaniu) i nazwa zastępcza próbki
+        // inżynierskiej z CPUID - ten sam procesor.
+        assert!(same_cpu("Intel® Core™ i7-13850HX", "Intel(R) Core(TM) i7-13850HX"));
+        assert!(same_cpu("Intel(R) Core(TM) i7-13850HX", " Intel® Core™ i7-13850HX "));
+        assert!(same_cpu("13th Gen Intel(R) Core(TM) i7-13700K", "Intel® Core™ i7-13700K"));
+        assert!(same_cpu("Intel(R) Core(TM) Ultra 7 265K", "Intel® Core™ Ultra 7 265K"));
+        // Profil bez nazwy procesora (starszy zapis) pasuje zawsze.
+        assert!(same_cpu("", "Intel(R) Core(TM) i7-13850HX"));
+        // Inny model to inny procesor.
+        assert!(!same_cpu("Intel® Core™ i7-13850HX", "Intel(R) Core(TM) i7-13700HX"));
+        assert!(!same_cpu("Intel(R) Core(TM) i9-14900K", "Intel(R) Core(TM) i9-14900KF"));
+        assert!(!same_cpu("Intel(R) Core(TM) i7-13850HX", "Genuine Intel(R) 0000"));
     }
 
     #[test]

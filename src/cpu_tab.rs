@@ -959,7 +959,7 @@ impl IntelTab {
 
     /// Profil z innego procesora nie jest stosowany (inne mnożniki i domeny).
     fn check_cpu(&self, profile: &Profile) -> Result<(), String> {
-        if profile.cpu.is_empty() || profile.cpu == self.info.name.trim() {
+        if cpu_profiles::same_cpu(&profile.cpu, &self.info.name) {
             Ok(())
         } else {
             Err(crate::trf!(
