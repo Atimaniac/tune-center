@@ -808,6 +808,60 @@ fn launch(exe: &Path, stop: &AtomicBool, wake: &(impl Fn() + Send + Sync)) -> Re
     }
 }
 
+/// Jak skończył się przebieg testu uruchomiony przez `run_blocking`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ran {
+    Result(RunResult),
+    /// Okno testu zamknięte przed końcem (kod wyjścia 0, brak wyniku).
+    Closed,
+    /// Test zakończył się błędem bez wyniku (awaria, utrata urządzenia).
+    Crashed,
+    /// Test nie skończył się w wyznaczonym czasie (zawieszenie).
+    TimedOut,
+    /// Przerwany flagą `stop`.
+    Stopped,
+}
+
+/// Test jest zainstalowany na tym komputerze.
+pub fn is_installed() -> bool {
+    installed().is_some()
+}
+
+/// Uruchamia zainstalowany test i czeka na koniec w wywołującym wątku.
+/// `tick` jest wołane co 250 ms (odczyty karty w trakcie testu).
+pub fn run_blocking(stop: &AtomicBool, timeout: Duration, mut tick: impl FnMut()) -> Result<Ran, String> {
+    let (_, exe) = installed().ok_or_else(|| tr("test Tune Mark nie jest zainstalowany", "the Tune Mark benchmark is not installed").to_owned())?;
+    let result = dir().ok_or_else(|| tr("brak folderu danych programu", "no program data folder").to_owned())?.join("result.json");
+    let _ = std::fs::remove_file(&result);
+    let mut arg = std::ffi::OsString::from(RESULT_ARG);
+    arg.push(&result);
+    let mut child = std::process::Command::new(&exe)
+        .arg(arg)
+        .current_dir(exe.parent().unwrap_or(Path::new(".")))
+        .spawn()
+        .map_err(|e| crate::trf!("nie udało się uruchomić testu ({e})", "could not start the benchmark ({e})"))?;
+    let started = std::time::Instant::now();
+    let mut timed_out = false;
+    let limit = AtomicBool::new(false);
+    let ended = wait(&mut child, &limit, || {
+        tick();
+        if stop.load(Relaxed) {
+            limit.store(true, Relaxed);
+        } else if started.elapsed() > timeout {
+            timed_out = true;
+            limit.store(true, Relaxed);
+        }
+    });
+    let parsed = std::fs::read_to_string(&result).ok().and_then(|t| parse_result(&t).ok());
+    Ok(match (ended, parsed) {
+        (None, _) if timed_out => Ran::TimedOut,
+        (None, _) => Ran::Stopped,
+        (Some(_), Some(r)) => Ran::Result(r),
+        (Some(true), None) => Ran::Closed,
+        (Some(false), None) => Ran::Crashed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

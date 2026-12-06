@@ -8,6 +8,7 @@ mod nvapi;
 pub(crate) mod nvml;
 mod sampler;
 mod sensors_view;
+mod undervolt;
 
 use crate::bridge::Snapshot;
 use crate::icons::Icon;
@@ -107,6 +108,8 @@ pub struct GpuTab {
     rebar: crate::rebar::Probe,
     /// Firmware GSP karty NVIDIA (stan i eksperymentalny przełącznik).
     gsp: crate::gsp::Panel,
+    /// Automatyczne szukanie undervoltu (karty Nvidia).
+    undervolt: undervolt::Search,
 }
 
 /// Okno pamięci większe niż 256 MB oznacza włączony Resizable BAR.
@@ -276,6 +279,7 @@ impl GpuTab {
             hags_pending: false,
             rebar: crate::rebar::Probe::start(),
             gsp: crate::gsp::Panel::new(!demo),
+            undervolt: Default::default(),
         };
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
@@ -1132,11 +1136,26 @@ impl GpuTab {
             ));
             return;
         }
+        // Auto undervolt: po zmianie krzywej przez szukanie wczytujemy ją z karty.
+        let mut searching = false;
+        if !self.demo && self.vendor() == Vendor::Nvidia {
+            let shared = self.undervolt.shared();
+            if shared.changed {
+                self.undervolt.seen();
+                self.reload();
+                if let (true, Some(pos)) = (shared.state.finished, shared.state.result) {
+                    self.curve.flat_from = shared.state.points.get(pos).map(|p| p.index);
+                }
+            }
+            let name = self.gpus.get(self.gpu).cloned().unwrap_or_default();
+            searching = undervolt::ui(&self.undervolt, ui, self.gpu, &name);
+            ui.add_space(6.0);
+        }
         let live = match (self.monitor.voltage_mv, self.monitor.core_mhz) {
             (Some(mv), Some(mhz)) => Some((mv, mhz)),
             _ => None,
         };
-        self.curve.ui(ui, live);
+        ui.add_enabled_ui(!searching, |ui| self.curve.ui(ui, live));
     }
 }
 

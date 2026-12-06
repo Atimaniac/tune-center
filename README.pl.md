@@ -155,6 +155,21 @@ niedostępne.
     punktu wyłącza to pilnowanie,
   - "Ten sam offset wszędzie" nadaje wszystkim punktom offset zaznaczonego,
   - szara linia to krzywa fabryczna, żółty krzyż to bieżący punkt pracy.
+- **Auto undervolt** (nad krzywą V/F, karty Nvidia): program sam szuka
+  najniższego napięcia rdzenia, przy którym karta trzyma fabryczny zegar pod
+  obciążeniem - ta sama wydajność, mniejszy pobór mocy. Najpierw test Tune
+  Mark na krzywej fabrycznej (punkt odniesienia: wynik, moc, zegar i napięcie
+  pod obciążeniem), potem schodzenie co 25 mV: punkt o niższym napięciu
+  dostaje zegar docelowy, a krzywa jest od niego wyrównana w prawo. Po
+  pierwszym nieudanym kroku (awaria albo zawieszenie testu, błąd sterownika
+  w dzienniku Windows, wynik niższy o ponad 3 %) krok pośredni 12,5 mV.
+  Wynik to najniższe udane napięcie plus 12,5 mV zapasu, potwierdzone dwoma
+  przebiegami. Tabela pokazuje dla każdego kroku wynik, moc, wynik na wat
+  i temperaturę. Pamięć karty nie jest zmieniana, zegar nie rośnie ponad
+  fabryczny, napięcie nie rośnie wcale. Stan jest zapisywany przed każdym
+  krokiem (`gpu-undervolt.json`): po zawieszeniu komputera karta ma
+  ustawienia fabryczne, a „Wznów” podejmuje szukanie z pominięciem tego
+  kroku. Wynik zapisz w profilu 1-5, żeby został po restarcie.
 - Zmiany trafiają do karty dopiero po kliknięciu **Zastosuj**. Zapis jest
   od razu odblokowany - nie ma już osobnego pola potwierdzenia.
 - **Profile 1-5**: kliknij "Zapisz" - numery od 1 do 5 zaczną pulsować -
