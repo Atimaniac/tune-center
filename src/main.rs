@@ -76,6 +76,7 @@ mod power;
 mod power_plan;
 mod present_mode;
 mod latency;
+mod setting_test;
 mod power_tab;
 mod radeon;
 mod rebar;
@@ -382,6 +383,8 @@ struct App {
     osd: osd::Osd,
     repair: repair::Panel,
     auto_tune: auto_tune::AutoTune,
+    /// TUNE > Test ustawień (Tune Mark, przebiegi ABAB).
+    setting_test: setting_test::Page,
     /// Zakładka BENCH (test wydajności procesora i karty graficznej).
     bench: bench_tab::BenchTab,
     /// Temperatura procesora z kafelków SENSORS (co sekundę).
@@ -553,6 +556,7 @@ impl App {
             whea: whea::Panel::default(),
             repair: Default::default(),
             auto_tune: Default::default(),
+            setting_test: Default::default(),
             osd: {
                 let ctx = cc.egui_ctx.clone();
                 osd::Osd::start(if demo { None } else { Some(osd_settings) }, move || ctx.request_repaint())
@@ -673,6 +677,7 @@ impl App {
                 "fps" => 4,
                 "osd" => 5,
                 "autotune" => 6,
+                "settingtest" => 7,
                 _ => 0,
             };
             self.gpu.open_page(&page);
@@ -1742,6 +1747,7 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         for (page, icon, label) in [
                             (6u8, Icon::Target, "Auto Tune"),
+                            (7, Icon::Flask, crate::i18n::tr("Test ustawień", "Setting test")),
                             (0, Icon::Options, "System"),
                             (1, Icon::Gauge, "Stutter"),
                             (4, Icon::Bench, "FPS"),
@@ -1782,6 +1788,11 @@ impl eframe::App for App {
                                 setup.push(crate::i18n::tr("rdzeń karty", "GPU core awake"));
                             }
                             self.fps.ui(ui, self.elevated, &setup.join(", "));
+                        }
+                        7 => {
+                            if self.setting_test.ui(ui, self.elevated) {
+                                self.tune.refresh();
+                            }
                         }
                         6 => {
                             let saved = &mut self.fans.config.auto_tune;

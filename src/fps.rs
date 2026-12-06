@@ -429,6 +429,11 @@ impl Context {
     }
 
     /// Początek albo koniec tworzenia potoku graficznego w wątku gry.
+    /// Długie procedury DPC i ISR w pomiarze: liczba i najdłuższa (ms).
+    pub fn dpc_summary(&self) -> (u32, f32) {
+        (self.dpcs.len() as u32, self.dpcs.iter().map(|d| d.1).fold(0.0, f32::max))
+    }
+
     pub fn pso(&mut self, at: i64, pid: u32, tid: u32, start: bool, ms_per_tick: f64) {
         if let Some(ms) = span(&mut self.pso_open, (pid, tid), at, start, ms_per_tick) {
             if self.psos.len() < 1_000_000 {
@@ -1431,7 +1436,7 @@ mod sys {
             enable_win32k(handle);
             // Gry z NVIDIA Reflex: znaczniki opóźnienia (włączenie dostawcy
             // uruchamia w grze wysyłanie sygnałów wejścia, jak w FrameView).
-            let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, 0, 0, 0, None) };
+            let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, u64::MAX, 0, 0, None) };
         }
         let context = Arc::as_ptr(collector) as usize;
         let keep = collector.clone();
@@ -1942,7 +1947,7 @@ impl Drop for Meter {
 
 /// Lokalna data i godzina "RRRR-MM-DD GG:MM".
 #[cfg(windows)]
-fn local_time() -> String {
+pub(crate) fn local_time() -> String {
     #[repr(C)]
     #[derive(Default)]
     struct SystemTime {

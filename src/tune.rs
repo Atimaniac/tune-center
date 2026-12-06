@@ -2377,7 +2377,7 @@ fn user_registry_item(key: &str) -> bool {
 
 /// Zmienia pozycję: `on` = wartość zalecana, `off` = oryginał.
 #[cfg(windows)]
-fn set(key: &str, on: bool) -> Result<(), String> {
+pub(crate) fn set(key: &str, on: bool) -> Result<(), String> {
     // Usunięte pozycje można tylko przywrócić do oryginału.
     if on && user_registry_item(key) {
         return Err(text(

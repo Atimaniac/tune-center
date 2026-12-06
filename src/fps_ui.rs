@@ -64,10 +64,7 @@ fn fps(v: f32) -> String {
 /// sygnały wejścia), początek klatki → ekran (pozostałe gry z Reflex) albo
 /// Present → ekran. Zwraca (ms, rodzaj miary: 0, 1, 2).
 fn latency_value(l: &crate::latency::Summary) -> Option<(f32, u8)> {
-    l.pc_latency
-        .map(|v| (v, 0))
-        .or(l.frame_to_display.map(|v| (v, 1)))
-        .or(l.queue_to_display.map(|v| (v, 2)))
+    l.headline()
 }
 
 /// "23,4 ms" albo "Present → ekran 9,1 ms".
@@ -110,7 +107,15 @@ fn latency_hint(l: &crate::latency::Summary) -> String {
             ms(l.pc_latency_p95),
             l.samples
         ));
-        lines.push(crate::trf!("  wejście → początek klatki: {}", "  input → frame start: {}", ms(l.input_to_start)));
+        if l.input_estimated {
+            lines.push(crate::trf!(
+                "  wejście → początek klatki: {} (szacunek: pół odstępu między klatkami gry - gra nie zapisuje chwili wysłania sygnału)",
+                "  input → frame start: {} (estimate: half the interval between the game's frames - the game does not log when the signal was sent)",
+                ms(l.input_to_start)
+            ));
+        } else {
+            lines.push(crate::trf!("  wejście → początek klatki: {}", "  input → frame start: {}", ms(l.input_to_start)));
+        }
         lines.push(crate::trf!("  początek klatki → Present (procesor): {}", "  frame start → Present (CPU): {}", ms(l.start_to_present)));
         lines.push(crate::trf!("  Present → ekran (karta, kolejka, kompozycja): {}", "  Present → screen (GPU, queue, composition): {}", ms(l.present_to_display)));
         lines.push(

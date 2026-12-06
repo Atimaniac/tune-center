@@ -43,6 +43,9 @@ struct Frame {
     sim_start: Option<i64>,
     /// Chwila wysłania sygnału wejścia, który przetworzyła ta klatka.
     input: Option<i64>,
+    /// Chwila wysłania znana ze zdarzenia PCLStatsInput (inaczej `input` to
+    /// chwila przetworzenia sygnału przez grę).
+    input_sent: bool,
     present_end: Option<i64>,
 }
 
@@ -53,6 +56,9 @@ pub struct Sample {
     pub start_to_present: f32,
     /// `None`: wyświetlenia nie dało się ustalić (np. pełny ekran wyłączny).
     pub present_to_display: Option<f32>,
+    /// „Wejście → początek klatki” oszacowane jako pół odstępu między
+    /// klatkami gry (gra nie zapisuje chwili wysłania sygnału).
+    pub estimated: bool,
 }
 
 #[derive(Default)]
@@ -68,6 +74,10 @@ struct Proc {
     /// Present (DXGI/D3D9) czekające na wyświetlenie - dla wszystkich gier.
     presents: VecDeque<i64>,
     present_to_display: Vec<f32>,
+    /// Odstępy między początkami kolejnych klatek gry (suma w taktach, liczba).
+    last_start: Option<i64>,
+    interval_sum: i64,
+    interval_count: u32,
     /// Proces wysłał choć jeden znacznik PCL.
     reflex: bool,
 }
@@ -100,11 +110,20 @@ impl Tracker {
 
     /// Znacznik etapu klatki `frame` z gry.
     pub fn marker(&mut self, pid: u32, frame: u64, kind: u64, at: i64) {
-        let wait = (DISPLAY_WAIT_MS / self.ms_per_tick.max(1e-9)) as i64;
+        let ms_per_tick = self.ms_per_tick;
+        let wait = (DISPLAY_WAIT_MS / ms_per_tick.max(1e-9)) as i64;
         let p = self.procs.entry(pid).or_default();
         p.reflex = true;
         match kind {
             SIMULATION_START => {
+                if let Some(prev) = p.last_start.filter(|prev| at > *prev) {
+                    // Przerwy (wczytywanie, menu) nie są odstępem między klatkami.
+                    if ((at - prev) as f64) < 100.0 / ms_per_tick.max(1e-9) {
+                        p.interval_sum += at - prev;
+                        p.interval_count += 1;
+                    }
+                }
+                p.last_start = Some(at);
                 p.frames.entry(frame).or_default().sim_start.get_or_insert(at);
             }
             PC_LATENCY_PING => {
@@ -114,7 +133,11 @@ impl Tracker {
                 while p.inputs.front().is_some_and(|t| *t <= at) {
                     input = p.inputs.pop_front();
                 }
-                p.frames.entry(frame).or_default().input.get_or_insert(input.unwrap_or(at));
+                let f = p.frames.entry(frame).or_default();
+                if f.input.is_none() {
+                    f.input = Some(input.unwrap_or(at));
+                    f.input_sent = input.is_some();
+                }
             }
             PRESENT_END => {
                 let f = p.frames.entry(frame).or_default();
@@ -193,8 +216,17 @@ impl Tracker {
         // Sygnał przetworzony po początku symulacji tej klatki: liczy się od
         // przetworzenia (klatka i tak go uwzględnia).
         let start = f.sim_start.unwrap_or(input).max(input);
+        // Bez chwili wysłania: sygnał czekał na przetworzenie średnio pół
+        // odstępu między klatkami (ruch myszy trafia w losową chwilę klatki).
+        let half_frame = self.procs.get(&pid).filter(|p| p.interval_count > 0).map(|p| (p.interval_sum as f64 / p.interval_count as f64 * self.ms_per_tick / 2.0) as f32);
+        let (input_to_start, estimated) = match (f.input_sent, half_frame) {
+            (true, _) => (self.ms(input, start), false),
+            (false, Some(h)) => (h, true),
+            (false, None) => (self.ms(input, start), true),
+        };
         let sample = Sample {
-            input_to_start: self.ms(input, start),
+            input_to_start,
+            estimated,
             start_to_present: self.ms(start, present),
             present_to_display: display.map(|d| self.ms(present, d)),
         };
@@ -231,6 +263,10 @@ pub struct Summary {
     /// Present → ekran ze znaczników gry (część PC Latency).
     #[serde(default)]
     pub present_to_display: Option<f32>,
+    /// „Wejście → początek klatki” oszacowane (pół odstępu między klatkami),
+    /// bo gra nie zapisuje chwili wysłania sygnału.
+    #[serde(default)]
+    pub input_estimated: bool,
     /// Liczba próbek PC Latency.
     #[serde(default)]
     pub samples: u32,
@@ -242,6 +278,27 @@ pub struct Summary {
     pub frame_to_display: Option<f32>,
     #[serde(default)]
     pub frame_to_display_p95: Option<f32>,
+}
+
+impl Summary {
+    /// Główna miara opóźnienia: (ms, rodzaj) - 0: PC Latency, 1: klatka →
+    /// ekran (gry z Reflex bez sygnałów wejścia), 2: Present → ekran.
+    /// Porównywać można tylko wartości tego samego rodzaju.
+    pub fn headline(&self) -> Option<(f32, u8)> {
+        self.pc_latency
+            .map(|v| (v, 0))
+            .or(self.frame_to_display.map(|v| (v, 1)))
+            .or(self.queue_to_display.map(|v| (v, 2)))
+    }
+}
+
+/// Nazwa rodzaju miary z `Summary::headline`.
+pub fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "PC Latency",
+        1 => crate::i18n::tr("Opóźnienie: klatka → ekran", "Latency: frame → screen"),
+        _ => crate::i18n::tr("Opóźnienie: Present → ekran", "Latency: Present → screen"),
+    }
 }
 
 fn mean(v: impl Iterator<Item = f32>) -> Option<f32> {
@@ -283,6 +340,7 @@ pub fn summarize(samples: &[Sample], queue: &[f32], frames: &[f32], reflex: bool
         start_to_present: mean(samples.iter().map(|s| s.start_to_present)),
         present_to_display: mean(samples.iter().filter_map(|s| s.present_to_display.filter(|d| *d < 1000.0))),
         samples: samples.len() as u32,
+        input_estimated: samples.iter().any(|s| s.estimated),
         queue_to_display,
         frame_to_display: mean(frames.iter().copied()),
         frame_to_display_p95: percentile(frames, 0.95),
@@ -389,6 +447,24 @@ mod tests {
         assert_eq!(s.samples, 0);
         assert_eq!(s.pc_latency, None);
         assert_eq!(s.frame_to_display, Some(11.0));
+    }
+
+    #[test]
+    fn input_wait_is_half_a_frame_without_send_time() {
+        let mut t = tracker();
+        // Klatki co 10 ms, sygnał przetworzony tuż po starcie klatki 3,
+        // bez zdarzenia wysłania.
+        for (i, start) in [100, 110, 120].into_iter().enumerate() {
+            t.marker(1, i as u64 + 1, SIMULATION_START, start);
+        }
+        t.marker(1, 3, PC_LATENCY_PING, 121);
+        t.marker(1, 3, PRESENT_END, 128);
+        t.displayed(1, 135);
+        let s = t.summary(1).unwrap();
+        assert!(s.input_estimated);
+        assert_eq!(s.input_to_start, Some(5.0));
+        assert_eq!(s.start_to_present, Some(7.0));
+        assert_eq!(s.pc_latency, Some(19.0));
     }
 
     #[test]

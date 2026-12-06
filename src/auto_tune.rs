@@ -352,6 +352,14 @@ pub fn pct(before: f32, after: f32) -> Option<f32> {
     (before > 0.0).then(|| (after / before - 1.0) * 100.0)
 }
 
+/// Opóźnienie przed i po zmianach, gdy oba pomiary mają tę samą miarę
+/// (PC Latency, klatka → ekran albo Present → ekran): (nazwa, przed, po).
+pub fn latency_pair(before: &Run, after: &Run) -> Option<(&'static str, f32, f32)> {
+    let (b, kb) = before.latency.as_ref()?.headline()?;
+    let (a, ka) = after.latency.as_ref()?.headline()?;
+    (kb == ka).then(|| (crate::latency::kind_name(ka), b, a))
+}
+
 /// Zacięcia na minutę pomiaru.
 pub fn hitches_per_min(r: &Run) -> f32 {
     if r.secs > 0.0 {
@@ -480,6 +488,19 @@ mod tests {
             display: None,
             latency: None,
         }
+    }
+
+    #[test]
+    fn latency_compared_only_with_same_measure() {
+        let lat = |pc: Option<f32>, queue: Option<f32>| Some(crate::latency::Summary { pc_latency: pc, queue_to_display: queue, ..Default::default() });
+        let (mut b, mut a) = (run(1, "g.exe", 60.0), run(2, "g.exe", 60.0));
+        b.latency = lat(Some(30.0), Some(9.0));
+        a.latency = lat(Some(25.0), Some(8.0));
+        assert_eq!(latency_pair(&b, &a), Some(("PC Latency", 30.0, 25.0)));
+        a.latency = lat(None, Some(8.0));
+        assert_eq!(latency_pair(&b, &a), None);
+        b.latency = None;
+        assert_eq!(latency_pair(&b, &a), None);
     }
 
     #[test]
@@ -952,6 +973,7 @@ pub(crate) fn comparison_ui(ui: &mut egui::Ui, c: &Comparison, id: &str) {
         (b.stats.jitter_ms > 0.0 && a.stats.jitter_ms > 0.0).then_some((tr("Płynność", "Smoothness"), b.stats.jitter_ms, a.stats.jitter_ms, " ms", false)),
         Some((tr("Zacięcia na minutę", "Hitches per minute"), hitches_per_min(b), hitches_per_min(a), "", false)),
         direct(b).zip(direct(a)).map(|(x, y)| (tr("Obraz bezpośrednio", "Picture directly"), x, y, " %", true)),
+        latency_pair(b, a).map(|(name, x, y)| (name, x, y, " ms", false)),
     ]
     .into_iter()
     .flatten()

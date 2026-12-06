@@ -829,15 +829,32 @@ pub fn is_installed() -> bool {
 
 /// Uruchamia zainstalowany test i czeka na koniec w wywołującym wątku.
 /// `tick` jest wołane co 250 ms (odczyty karty w trakcie testu).
-pub fn run_blocking(stop: &AtomicBool, timeout: Duration, mut tick: impl FnMut()) -> Result<Ran, String> {
+pub fn run_blocking(stop: &AtomicBool, timeout: Duration, tick: impl FnMut()) -> Result<Ran, String> {
+    run_blocking_with(stop, timeout, &[], tick)
+}
+
+/// Jak `run_blocking`, z dodatkowymi argumentami dla testu (np. ustawienia
+/// silnika `-ResX=640 -ResY=360 -windowed`).
+pub fn run_blocking_with(stop: &AtomicBool, timeout: Duration, args: &[String], mut tick: impl FnMut()) -> Result<Ran, String> {
     let (_, exe) = installed().ok_or_else(|| tr("test Tune Mark nie jest zainstalowany", "the Tune Mark benchmark is not installed").to_owned())?;
     let result = dir().ok_or_else(|| tr("brak folderu danych programu", "no program data folder").to_owned())?.join("result.json");
     let _ = std::fs::remove_file(&result);
     let mut arg = std::ffi::OsString::from(RESULT_ARG);
     arg.push(&result);
-    let mut child = std::process::Command::new(&exe)
-        .arg(arg)
-        .current_dir(exe.parent().unwrap_or(Path::new(".")))
+    let mut command = std::process::Command::new(&exe);
+    command.arg(arg).current_dir(exe.parent().unwrap_or(Path::new(".")));
+    // Argumenty silnika (np. -ResX=640) w postaci
+    // dosłownej - Unreal czyta cudzysłowy wewnątrz argumentu.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for a in args {
+            command.raw_arg(a);
+        }
+    }
+    #[cfg(not(windows))]
+    command.args(args);
+    let mut child = command
         .spawn()
         .map_err(|e| crate::trf!("nie udało się uruchomić testu ({e})", "could not start the benchmark ({e})"))?;
     let started = std::time::Instant::now();

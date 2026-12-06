@@ -724,9 +724,41 @@ obce biblioteki bez podpisu).
 **Różnica przed i po**: program zapamiętuje, kiedy zastosowano zmiany
 (`auto_tune` w `tunecenter-config.json`). Gdy jest pomiar gry na stronie FPS
 sprzed zmian i pomiar tej samej gry po nich, strona pokazuje tabelę: średni
-FPS, 1% low, 0,1% low, płynność, zacięcia na minutę i udział klatek
-wyświetlanych bezpośrednio, ze zmianą w procentach (zielony = lepiej). To
-faktyczna różnica na tym komputerze, a nie obietnica.
+FPS, 1% low, 0,1% low, płynność, zacięcia na minutę, udział klatek
+wyświetlanych bezpośrednio i opóźnienie (gdy oba pomiary mają tę samą miarę:
+PC Latency, klatka → ekran albo Present → ekran), ze zmianą w procentach
+(zielony = lepiej). To faktyczna różnica na tym komputerze, a nie obietnica.
+
+## TUNE - Test ustawień (Tune Mark)
+
+Sprawdza, czy ustawienie ze strony System naprawdę coś zmienia na tym
+komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie 4 razy
+naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą (naprzemienność
+usuwa wpływ nagrzewania, dwa przebiegi wariantu pokazują rozrzut). Gdy
+zalecana wartość jest już ustawiona, test sprawdza powrót do oryginału. Po
+każdym przebiegu ze zmianą i po teście ustawienie wraca do stanu sprzed
+testu. Testowane są tylko ustawienia działające bez restartu (bez sieci,
+myszy, podświetlenia i szybkiego uruchamiania).
+
+W tle każdego przebiegu:
+
+- klatki i opóźnienie przez ETW (jak na stronie FPS),
+- **reakcja systemu**: wątek o wysokim priorytecie budzony co 1 ms przez
+  zegar wysokiej rozdzielczości - spóźnienie obudzenia (średnio, 99.
+  percentyl). Zależy od timera, stanów uśpienia procesora, parkowania rdzeni
+  i priorytetów, czyli tego samego, co opóźnia obsługę myszy,
+- najdłuższe DPC/ISR sterowników (sesja jądra) i moc karty,
+- opcjonalnie **obciążenie w tle**: wątki po 3 ms pracy i 3 ms przerwy na
+  czwartej części procesorów logicznych (udają przeglądarkę i komunikator),
+- opcjonalnie **ograniczenie przez procesor**: test w oknie 640×360
+  (`-ResX`, `-ResY`, `-windowed`), żeby karta nie zasłaniała zmian Windows
+  (RTX 5070: 960×540 dało 97 FPS zamiast 43).
+
+Zmiana jest **wyraźna**, gdy przekracza próg (wynik i FPS 2 %, 1% low 3 %,
+płynność i opóźnienie 5 %, reakcja systemu 10 %, DPC 15 %) i rozrzut między
+przebiegami tego samego wariantu. Ocena: lepiej, gorzej, mieszane albo bez
+wyraźnej różnicy. Wyniki zapisuje `setting-tests.json`. Jedno ustawienie to
+ok. 5-6 minut. Globalny limit FPS sterownika ogranicza też Tune Mark.
 
 ## TUNE - System (opóźnienia i DPC)
 
@@ -914,7 +946,10 @@ Kafelek **Opóźnienie** (i kolumna w historii):
   ({0D216F06-82A6-4D49-BC4F-8F38AE56EFAB}), a biblioteka gry sama wysyła co
   100-300 ms sygnał wejścia i oznacza klatkę, która go obsłużyła. W podpowiedzi
   jest rozbicie: wejście → początek klatki, początek klatki → Present
-  (procesor), Present → ekran (karta, kolejka, kompozycja) i 95. percentyl;
+  (procesor), Present → ekran (karta, kolejka, kompozycja) i 95. percentyl.
+  Gdy gra nie zapisuje chwili wysłania sygnału (np. Call of Duty), czas
+  wejście → początek klatki jest szacowany jako pół odstępu między klatkami
+  gry i oznaczony jako szacunek;
 - w grach z Reflex, które nie wysyłają sygnałów wejścia (np. Active Matter),
   to **klatka → ekran**: od początku symulacji klatki (w grach z Reflex to
   chwila odczytu myszy i klawiatury) do wstawienia jej na ekran, dla każdej
