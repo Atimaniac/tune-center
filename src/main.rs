@@ -75,6 +75,7 @@ mod oled_fix;
 mod power;
 mod power_plan;
 mod present_mode;
+mod latency;
 mod power_tab;
 mod radeon;
 mod rebar;

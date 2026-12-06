@@ -905,6 +905,29 @@ ms). Pokazuje nierówne tempo klatek, którego nie widać w średnim FPS ani w
 równe klatki po 5 ms - 0 ms. Mniej znaczy płynniej. W historii obok wartości
 jest zmiana wobec poprzedniego pomiaru tej samej gry.
 
+Kafelek **Opóźnienie** (i kolumna w historii):
+
+- w grach z NVIDIA Reflex (biblioteka PCL, np. Call of Duty, Active Matter)
+  to **PC Latency** (gdy gra wysyła sygnały wejścia biblioteki), ta sama miara co w NVIDIA FrameView: od sygnału wejścia
+  do wstawienia klatki na ekran, bez czasu rysowania obrazu przez monitor.
+  W trakcie pomiaru program włącza dostawcę ETW „PCLStatsTraceLoggingProvider”
+  ({0D216F06-82A6-4D49-BC4F-8F38AE56EFAB}), a biblioteka gry sama wysyła co
+  100-300 ms sygnał wejścia i oznacza klatkę, która go obsłużyła. W podpowiedzi
+  jest rozbicie: wejście → początek klatki, początek klatki → Present
+  (procesor), Present → ekran (karta, kolejka, kompozycja) i 95. percentyl;
+- w grach z Reflex, które nie wysyłają sygnałów wejścia (np. Active Matter),
+  to **klatka → ekran**: od początku symulacji klatki (w grach z Reflex to
+  chwila odczytu myszy i klawiatury) do wstawienia jej na ekran, dla każdej
+  klatki, ze średnią i 95. percentylem;
+- w pozostałych grach to **Present → ekran**: od wywołania Present do
+  wstawienia klatki na ekran (Win32k, stan tokenu „InFrame”; najnowsza klatka
+  oddana przed tą chwilą). Zmieniają to m.in. Low Latency, limit FPS, V-Sync
+  i tryb okna.
+
+W pełnym ekranie wyłącznym Windows nie zgłasza wyświetlenia klatki - wtedy
+jest tylko część do Present. Historia porównuje opóźnienie z poprzednim
+pomiarem tej samej gry tą samą miarą.
+
 Wiersz **Obraz** mówi, jak klatki gry trafiały na ekran (zdarzenia Windows
 o ramkach pulpitu, Win32k i DxgKrnl): **bezpośrednio** (flip niezależny -
 bez kompozycji pulpitu, najmniejsze opóźnienie, działa G-SYNC/FreeSync),

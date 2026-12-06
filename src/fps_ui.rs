@@ -60,6 +60,78 @@ fn fps(v: f32) -> String {
     }
 }
 
+/// Główna miara opóźnienia: PC Latency (gry z NVIDIA Reflex, które wysyłają
+/// sygnały wejścia), początek klatki → ekran (pozostałe gry z Reflex) albo
+/// Present → ekran. Zwraca (ms, rodzaj miary: 0, 1, 2).
+fn latency_value(l: &crate::latency::Summary) -> Option<(f32, u8)> {
+    l.pc_latency
+        .map(|v| (v, 0))
+        .or(l.frame_to_display.map(|v| (v, 1)))
+        .or(l.queue_to_display.map(|v| (v, 2)))
+}
+
+/// "23,4 ms" albo "Present → ekran 9,1 ms".
+fn latency_text(l: &crate::latency::Summary) -> String {
+    match latency_value(l) {
+        Some((v, 0)) => format!("{v:.1} ms"),
+        Some((v, 1)) => crate::trf!("klatka → ekran {v:.1} ms", "frame → screen {v:.1} ms", v = v),
+        Some((v, _)) => crate::trf!("Present → ekran {v:.1} ms", "Present → screen {v:.1} ms", v = v),
+        None if l.reflex => tr("Reflex - czekam na próbki", "Reflex - waiting for samples").to_owned(),
+        None => "-".to_owned(),
+    }
+}
+
+/// Rozbicie opóźnienia i opis miary.
+fn latency_hint(l: &crate::latency::Summary) -> String {
+    let ms = |v: Option<f32>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
+    let mut lines = Vec::new();
+    if l.reflex && l.frame_to_display.is_some() {
+        lines.push(crate::trf!(
+            "Klatka → ekran: {} (95. percentyl {}) - od początku symulacji klatki w grze (w grach z Reflex to chwila odczytu myszy i klawiatury) do wstawienia klatki na ekran: procesor, render na karcie, kolejka i kompozycja. Mierzone dla każdej klatki ze znaczników NVIDIA Reflex.",
+            "Frame → screen: {} (95th percentile {}) - from the start of the frame's simulation in the game (in Reflex games the moment mouse and keyboard are read) to the frame being put on screen: CPU, GPU render, queue and composition. Measured for every frame from the NVIDIA Reflex markers.",
+            ms(l.frame_to_display),
+            ms(l.frame_to_display_p95)
+        ));
+    }
+    if l.reflex && l.samples == 0 {
+        lines.push(
+            tr(
+                "Ta gra nie wysyła sygnałów wejścia biblioteki Reflex (PCLStatsInput), więc pełnego PC Latency nie da się policzyć - brakuje czasu od ruchu myszy do początku klatki, zwykle około połowy czasu klatki.",
+                "This game does not send the Reflex library's input signals (PCLStatsInput), so the full PC Latency cannot be calculated - the time from mouse movement to the frame start is missing, usually about half a frame time.",
+            )
+            .to_owned(),
+        );
+    }
+    if l.reflex && l.samples > 0 {
+        lines.push(crate::trf!(
+            "PC Latency (jak w NVIDIA FrameView): {} (95. percentyl {}), próbek: {}.",
+            "PC Latency (as in NVIDIA FrameView): {} (95th percentile {}), samples: {}.",
+            ms(l.pc_latency),
+            ms(l.pc_latency_p95),
+            l.samples
+        ));
+        lines.push(crate::trf!("  wejście → początek klatki: {}", "  input → frame start: {}", ms(l.input_to_start)));
+        lines.push(crate::trf!("  początek klatki → Present (procesor): {}", "  frame start → Present (CPU): {}", ms(l.start_to_present)));
+        lines.push(crate::trf!("  Present → ekran (karta, kolejka, kompozycja): {}", "  Present → screen (GPU, queue, composition): {}", ms(l.present_to_display)));
+        lines.push(
+            tr(
+                "Gra ma NVIDIA Reflex: w trakcie pomiaru biblioteka gry sama wysyła co 100-300 ms sygnał wejścia i oznacza klatkę, która go obsłużyła. Bez czasu rysowania obrazu przez monitor. W pełnym ekranie wyłącznym Windows nie podaje chwili wyświetlenia - wtedy jest tylko część do Present.",
+                "The game has NVIDIA Reflex: during the run the game's library sends an input signal every 100-300 ms and marks the frame that handled it. Excludes the monitor's scan-out. In exclusive fullscreen Windows does not report when a frame is shown - then only the part up to Present is available.",
+            )
+            .to_owned(),
+        );
+    }
+    if let Some(q) = l.queue_to_display {
+        lines.push(crate::trf!(
+            "Present → ekran: {q:.1} ms - od oddania klatki przez grę do wstawienia jej na ekran: render na karcie, kolejka klatek i kompozycja pulpitu. Mniej = mniejsze opóźnienie; zmieniają to m.in. Low Latency, limit FPS, V-Sync i tryb okna. Mierzone w każdej grze, która nie jest w pełnym ekranie wyłącznym.",
+            "Present → screen: {q:.1} ms - from the game handing over a frame to it being put on screen: GPU render, frame queue and desktop composition. Lower = less latency; it changes with Low Latency, FPS limits, V-Sync and window mode. Measured in every game that is not in exclusive fullscreen.",
+            q = q
+        ));
+    }
+    lines.push(tr("W historii w nawiasie zmiana wobec poprzedniego pomiaru tej gry (ujemna = mniejsze opóźnienie).", "In the history, the change against the previous run of the same game is in brackets (negative = lower latency).").to_owned());
+    lines.join("\n")
+}
+
 /// Płynność: "0,42 ms".
 fn jitter_text(ms: f32) -> String {
     format!("{ms:.2} ms")
@@ -529,6 +601,9 @@ impl Meter {
                     ),
                 );
                 tile(ui, tr("Płynność", "Smoothness"), jitter_text(s.jitter_ms), theme::text(), jitter_hint());
+                if let Some(l) = live.latency.as_ref() {
+                    tile(ui, tr("Opóźnienie", "Latency"), latency_text(l), theme::text(), &latency_hint(l));
+                }
                 tile(ui, tr("Czas", "Time"), duration(live.secs), theme::text(), tr("Czas od kliknięcia Start.", "Time since Start was clicked."));
             });
             if !live.causes.is_empty() {
@@ -581,7 +656,7 @@ impl Meter {
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::Grid::new("fps_runs").striped(true).num_columns(16).spacing([18.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("fps_runs").striped(true).num_columns(17).spacing([18.0, 6.0]).show(ui, |ui| {
                 for title in [
                     tr("Data", "Date"),
                     tr("Gra", "Game"),
@@ -593,6 +668,7 @@ impl Meter {
                     "Min",
                     tr("Zacięcia", "Hitches"),
                     tr("Płynność", "Smoothness"),
+                    tr("Opóźnienie", "Latency"),
                     tr("Przyczyny zacięć", "Hitch causes"),
                     tr("Dziennik Windows", "Windows log"),
                     tr("Obraz", "Picture"),
@@ -661,6 +737,31 @@ impl Meter {
                         ui.label(RichText::new(text).color(color)).on_hover_text(jitter_hint());
                     } else {
                         ui.label(RichText::new("-").color(theme::muted()));
+                    }
+                    // Opóźnienie i jego zmiana wobec poprzedniego pomiaru tej gry tą
+                    // samą miarą (mniej = lepiej).
+                    match r.latency.as_ref().and_then(|l| latency_value(l).map(|v| (l, v))) {
+                        Some((l, (value, pc))) => {
+                            let before = previous(runs, i).and_then(|p| p.latency.as_ref()).and_then(latency_value).filter(|(_, b_pc)| *b_pc == pc);
+                            let (text, color) = match before {
+                                Some((b, _)) if b > 0.0 => {
+                                    let pct = (value / b - 1.0) * 100.0;
+                                    let color = if pct <= -5.0 {
+                                        theme::ok()
+                                    } else if pct >= 5.0 {
+                                        theme::warn()
+                                    } else {
+                                        theme::text()
+                                    };
+                                    (format!("{} ({pct:+.0} %)", latency_text(l)), color)
+                                }
+                                _ => (latency_text(l), theme::text()),
+                            };
+                            ui.label(RichText::new(text).size(12.0).color(color)).on_hover_text(latency_hint(l));
+                        }
+                        None => {
+                            ui.label(RichText::new("-").color(theme::muted()));
+                        }
                     }
                     if r.causes.is_empty() {
                         ui.label(RichText::new("-").color(theme::muted()));

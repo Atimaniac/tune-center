@@ -193,9 +193,11 @@ impl Tracker {
     /// Zmiana stanu ramki (Win32k TokenStateChanged): przy pobraniu przez
     /// DWM liczy tryb (flip niezależny albo kompozycja), przy odrzuceniu -
     /// klatkę odrzuconą.
-    pub fn state(&mut self, luid: u64, count: u32, bind: u64, state: u64, independent: bool) {
+    /// Zwraca proces, gdy jego klatka właśnie trafiła na ekran (pierwszy
+    /// stan „InFrame” tokenu).
+    pub fn state(&mut self, luid: u64, count: u32, bind: u64, state: u64, independent: bool) -> Option<u32> {
         let key = (luid, count, bind);
-        let Some((pid, counted)) = self.tokens.get(&key).copied() else { return };
+        let (pid, counted) = self.tokens.get(&key).copied()?;
         let modes = self.modes.entry(pid).or_default();
         match state {
             STATE_IN_FRAME if !counted => {
@@ -205,6 +207,7 @@ impl Tracker {
                     modes.composed += 1;
                 }
                 self.tokens.insert(key, (pid, true));
+                return Some(pid);
             }
             STATE_DISCARDED => {
                 if !counted {
@@ -217,6 +220,7 @@ impl Tracker {
             }
             _ => {}
         }
+        None
     }
 
     /// Flip klasyczny procesu `pid` (DxgKrnl Flip) - pełny ekran wyłączny.

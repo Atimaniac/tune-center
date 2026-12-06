@@ -279,6 +279,8 @@ pub struct Context {
     background: std::collections::BTreeMap<String, crate::hitch_apps::Group>,
     /// Tryby wyświetlania klatek każdego procesu (bezpośrednio, kompozycja).
     pub display: crate::present_mode::Tracker,
+    /// Opóźnienie: znaczniki NVIDIA Reflex (PCL) i Present → ekran.
+    pub latency: crate::latency::Tracker,
     /// Liczba odebranych zdarzeń każdego z czterech źródeł (diagnostyka).
     pub raw: [u64; 4],
 }
@@ -770,7 +772,9 @@ impl Collector {
 
     /// Zbieracz pamiętający najwyżej `cap` ostatnich klatek procesu.
     pub fn with_cap(ms_per_tick: f64, cap: usize) -> Self {
-        Self { procs: HashMap::new(), ms_per_tick, cap: cap.max(2), context: Context::default() }
+        let mut context = Context::default();
+        context.latency.set_tick(ms_per_tick);
+        Self { procs: HashMap::new(), ms_per_tick, cap: cap.max(2), context }
     }
 
     pub fn add(&mut self, pid: u32, source: Source, timestamp: i64) {
@@ -910,6 +914,9 @@ pub struct Run {
     /// pulpitu, pełny ekran wyłączny, kopia; i klatki odrzucone.
     #[serde(default)]
     pub display: Option<crate::present_mode::Modes>,
+    /// Opóźnienie: PC Latency (gry z NVIDIA Reflex) i Present → ekran.
+    #[serde(default)]
+    pub latency: Option<crate::latency::Summary>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     #[serde(default)]
     pub background: Vec<BackgroundApp>,
@@ -994,6 +1001,28 @@ mod sys {
     /// DxgKrnl: kopia klatki do bufora DWM (Blit) i flip klasyczny (Flip).
     const DXGKRNL_BLIT: u16 = 166;
     const DXGKRNL_FLIP: u16 = 168;
+    /// Znaczniki opóźnienia gier z NVIDIA Reflex (biblioteka PCL, TraceLogging).
+    const PCL: GUID = GUID::from_u128(0x0D216F06_82A6_4D49_BC4F_8F38AE56EFAB);
+
+    /// Układ pól zdarzenia TraceLogging: wszystkie mają numer 0, więc
+    /// rozróżniamy je po opisie pól dołączonym do zdarzenia.
+    fn tracelogging_layout(r: &EVENT_RECORD) -> Option<crate::present_mode::Layout> {
+        use std::hash::{Hash, Hasher};
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<Mutex<HashMap<u64, Option<crate::present_mode::Layout>>>> = OnceLock::new();
+        const EXT_SCHEMA_TL: u16 = 11;
+        let items: &[windows::Win32::System::Diagnostics::Etw::EVENT_HEADER_EXTENDED_DATA_ITEM] = if r.ExtendedData.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(r.ExtendedData, r.ExtendedDataCount as usize) }
+        };
+        let schema = items.iter().find(|i| i.ExtType == EXT_SCHEMA_TL)?;
+        let bytes = unsafe { std::slice::from_raw_parts(schema.DataPtr as *const u8, schema.DataSize as usize) };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+        cache.entry(hasher.finish()).or_insert_with(|| crate::present_mode::sys::record_layout(r)).clone()
+    }
 
     /// Układ pól zdarzenia (z opisu TDH, raz na rodzaj i wersję zdarzenia).
     fn event_layout(r: &EVENT_RECORD) -> Option<crate::present_mode::Layout> {
@@ -1174,7 +1203,24 @@ mod sys {
         };
         if let Some(source) = source {
             if let Ok(mut c) = collector.lock() {
+                if source == Source::Api {
+                    c.context.latency.present(h.ProcessId, h.TimeStamp);
+                }
                 c.add(h.ProcessId, source, h.TimeStamp);
+            }
+            return;
+        }
+
+        // Znaczniki opóźnienia z gier z NVIDIA Reflex.
+        if h.ProviderId == PCL {
+            let Some(layout) = tracelogging_layout(r) else { return };
+            let field = |name: &str| layout.uint(data, name);
+            if let Ok(mut c) = collector.lock() {
+                if let (Some(marker), Some(frame)) = (field("Marker"), field("FrameID")) {
+                    c.context.latency.marker(h.ProcessId, frame, marker, h.TimeStamp);
+                } else if field("IdThread").is_some() {
+                    c.context.latency.input(h.ProcessId, h.TimeStamp);
+                }
             }
             return;
         }
@@ -1204,7 +1250,9 @@ mod sys {
                     c.context.display.surface(h.ProcessId, luid, count, bind);
                 } else if let Some(state) = field("NewState") {
                     let independent = field("IndependentFlip").is_some_and(|v| v != 0);
-                    c.context.display.state(luid, count as u32, bind, state, independent);
+                    if let Some(pid) = c.context.display.state(luid, count as u32, bind, state, independent) {
+                        c.context.latency.displayed(pid, h.TimeStamp);
+                    }
                 }
             }
             return;
@@ -1381,6 +1429,9 @@ mod sys {
                 let _ = unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, level, keywords, 0, 0, None) };
             }
             enable_win32k(handle);
+            // Gry z NVIDIA Reflex: znaczniki opóźnienia (włączenie dostawcy
+            // uruchamia w grze wysyłanie sygnałów wejścia, jak w FrameView).
+            let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, 0, 0, 0, None) };
         }
         let context = Arc::as_ptr(collector) as usize;
         let keep = collector.clone();
@@ -1502,6 +1553,8 @@ pub struct Live {
     /// Jak klatki gry trafiały na ekran: bezpośrednio, przez kompozycję
     /// pulpitu, pełny ekran wyłączny, kopia; i klatki odrzucone.
     pub display: Option<crate::present_mode::Modes>,
+    /// Opóźnienie: PC Latency (gry z NVIDIA Reflex) i Present → ekran.
+    pub latency: Option<crate::latency::Summary>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
 }
@@ -1730,6 +1783,7 @@ impl Meter {
             live.memory = c.context.memory;
             live.background = c.context.background_list();
             live.display = live.pid.and_then(|pid| c.context.display.modes(pid));
+            live.latency = live.pid.and_then(|pid| c.context.latency.summary(pid));
         }
         let mut game_dir = String::new();
         if let Some((_, exe)) = processes.iter().find(|(pid, _)| Some(*pid) == live.pid) {
@@ -1869,6 +1923,7 @@ impl Meter {
             fossilize: live.fossilize,
             unsigned: live.unsigned,
             display: live.display,
+            latency: live.latency,
             background: live.background,
         };
         self.history.push(run.clone());
@@ -1921,12 +1976,13 @@ mod tests {
     #[ignore]
     fn fps_display_modes_live() {
         let trace = Trace::start().expect("trace");
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_secs(std::env::var("TC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(5)));
         let names = process_names();
         let c = trace.collector.lock().unwrap();
         for (pid, m) in c.context.display.all() {
             let frames = c.counts().iter().find(|(p, _)| *p == pid).map_or(0, |(_, n)| *n);
             eprintln!("{pid} {}: {frames} frames, {m:?}", names.get(&pid).map(String::as_str).unwrap_or("?"));
+            eprintln!("    latency {:?}", c.context.latency.summary(pid));
         }
     }
 

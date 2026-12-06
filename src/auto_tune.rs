@@ -478,6 +478,7 @@ mod tests {
             unsigned: Vec::new(),
             background: Vec::new(),
             display: None,
+            latency: None,
         }
     }
 
