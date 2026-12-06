@@ -474,7 +474,70 @@ pub fn minutes(settings: usize) -> u64 {
     (settings as u64 * RUNS as u64 * 2 * RUN_SECS).div_ceil(60)
 }
 
+/// Globalny limit FPS sterownika NVIDIA (Max Frame Rate) zdjęty na czas
+/// testu - w trybie procesorowym Tune Mark dochodzi do limitu i ten
+/// zasłania różnice. Poprzednia wartość wraca przy końcu testu, także po
+/// przerwaniu i błędzie (Drop).
+struct CapLift {
+    /// Wartość ustawiona w profilu globalnym (`None` - wartość domyślna).
+    previous: Option<Option<u32>>,
+}
+
+const NV_MAX_FRAME_RATE: u32 = 0x1083_5002;
+
+impl CapLift {
+    #[cfg(windows)]
+    fn start() -> Self {
+        use crate::nvcp::drs::{Drs, Location, Target};
+        let lift = || -> Result<Option<Option<u32>>, String> {
+            let mut drs = Drs::open(Arc::new(crate::nvcp::api::Api::load()?))?;
+            let read = drs.get(&Target::Global, NV_MAX_FRAME_RATE)?;
+            if read.as_ref().and_then(|r| r.value).unwrap_or(0) == 0 {
+                return Ok(None);
+            }
+            let previous = read.filter(|r| r.location == Location::Current).and_then(|r| r.value);
+            drs.set_many(&Target::Global, &[(NV_MAX_FRAME_RATE, 0)])?;
+            Ok(Some(previous))
+        };
+        Self { previous: lift().ok().flatten() }
+    }
+
+    #[cfg(not(windows))]
+    fn start() -> Self {
+        Self { previous: None }
+    }
+
+    fn lifted(&self) -> bool {
+        self.previous.is_some()
+    }
+}
+
+impl Drop for CapLift {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(previous) = self.previous.take() {
+            use crate::nvcp::drs::{Drs, Target};
+            if let Ok(api) = crate::nvcp::api::Api::load() {
+                if let Ok(mut drs) = Drs::open(Arc::new(api)) {
+                    let _ = match previous {
+                        Some(v) => drs.set_many(&Target::Global, &[(NV_MAX_FRAME_RATE, v)]),
+                        None => drs.restore(&Target::Global, &[NV_MAX_FRAME_RATE]),
+                    };
+                }
+            }
+        }
+    }
+}
+
 fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts: Options, wake: &impl Fn()) -> Result<(), String> {
+    // Limit FPS sterownika zdejmujemy, chyba że to on jest testowany.
+    let cap = (!list.iter().any(|c| c.key == "nv_fps_cap")).then(CapLift::start);
+    if cap.as_ref().is_some_and(CapLift::lifted) {
+        if let Ok(mut s) = shared.lock() {
+            s.phase = tr("Globalny limit FPS sterownika zdjęty na czas testu", "Driver global FPS limit removed for the test").to_owned();
+        }
+        wake();
+    }
     let set = |s: &mut Shared, phase: String| {
         s.phase = phase;
     };
@@ -590,8 +653,8 @@ impl Page {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(
                 RichText::new(tr(
-                    "Sprawdza, czy ustawienie naprawdę coś zmienia na tym komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie 4 razy naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą - naprzemienność usuwa wpływ nagrzewania, a dwa przebiegi wariantu pokazują rozrzut. W tle mierzone są: klatki i opóźnienie (jak na stronie FPS), reakcja systemu (wątek budzony co 1 ms - o ile Windows się spóźnia; od tego zależy też obsługa myszy), najdłuższe DPC/ISR sterowników i moc karty. Zmiana jest „wyraźna”, gdy przekracza próg i rozrzut między przebiegami. Po teście każde ustawienie wraca do stanu sprzed testu. Testowane są tylko ustawienia ze strony System działające bez restartu. Test zajmuje cały ekran - nie używaj w tym czasie komputera.",
-                    "Checks whether a setting really changes anything on this computer. For each chosen setting the Tune Mark benchmark runs 4 times alternating: unchanged, changed, unchanged, changed - alternating removes the effect of warming up, and two runs per variant show the spread. In the background it measures frames and latency (as on the FPS page), system response (a thread woken every 1 ms - how late Windows is; mouse handling depends on the same), the longest driver DPC/ISR and GPU power. A change is \"clear\" when it exceeds both a threshold and the spread between runs. Afterwards every setting returns to its state from before the test. Only System page settings that work without a restart are tested. The benchmark takes the whole screen - do not use the computer meanwhile.",
+                    "Sprawdza, czy ustawienie naprawdę coś zmienia na tym komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie 4 razy naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą - naprzemienność usuwa wpływ nagrzewania, a dwa przebiegi wariantu pokazują rozrzut. W tle mierzone są: klatki i opóźnienie (jak na stronie FPS), reakcja systemu (wątek budzony co 1 ms - o ile Windows się spóźnia; od tego zależy też obsługa myszy), najdłuższe DPC/ISR sterowników i moc karty. Zmiana jest „wyraźna”, gdy przekracza próg i rozrzut między przebiegami. Po teście każde ustawienie wraca do stanu sprzed testu. Testowane są tylko ustawienia ze strony System działające bez restartu. Globalny limit FPS sterownika NVIDIA jest na czas testu zdejmowany i potem przywracany. Test zajmuje cały ekran - nie używaj w tym czasie komputera.",
+                    "Checks whether a setting really changes anything on this computer. For each chosen setting the Tune Mark benchmark runs 4 times alternating: unchanged, changed, unchanged, changed - alternating removes the effect of warming up, and two runs per variant show the spread. In the background it measures frames and latency (as on the FPS page), system response (a thread woken every 1 ms - how late Windows is; mouse handling depends on the same), the longest driver DPC/ISR and GPU power. A change is \"clear\" when it exceeds both a threshold and the spread between runs. Afterwards every setting returns to its state from before the test. Only System page settings that work without a restart are tested. The NVIDIA driver's global FPS limit is removed for the test and restored afterwards. The benchmark takes the whole screen - do not use the computer meanwhile.",
                 ))
                 .small()
                 .color(muted()),
@@ -826,5 +889,29 @@ mod live {
         eprintln!("verdict {:?}", verdict(o));
         let after = candidates(&crate::tune::read_all(false)).into_iter().find(|x| x.key == key).map(|x| x.optimized);
         eprintln!("state restored: {}", after == Some(c.optimized));
+    }
+}
+
+/// Zdjęcie i przywrócenie limitu FPS sterownika (bez testu Tune Mark):
+/// `cargo test cap_lift_live -- --ignored --nocapture`.
+#[cfg(all(test, windows))]
+mod cap_live {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn cap_lift_live() {
+        use crate::nvcp::drs::{Drs, Target};
+        let read = || {
+            let drs = Drs::open(Arc::new(crate::nvcp::api::Api::load().unwrap())).unwrap();
+            drs.get(&Target::Global, NV_MAX_FRAME_RATE).unwrap().map(|r| (r.value, r.location))
+        };
+        let before = read();
+        let cap = CapLift::start();
+        let during = read();
+        drop(cap);
+        let after = read();
+        eprintln!("before {before:?} during {during:?} after {after:?}");
+        assert_eq!(before, after);
     }
 }

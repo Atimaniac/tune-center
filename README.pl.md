@@ -758,7 +758,9 @@ Zmiana jest **wyraźna**, gdy przekracza próg (wynik i FPS 2 %, 1% low 3 %,
 płynność i opóźnienie 5 %, reakcja systemu 10 %, DPC 15 %) i rozrzut między
 przebiegami tego samego wariantu. Ocena: lepiej, gorzej, mieszane albo bez
 wyraźnej różnicy. Wyniki zapisuje `setting-tests.json`. Jedno ustawienie to
-ok. 5-6 minut. Globalny limit FPS sterownika ogranicza też Tune Mark.
+ok. 5-6 minut. Globalny limit FPS sterownika NVIDIA (Max Frame Rate) jest na
+czas testu zdejmowany i potem przywracany, także po przerwaniu - chyba że
+testowany jest właśnie ten limit.
 
 ## TUNE - System (opóźnienia i DPC)
 
