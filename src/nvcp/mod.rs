@@ -23,6 +23,7 @@ pub mod catalog;
 pub mod display;
 pub mod drs;
 pub mod installed;
+pub mod rebar_games;
 pub mod upscalers;
 
 use std::collections::HashMap;
@@ -54,6 +55,8 @@ enum Page {
     Shaders,
     /// Migotanie OLED przy VRR (crate::oled_fix).
     OledFix,
+    /// Resizable BAR dla wybranej gry (rebar_games).
+    Rebar,
     /// Karta AMD: technologie FidelityFX (zamiast DLSS).
     Fsr,
     /// Karta AMD: FreeSync (zamiast G-SYNC).
@@ -85,6 +88,7 @@ fn page_icon(page: Page) -> crate::icons::Icon {
         Page::Color => Icon::Rgb,
         Page::Gsync | Page::FreeSync | Page::ArcSync => Icon::Sync,
         Page::Shaders => Icon::Code,
+        Page::Rebar => Icon::Memory,
     }
 }
 
@@ -148,6 +152,8 @@ pub struct NvcpTab {
     shaders: crate::shaders::ShaderTab,
     /// Podzakładka OLED fix (vrrFrameSplitBehavior).
     oled: crate::oled_fix::Panel,
+    /// Podzakładka ReBAR.
+    rebar: rebar_games::Panel,
     /// Karta AMD: FSR, FREESYNC i ustawienia 3D przez ADLX.
     radeon: crate::radeon::Radeon,
     /// Karta Intel: ustawienia 3D, ARC SYNC i ekran przez IGCL.
@@ -165,6 +171,7 @@ impl NvcpTab {
             "gsync" => Page::Gsync,
             "shaders" => Page::Shaders,
             "oled" => Page::OledFix,
+            "rebar" => Page::Rebar,
             "fsr" => Page::Fsr,
             "freesync" => Page::FreeSync,
             "arcsync" => Page::ArcSync,
@@ -212,6 +219,7 @@ impl NvcpTab {
             pending: None,
             shaders: crate::shaders::ShaderTab::new(),
             oled: Default::default(),
+            rebar: Default::default(),
             radeon: Default::default(),
             intel: Default::default(),
         }
@@ -277,6 +285,7 @@ impl NvcpTab {
         ui: &mut egui::Ui,
         gpu: &mut crate::gpu::GpuTab,
         snap: Option<&crate::bridge::Snapshot>,
+        runs: &[crate::fps::Run],
     ) {
         // Brak panelu NVAPI (np. karta AMD) nie blokuje podzakładki Overclock.
         let api = self.api().ok();
@@ -338,6 +347,7 @@ impl NvcpTab {
                             (Page::Color, tr("Kolor i HDR", "Color and HDR")),
                             (Page::Gsync, "G-SYNC"),
                             (Page::Shaders, "Shader compilation"),
+                            (Page::Rebar, "ReBAR"),
                             (Page::OledFix, "OLED fix"),
                         ]
                     };
@@ -446,6 +456,7 @@ impl NvcpTab {
                             Page::Gsync => self.gsync_ui(ui, &api),
                             Page::Shaders => self.shaders_ui(ui, Some(&api)),
                             Page::OledFix => self.oled.ui(ui, self.driver.as_deref()),
+                            Page::Rebar => self.rebar_ui(ui, &api, runs),
                             Page::Fsr | Page::FreeSync | Page::ArcSync | Page::IntelDisplay => {}
                         });
                 });
@@ -457,6 +468,22 @@ impl NvcpTab {
     }
 
     // ----------------------------- 3D: profile -----------------------------
+
+    /// Podzakładka ReBAR: sesja DRS i lista gier to osobne pola, więc panel
+    /// dostaje je bez pożyczania całej zakładki.
+    fn rebar_ui(&mut self, ui: &mut egui::Ui, api: &Arc<Api>, runs: &[crate::fps::Run]) {
+        if self.drs.is_none() {
+            self.drs = Some(Drs::open(api.clone()));
+        }
+        let drs = match self.drs.as_mut() {
+            Some(Ok(d)) => Ok(d),
+            Some(Err(e)) => Err(e.clone()),
+            None => return,
+        };
+        if let Some(status) = self.rebar.ui(ui, drs, &self.installed, runs) {
+            self.status = Some(status);
+        }
+    }
 
     fn drs(&mut self, api: &Arc<Api>) -> Result<&mut Drs, String> {
         if self.drs.is_none() {

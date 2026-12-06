@@ -247,6 +247,15 @@ nieudokumentowanych. Działa niezależnie od trybu `--demo`.
   0x80000032 = zachowanie NVIDIA, ale rzadsze przełączanie. „Wyłącz” usuwa
   wpis. Działa po restarcie; program przywraca wpis po czystej instalacji
   sterownika. Wymaga administratora.
+- **ReBAR** - Resizable BAR dla wybranej gry. Z ReBAR procesor zapisuje dane
+  dla karty prosto do VRAM przez PCIe zamiast najpierw do RAM. Sterownik
+  NVIDIA robi tak tylko w grach, którym ustawił to w profilu; strona pokazuje
+  stan każdej zainstalowanej i zmierzonej gry (włączony przez NVIDIA,
+  wyłączony celowo przez NVIDIA, stara droga przez RAM) i włącza go w profilu
+  gry (ustawienie 0x000F00BA). „Cofnij” przywraca dokładnie poprzedni stan
+  (usuwa profil, jeśli powstał dla tej zmiany). Przy grze pojawia się
+  porównanie pomiarów FPS sprzed zmiany i po niej z oceną: lepiej, gorzej,
+  bez wyraźnej różnicy. Działa od następnego uruchomienia gry.
 
 Zmiany ekranu (tryb, kolor, HDR) działają najpierw na
 próbę: przez 15 s można je zachować albo cofnąć, a bez odpowiedzi wracają

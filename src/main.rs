@@ -1719,7 +1719,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(theme::panel_frame())
             .show(ui, |ui| match self.tab {
-                Tab::Nvidia => self.nvcp.ui(ui, &mut self.gpu, snap.as_ref()),
+                Tab::Nvidia => self.nvcp.ui(ui, &mut self.gpu, snap.as_ref(), &self.fps.history.runs),
                 Tab::Cpu => self.cpu.ui(ui),
                 Tab::Fans => {
                     // Lista z wentylatorami kart ze sterownika zamiast tych

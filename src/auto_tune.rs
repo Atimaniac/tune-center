@@ -837,7 +837,7 @@ impl AutoTune {
             ui.add_space(12.0);
             ui.label(RichText::new(tr("Różnica przed i po zmianach", "Difference before and after the changes")).strong().color(accent()));
             match compare(history, saved.at) {
-                Some(c) => comparison_ui(ui, &c),
+                Some(c) => comparison_ui(ui, &c, "auto_tune_compare"),
                 None if saved.at > 0 => {
                     let games = measured_before(history, saved.at);
                     let text = if games.is_empty() {
@@ -939,7 +939,7 @@ fn rec_row(ui: &mut egui::Ui, r: &Rec, selected: &mut HashSet<String>, busy: boo
 }
 
 /// Tabela porównania dwóch pomiarów tej samej gry.
-fn comparison_ui(ui: &mut egui::Ui, c: &Comparison) {
+pub(crate) fn comparison_ui(ui: &mut egui::Ui, c: &Comparison, id: &str) {
     let (b, a) = (&c.before, &c.after);
     ui.label(crate::trf!("{}: pomiar z {} wobec pomiaru z {}", "{}: run from {} against the run from {}", c.game, a.when, b.when));
     // (nazwa, przed, po, jednostka, więcej = lepiej)
@@ -955,7 +955,7 @@ fn comparison_ui(ui: &mut egui::Ui, c: &Comparison) {
     .into_iter()
     .flatten()
     .collect();
-    egui::Grid::new("auto_tune_compare").num_columns(4).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+    egui::Grid::new(id).num_columns(4).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
         for h in ["", tr("Przed", "Before"), tr("Po", "After"), tr("Zmiana", "Change")] {
             ui.label(RichText::new(h).strong().color(accent()));
         }
