@@ -155,22 +155,26 @@ niedostępne.
     punktu wyłącza to pilnowanie,
   - "Ten sam offset wszędzie" nadaje wszystkim punktom offset zaznaczonego,
   - szara linia to krzywa fabryczna, żółty krzyż to bieżący punkt pracy.
-- **Sprawność** (nad krzywą V/F, karty Nvidia): wydajność na wat przy
-  kolejnych limitach napięcia. Najpierw test Tune Mark na ustawieniach
-  fabrycznych (wynik, moc, zegar i napięcie pod obciążeniem), potem limity co
-  100 mV albo 50 mV w dół. Przy każdym limicie karta dostaje limit zegara
-  (NVML `nvmlDeviceSetGpuLockedClocks`) równy fabrycznemu zegarowi przy tym
-  napięciu, a krzywa zostaje fabryczna - napięcie i zegar spadają razem,
-  więc to nie jest podkręcanie. Sama krzywa nie wystarcza, bo sterownik
-  przesuwa punkt najwyżej o 1000 MHz. Pomiary kończą się, gdy zegar spadnie
-  poniżej 30 % fabrycznego. Tabela: limit (mV i MHz), zegar, wynik, moc,
-  wynik na wat i temperatura; program wskazuje najlepszy wynik na wat
-  i najlepszy kompromis (najwięcej na wat przy co najmniej 95 % wydajności).
-  Po pomiarach karta wraca do ustawień sprzed nich; „Zastosuj” ustawia
-  krzywą fabryczną i limit zegara, a profil 1-5 zapamiętuje limit (znika on
-  po restarcie komputera). Pamięć karty nie jest zmieniana. Stan pomiarów
-  jest zapisywany przed każdym krokiem (`gpu-undervolt.json`), więc po
-  zawieszeniu „Wznów” kończy je bez schodzenia niżej. Wymaga administratora.
+- **Szukanie undervoltu** (nad krzywą V/F, karty Nvidia): najniższe stabilne
+  napięcie i najwyższy stabilny zegar przy nim. Test Tune Mark na
+  ustawieniach fabrycznych wyznacza zegar celu (zegar pod obciążeniem,
+  w krokach po 15 MHz jak w sterowniku - cel spoza siatki sterownik zaokrągla
+  tak, że karta sięga po wyższe napięcie). Faza „napięcie”: krzywa płaska od
+  coraz niższego napięcia (co 25 mV, do wyboru 12,5 i 50 mV) na tym samym
+  zegarze, do pierwszej niestabilności, granicy sterownika (+1000 MHz na
+  punkt) albo gdy napięcie pracy przestaje spadać. Faza „zegar”: przy
+  najniższym stabilnym napięciu zegar w górę co 30 MHz do pierwszej
+  niestabilności. Wynik: najwyższy stabilny zegar minus 30 MHz zapasu,
+  potwierdzony dwoma przebiegami (nieudane potwierdzenie obniża zegar
+  o 15 MHz). Niestabilność = awaria lub zawieszenie testu albo błąd
+  sterownika w dzienniku Windows. Tabela pokazuje każdy krok: fazę, limit
+  i cel, zmierzony zegar i napięcie, wynik, moc, wynik na wat i temperaturę,
+  z oznaczeniem najlepszego wyniku na wat i najlepszego kompromisu. Po
+  szukaniu karta wraca do ustawień sprzed niego; „Zastosuj wynik” albo
+  „Zastosuj” przy wierszu ustawia krzywą, którą zapisuje się w profilu 1-5.
+  Pamięć karty nie jest zmieniana. Stan jest zapisywany przed każdym krokiem
+  (`gpu-undervolt.json`) - po zawieszeniu „Wznów” liczy ten krok jako
+  niestabilny. Na RTX 5070 wynik to około −1–2 % wydajności przy −30 % mocy.
 - Zmiany trafiają do karty dopiero po kliknięciu **Zastosuj**. Zapis jest
   od razu odblokowany - nie ma już osobnego pola potwierdzenia.
 - **Profile 1-5**: kliknij "Zapisz" - numery od 1 do 5 zaczną pulsować -

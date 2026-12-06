@@ -1175,11 +1175,15 @@ impl GpuTab {
             searching = running;
             match action {
                 undervolt::Action::None => {}
-                undervolt::Action::Apply(mhz) => {
-                    // Jak w pomiarach: krzywa fabryczna, bez offsetu rdzenia, limit zegara.
+                undervolt::Action::Apply(deltas, anchor) => {
+                    // Jak w pomiarach: bez offsetu rdzenia i limitu zegara, krzywa
+                    // płaska od wybranego napięcia.
                     self.core_new_mhz = 0;
-                    self.curve.zero_all();
-                    self.clock_limit = Some(mhz);
+                    self.clock_limit = None;
+                    for (index, khz) in deltas {
+                        self.curve.set_delta_by_index(index, khz);
+                    }
+                    self.curve.flat_from = Some(anchor);
                     self.apply();
                 }
                 undervolt::Action::Stock => {
