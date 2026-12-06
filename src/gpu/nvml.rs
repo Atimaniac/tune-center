@@ -22,6 +22,7 @@ type FnFanRpm = unsafe extern "C" fn(Device, *mut FanSpeedInfo) -> i32;
 type FnSet = unsafe extern "C" fn(Device, u32, u32) -> i32;
 type FnFanDefault = unsafe extern "C" fn(Device, u32) -> i32;
 type FnText = unsafe extern "C" fn(Device, *mut c_char) -> i32;
+type FnDevice = unsafe extern "C" fn(Device) -> i32;
 
 /// `NVML_GSP_FIRMWARE_VERSION_BUF_SIZE`.
 const GSP_VERSION_BUF: usize = 0x40;
@@ -122,6 +123,9 @@ pub struct Nvml {
     fan_v2: Option<FnArg>,
     fan_rpm: Option<FnFanRpm>,
     set_fan: Option<FnSet>,
+    /// Blokada zakresu zegara rdzenia (`nvmlDeviceSetGpuLockedClocks`) i jej zdjęcie.
+    lock_clocks: Option<FnSet>,
+    reset_clocks: Option<FnDevice>,
     default_fan: Option<FnFanDefault>,
     gsp_mode: Option<FnPair>,
     gsp_version: Option<FnText>,
@@ -217,6 +221,8 @@ impl Nvml {
                 fan_v2: sym(&lib, b"nvmlDeviceGetFanSpeed_v2\0"),
                 fan_rpm: sym(&lib, b"nvmlDeviceGetFanSpeedRPM\0"),
                 set_fan: sym(&lib, b"nvmlDeviceSetFanSpeed_v2\0"),
+                lock_clocks: sym(&lib, b"nvmlDeviceSetGpuLockedClocks\0"),
+                reset_clocks: sym(&lib, b"nvmlDeviceResetGpuLockedClocks\0"),
                 default_fan: sym(&lib, b"nvmlDeviceSetDefaultFanSpeed_v2\0"),
                 gsp_mode: sym(&lib, b"nvmlDeviceGetGspFirmwareMode\0"),
                 gsp_version: sym(&lib, b"nvmlDeviceGetGspFirmwareVersion\0"),
@@ -373,6 +379,25 @@ impl Nvml {
 
     /// Ustawia wszystkie wentylatory na `pct` albo oddaje je sterownikowi
     /// (`None`, tryb automatyczny). Wymaga uprawnień administratora.
+    /// Najwyższy zegar rdzenia (MHz) albo zdjęcie blokady (`None`). Napięcie
+    /// idzie za zegarem po krzywej V/F. Blokada znika po restarcie komputera
+    /// albo sterownika; wymaga administratora.
+    pub fn clock_limit(&self, index: usize, name: &str, max_mhz: Option<u32>) -> Result<(), String> {
+        let dev = self.device(index, name).ok_or_else(|| crate::i18n::tr("NVML nie widzi tej karty", "NVML doesn't see this card").to_string())?;
+        // SAFETY: uchwyt z NVML, sygnatury z nvml.h.
+        let r = match (max_mhz, self.lock_clocks, self.reset_clocks) {
+            (Some(max), Some(f), _) => unsafe { f(dev, 0, max) },
+            (None, _, Some(f)) => unsafe { f(dev) },
+            _ => return Err("NVML: brak funkcji / missing function".into()),
+        };
+        match r {
+            0 => Ok(()),
+            4 => Err(crate::i18n::tr("blokada zegara wymaga uprawnień administratora", "the clock lock needs administrator rights").into()),
+            ERROR_NOT_SUPPORTED => Err(crate::i18n::tr("karta nie obsługuje blokady zegara", "the card does not support a clock lock").into()),
+            e => Err(format!("NVML {e}")),
+        }
+    }
+
     pub fn set_fans(&self, index: usize, name: &str, pct: Option<u32>) -> Result<(), String> {
         let dev = self.device(index, name).ok_or_else(|| crate::i18n::tr("NVML nie widzi tej karty", "NVML doesn't see this card").to_string())?;
         let n = self.fans(dev);
@@ -631,3 +656,4 @@ mod fan_write {
         println!("po auto {:?}", n.fan_status(0, &name));
     }
 }
+

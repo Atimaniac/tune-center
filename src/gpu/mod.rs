@@ -70,6 +70,10 @@ struct Profile {
     /// Punkt, od którego krzywa jest wyrównana w prawo (limit napięcia).
     #[serde(default)]
     flat_from: Option<usize>,
+    /// Limit zegara rdzenia (MHz) z pomiarów sprawności; znika po restarcie,
+    /// więc profil ustawia go ponownie.
+    #[serde(default)]
+    clock_limit_mhz: Option<u32>,
 }
 
 pub struct GpuTab {
@@ -108,8 +112,13 @@ pub struct GpuTab {
     rebar: crate::rebar::Probe,
     /// Firmware GSP karty NVIDIA (stan i eksperymentalny przełącznik).
     gsp: crate::gsp::Panel,
-    /// Automatyczne szukanie undervoltu (karty Nvidia).
+    /// Pomiary sprawności przy limitach napięcia (karty Nvidia).
     undervolt: undervolt::Search,
+    /// Wybrany krok limitu napięcia w pomiarach sprawności (mV).
+    efficiency_step: f32,
+    /// Limit zegara rdzenia: ustawiony w edycji i ostatnio zapisany do karty.
+    clock_limit: Option<u32>,
+    clock_limit_applied: Option<u32>,
 }
 
 /// Okno pamięci większe niż 256 MB oznacza włączony Resizable BAR.
@@ -280,6 +289,9 @@ impl GpuTab {
             rebar: crate::rebar::Probe::start(),
             gsp: crate::gsp::Panel::new(!demo),
             undervolt: Default::default(),
+            efficiency_step: undervolt::STEPS_MV[0],
+            clock_limit: None,
+            clock_limit_applied: None,
         };
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
@@ -444,7 +456,7 @@ impl GpuTab {
     }
 
     fn dirty(&self) -> bool {
-        self.core_dirty() || self.mem_dirty() || self.curve.dirty()
+        self.core_dirty() || self.mem_dirty() || self.curve.dirty() || self.clock_limit != self.clock_limit_applied
     }
 
     /// Wysyła zmiany do karty. Zwraca false, jeśli karta odrzuciła zapis.
@@ -469,6 +481,12 @@ impl GpuTab {
         if self.curve.dirty() {
             if let Err(e) = self.backend.set_curve(self.gpu, &self.curve.deltas()) {
                 errors.push(e);
+            }
+        }
+        if self.clock_limit != self.clock_limit_applied {
+            match self.backend.set_clock_limit(self.gpu, self.clock_limit) {
+                Ok(()) => self.clock_limit_applied = self.clock_limit,
+                Err(e) => errors.push(e),
             }
         }
         self.reload();
@@ -529,6 +547,7 @@ impl GpuTab {
         // Nvidia: offset 0. AMD: fabryczna wartość maksymalnego zegara.
         self.core_new_mhz = self.offsets.core.map(|c| c.default_khz / 1000).unwrap_or(0);
         self.mem_new_mhz = self.offsets.mem.map(|c| c.default_khz / 1000).unwrap_or(0);
+        self.clock_limit = None;
         self.curve.zero_all();
         if self.apply() {
             self.status = crate::i18n::tr(
@@ -552,6 +571,7 @@ impl GpuTab {
                 .map(|(i, khz)| (i, khz / 1000))
                 .collect(),
             flat_from: self.curve.flat_from,
+            clock_limit_mhz: self.clock_limit,
         }
     }
 
@@ -582,6 +602,7 @@ impl GpuTab {
                 .set_delta_by_index(index, mhz.saturating_mul(1000));
         }
         self.curve.flat_from = p.flat_from;
+        self.clock_limit = p.clock_limit_mhz;
         Ok(())
     }
 
@@ -1136,19 +1157,42 @@ impl GpuTab {
             ));
             return;
         }
-        // Auto undervolt: po zmianie krzywej przez szukanie wczytujemy ją z karty.
+        // Sprawność: po pomiarach (krzywa zmieniana w osobnym wątku) wczytujemy
+        // krzywą z karty; wybrany limit idzie przez zwykłe „Zastosuj”.
         let mut searching = false;
         if !self.demo && self.vendor() == Vendor::Nvidia {
-            let shared = self.undervolt.shared();
-            if shared.changed {
+            if self.undervolt.shared().changed {
                 self.undervolt.seen();
                 self.reload();
-                if let (true, Some(pos)) = (shared.state.finished, shared.state.result) {
-                    self.curve.flat_from = shared.state.points.get(pos).map(|p| p.index);
+                // Pomiary zdjęły limit zegara - przywracamy ten z edycji.
+                self.clock_limit_applied = None;
+                if self.clock_limit.is_some() {
+                    self.apply();
                 }
             }
             let name = self.gpus.get(self.gpu).cloned().unwrap_or_default();
-            searching = undervolt::ui(&self.undervolt, ui, self.gpu, &name);
+            let (action, running) = undervolt::ui(&self.undervolt, ui, self.gpu, &name, &mut self.efficiency_step, self.clock_limit_applied);
+            searching = running;
+            match action {
+                undervolt::Action::None => {}
+                undervolt::Action::Apply(mhz) => {
+                    // Jak w pomiarach: krzywa fabryczna, bez offsetu rdzenia, limit zegara.
+                    self.core_new_mhz = 0;
+                    self.curve.zero_all();
+                    self.clock_limit = Some(mhz);
+                    self.apply();
+                }
+                undervolt::Action::Stock => {
+                    self.core_new_mhz = 0;
+                    self.curve.zero_all();
+                    self.clock_limit = None;
+                    self.apply();
+                }
+                undervolt::Action::ClearLimit => {
+                    self.clock_limit = None;
+                    self.apply();
+                }
+            }
             ui.add_space(6.0);
         }
         let live = match (self.monitor.voltage_mv, self.monitor.core_mhz) {

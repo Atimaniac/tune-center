@@ -155,21 +155,22 @@ niedostępne.
     punktu wyłącza to pilnowanie,
   - "Ten sam offset wszędzie" nadaje wszystkim punktom offset zaznaczonego,
   - szara linia to krzywa fabryczna, żółty krzyż to bieżący punkt pracy.
-- **Auto undervolt** (nad krzywą V/F, karty Nvidia): program sam szuka
-  najniższego napięcia rdzenia, przy którym karta trzyma fabryczny zegar pod
-  obciążeniem - ta sama wydajność, mniejszy pobór mocy. Najpierw test Tune
-  Mark na krzywej fabrycznej (punkt odniesienia: wynik, moc, zegar i napięcie
-  pod obciążeniem), potem schodzenie co 25 mV: punkt o niższym napięciu
-  dostaje zegar docelowy, a krzywa jest od niego wyrównana w prawo. Po
-  pierwszym nieudanym kroku (awaria albo zawieszenie testu, błąd sterownika
-  w dzienniku Windows, wynik niższy o ponad 3 %) krok pośredni 12,5 mV.
-  Wynik to najniższe udane napięcie plus 12,5 mV zapasu, potwierdzone dwoma
-  przebiegami. Tabela pokazuje dla każdego kroku wynik, moc, wynik na wat
-  i temperaturę. Pamięć karty nie jest zmieniana, zegar nie rośnie ponad
-  fabryczny, napięcie nie rośnie wcale. Stan jest zapisywany przed każdym
-  krokiem (`gpu-undervolt.json`): po zawieszeniu komputera karta ma
-  ustawienia fabryczne, a „Wznów” podejmuje szukanie z pominięciem tego
-  kroku. Wynik zapisz w profilu 1-5, żeby został po restarcie.
+- **Sprawność** (nad krzywą V/F, karty Nvidia): wydajność na wat przy
+  kolejnych limitach napięcia. Najpierw test Tune Mark na ustawieniach
+  fabrycznych (wynik, moc, zegar i napięcie pod obciążeniem), potem limity co
+  100 mV albo 50 mV w dół. Przy każdym limicie karta dostaje limit zegara
+  (NVML `nvmlDeviceSetGpuLockedClocks`) równy fabrycznemu zegarowi przy tym
+  napięciu, a krzywa zostaje fabryczna - napięcie i zegar spadają razem,
+  więc to nie jest podkręcanie. Sama krzywa nie wystarcza, bo sterownik
+  przesuwa punkt najwyżej o 1000 MHz. Pomiary kończą się, gdy zegar spadnie
+  poniżej 30 % fabrycznego. Tabela: limit (mV i MHz), zegar, wynik, moc,
+  wynik na wat i temperatura; program wskazuje najlepszy wynik na wat
+  i najlepszy kompromis (najwięcej na wat przy co najmniej 95 % wydajności).
+  Po pomiarach karta wraca do ustawień sprzed nich; „Zastosuj” ustawia
+  krzywą fabryczną i limit zegara, a profil 1-5 zapamiętuje limit (znika on
+  po restarcie komputera). Pamięć karty nie jest zmieniana. Stan pomiarów
+  jest zapisywany przed każdym krokiem (`gpu-undervolt.json`), więc po
+  zawieszeniu „Wznów” kończy je bez schodzenia niżej. Wymaga administratora.
 - Zmiany trafiają do karty dopiero po kliknięciu **Zastosuj**. Zapis jest
   od razu odblokowany - nie ma już osobnego pola potwierdzenia.
 - **Profile 1-5**: kliknij "Zapisz" - numery od 1 do 5 zaczną pulsować -

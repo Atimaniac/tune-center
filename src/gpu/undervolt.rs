@@ -1,43 +1,44 @@
-//! Automatyczne szukanie undervoltu karty NVIDIA (Overclock > Krzywa V/F).
-//!
-//! Cel: ta sama wydajność przy niższym napięciu rdzenia, czyli lepszy
-//! stosunek wydajności do poboru mocy. Zmieniana jest tylko krzywa
-//! napięcie/częstotliwość rdzenia; pamięć karty zostaje nietknięta.
+//! Sprawność karty NVIDIA: wydajność na wat przy kolejnych limitach napięcia
+//! (Overclock > Krzywa V/F).
 //!
 //! Przebieg (obciążenie i wynik: wbudowany test Tune Mark, ok. minuty):
 //!
 //! 1. Punkt odniesienia na krzywej fabrycznej: wynik, moc, typowy zegar
-//!    i napięcie pod obciążeniem. Ten zegar jest celem całego szukania -
-//!    program nigdy nie ustawia wyższego (to nie jest podkręcanie).
-//! 2. Schodzenie co 25 mV: punkt krzywej o niższym napięciu dostaje zegar
-//!    docelowy, a wszystkie punkty o wyższym napięciu są do niego wyrównane,
-//!    więc karta nie sięga po wyższe napięcie. Po każdym kroku test.
-//! 3. Po pierwszym nieudanym kroku: krok pośredni (12,5 mV).
-//! 4. Wynik: najniższe napięcie, które przeszło, plus 12,5 mV zapasu,
-//!    potwierdzone drugim przebiegiem testu.
+//!    i napięcie pod obciążeniem.
+//! 2. Kolejne limity napięcia co 100 mV (albo 50 mV) w dół od napięcia pod
+//!    obciążeniem. Przy każdym limicie karta dostaje blokadę zegara (NVML,
+//!    `nvmlDeviceSetGpuLockedClocks`) na fabrycznym zegarze dla tego
+//!    napięcia; krzywa zostaje fabryczna, więc napięcie spada razem z
+//!    zegarem. Sama krzywa tu nie wystarcza: sterownik przesuwa punkt
+//!    najwyżej o 1000 MHz, a przy 800 mV punkty wysokiego napięcia trzeba by
+//!    obniżyć o ponad 1700 MHz. Każda para
+//!    napięcie/zegar pochodzi z krzywej fabrycznej, więc nie jest
+//!    podkręcaniem i nie wymaga szukania granicy stabilności.
+//! 3. Koniec, gdy zegar spadnie poniżej 30 % zegara fabrycznego albo
+//!    krzywa nie ma niższego punktu.
 //!
-//! Krok jest nieudany, gdy test się wysypał, zawiesił, sterownik zgłosił
-//! błąd w dzienniku Windows albo wynik spadł o więcej niż 3 %.
+//! Tabela pokazuje dla każdego limitu wynik, moc, zegar, wynik na wat
+//! i temperaturę. Program wskazuje punkt z najlepszym wynikiem na wat
+//! i najlepszy kompromis (najlepszy wynik na wat przy co najmniej 95 %
+//! wydajności fabrycznej). Po pomiarach karta wraca do ustawień sprzed
+//! nich; wybrany wiersz stosuje się przyciskiem (krzywa fabryczna i limit
+//! zegara) i zapisuje w profilu 1-5 - blokada zegara znika po restarcie,
+//! a profil ustawia ją ponownie.
 //!
-//! Bezpieczeństwo: napięcie nigdy nie rośnie ponad fabryczne, zegar nie
-//! przekracza fabrycznego zegara pod obciążeniem, a krzywa ustawiona przez
-//! sterownik nie przeżywa restartu komputera - po zawieszeniu karta wraca
-//! do ustawień fabrycznych. Stan szukania jest zapisywany przed każdym
-//! krokiem (`gpu-undervolt.json`), więc po zawieszeniu program wie, który
-//! krok je spowodował, i kontynuuje od tego miejsca.
+//! Pamięć karty nie jest zmieniana. Stan jest zapisywany przed każdym
+//! krokiem (`gpu-undervolt.json`); krok zapisany jako „w trakcie” po
+//! ponownym uruchomieniu oznacza zawieszenie i kończy pomiary niżej.
 
 use serde::{Deserialize, Serialize};
 
-use super::curve_editor::MAX_DELTA_KHZ;
 
-/// Krok zgrubny, pośredni i zapas w punktach krzywej (punkt = 6,25 mV).
-const COARSE_MV: f32 = 25.0;
-const FINE_MV: f32 = 12.5;
-const MARGIN_MV: f32 = 12.5;
-/// Wynik poniżej tej części punktu odniesienia oznacza nieudany krok.
-const SCORE_FLOOR: f64 = 0.97;
-/// Ile razy punkt końcowy musi przejść test.
-const CONFIRM: usize = 2;
+/// Domyślny krok i dozwolone kroki limitu napięcia.
+pub const STEPS_MV: [f32; 2] = [100.0, 50.0];
+/// Pomiary kończą się, gdy zegar fabryczny punktu spadnie poniżej tej części
+/// zegara pod obciążeniem.
+const CLOCK_FLOOR: f64 = 0.30;
+/// Kompromis: najlepszy wynik na wat przy co najmniej tej części wyniku fabrycznego.
+const BALANCE_SCORE: f64 = 0.95;
 const FILE: &str = "gpu-undervolt.json";
 
 /// Punkt krzywej fabrycznej.
@@ -81,30 +82,39 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Step {
-    /// Pozycja punktu na liście `State::points`.
+    /// Pozycja punktu (limitu) na liście `State::points`.
     pub pos: usize,
     pub outcome: Outcome,
 }
 
-/// Ustawienia karty sprzed szukania (do przywrócenia).
+/// Ustawienia karty sprzed pomiarów (do przywrócenia).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Previous {
     pub core_khz: i32,
     pub deltas: Vec<(usize, i32)>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub gpu: String,
     pub points: Vec<Point>,
     pub baseline: Option<Measure>,
-    /// Zegar docelowy (kHz): typowy zegar pod obciążeniem na krzywej fabrycznej.
-    pub target_khz: i64,
+    /// Krok limitu napięcia (mV).
+    #[serde(default = "default_step")]
+    pub step_mv: f32,
     pub steps: Vec<Step>,
     pub previous: Previous,
-    /// Szukanie zakończone; `result` - pozycja zastosowanego punktu.
     pub finished: bool,
-    pub result: Option<usize>,
+}
+
+fn default_step() -> f32 {
+    STEPS_MV[0]
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { gpu: String::new(), points: Vec::new(), baseline: None, step_mv: default_step(), steps: Vec::new(), previous: Previous::default(), finished: false }
+    }
 }
 
 /// Co zrobić dalej.
@@ -112,148 +122,104 @@ pub struct State {
 pub enum Next {
     Baseline,
     Test(usize),
-    /// Koniec; pozycja punktu do zastosowania albo `None` (bez undervoltu).
-    Done(Option<usize>),
+    Done,
 }
 
 impl State {
-    fn passes(&self, pos: usize) -> usize {
-        self.steps.iter().filter(|s| s.pos == pos && matches!(s.outcome, Outcome::Pass(_))).count()
-    }
-
-    fn failed(&self, pos: usize) -> bool {
-        self.steps.iter().any(|s| s.pos == pos && !matches!(s.outcome, Outcome::Pass(_)))
-    }
-
-    /// Punkt może dostać zegar docelowy: fabrycznie ma niższy, a potrzebny
-    /// offset mieści się w zakresie sterownika.
-    fn feasible(&self, pos: usize) -> bool {
-        self.points.get(pos).is_some_and(|p| {
-            let d = self.target_khz - p.base_khz;
-            d > 0 && d <= MAX_DELTA_KHZ as i64
-        })
-    }
-
     /// Najwyższa pozycja o napięciu nie większym niż `mv`.
     fn at_or_below(&self, mv: f32) -> Option<usize> {
         self.points.iter().rposition(|p| p.mv <= mv + 0.01)
     }
 
-    /// Pozycja o `mv` niżej/wyżej od punktu `pos` (krzywa bywa nierówna,
-    /// więc liczymy napięciem, nie liczbą punktów).
-    fn below(&self, pos: usize, mv: f32) -> Option<usize> {
-        self.at_or_below(self.points[pos].mv - mv).filter(|p| *p < pos)
-    }
-
-    fn above(&self, pos: usize, mv: f32) -> Option<usize> {
-        let want = self.points[pos].mv + mv - 0.01;
-        self.points.iter().position(|p| p.mv >= want).filter(|p| *p > pos)
-    }
-
-    /// Następny krok szukania - czysta funkcja stanu, więc szukanie można
-    /// przerwać (także zawieszeniem komputera) i podjąć w tym samym miejscu.
-    pub fn next(&self) -> Next {
+    /// Limity do zmierzenia, od najwyższego: co `step_mv` poniżej napięcia
+    /// pod obciążeniem, dopóki zegar fabryczny punktu nie spadnie poniżej
+    /// progu. Każdy punkt krzywej najwyżej raz.
+    pub fn plan(&self) -> Vec<usize> {
         let Some(base) = self.baseline else {
-            return Next::Baseline;
+            return Vec::new();
         };
-        // Pierwszy kandydat: 25 mV poniżej napięcia fabrycznego pod obciążeniem.
-        let Some(start) = self.at_or_below(base.mv - COARSE_MV).filter(|p| self.feasible(*p)) else {
-            return Next::Done(None);
-        };
-        // Schodzenie zgrubne.
-        let mut lowest: Option<usize> = None;
-        let mut failed: Option<usize> = None;
-        let mut pos = start;
-        loop {
-            if self.failed(pos) {
-                failed = Some(pos);
+        let floor = base.mhz as f64 * 1000.0 * CLOCK_FLOOR;
+        let step = if self.step_mv > 0.0 { self.step_mv } else { default_step() };
+        let mut out: Vec<usize> = Vec::new();
+        for k in 1..64 {
+            let Some(pos) = self.at_or_below(base.mv - step * k as f32) else {
+                break;
+            };
+            let p = self.points[pos];
+            if (p.base_khz as f64) < floor {
                 break;
             }
-            if self.passes(pos) == 0 {
-                return Next::Test(pos);
-            }
-            lowest = Some(pos);
-            match self.below(pos, COARSE_MV).filter(|p| self.feasible(*p)) {
-                Some(p) => pos = p,
-                None => break,
+            if !out.contains(&pos) {
+                out.push(pos);
             }
         }
-        // Krok pośredni między ostatnim udanym a nieudanym.
-        if let Some(f) = failed {
-            let fine = match lowest {
-                Some(p) => self.below(p, FINE_MV).filter(|x| *x > f),
-                // Pierwszy kandydat zawiódł: próba 12,5 mV wyżej.
-                None => self.above(f, FINE_MV).filter(|x| self.points[*x].mv < base.mv - FINE_MV + 0.01 && self.feasible(*x)),
-            };
-            if let Some(x) = fine {
-                if !self.failed(x) {
-                    if self.passes(x) == 0 {
-                        return Next::Test(x);
-                    }
-                    lowest = Some(x);
-                }
-            }
-        }
-        let Some(low) = lowest else {
-            return Next::Done(None);
-        };
-        // Zapas i potwierdzenie; nieudane potwierdzenie przesuwa wynik wyżej.
-        let mut fin = self.above(low, MARGIN_MV).filter(|p| self.points[*p].mv < base.mv - 0.01 && self.feasible(*p)).unwrap_or(low);
-        loop {
-            if !self.failed(fin) {
-                return if self.passes(fin) >= CONFIRM { Next::Done(Some(fin)) } else { Next::Test(fin) };
-            }
-            match self.above(fin, MARGIN_MV).filter(|p| self.points[*p].mv < base.mv - 0.01 && self.feasible(*p)) {
-                Some(p) => fin = p,
-                None => return Next::Done(None),
-            }
-        }
+        out
     }
 
-    /// Offsety krzywej dla kandydata: punkty poniżej fabryczne, punkt `pos`
-    /// i wszystkie wyższe na zegarze docelowym (krzywa płaska od `pos`).
-    pub fn deltas(&self, pos: usize) -> Vec<(usize, i32)> {
-        self.points
+    /// Następny krok - czysta funkcja stanu, więc pomiary można przerwać
+    /// (także zawieszeniem komputera) i podjąć w tym samym miejscu.
+    pub fn next(&self) -> Next {
+        if self.baseline.is_none() {
+            return Next::Baseline;
+        }
+        for pos in self.plan() {
+            match self.steps.iter().find(|s| s.pos == pos).map(|s| &s.outcome) {
+                None => return Next::Test(pos),
+                Some(Outcome::Pass(_)) => {}
+                // Niepowodzenie przy fabrycznej parze napięcie/zegar: niżej
+                // nie schodzimy.
+                Some(_) => return Next::Done,
+            }
+        }
+        Next::Done
+    }
+
+    /// Limit zegara (MHz) dla limitu napięcia `pos`: fabryczny zegar punktu.
+    pub fn clock_mhz(&self, pos: usize) -> u32 {
+        (self.points[pos].base_khz / 1000).max(0) as u32
+    }
+
+    /// Udane pomiary limitów (pozycja, pomiar), od najwyższego napięcia.
+    pub fn results(&self) -> Vec<(usize, Measure)> {
+        self.steps
             .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let d = if i < pos { 0 } else { (self.target_khz - p.base_khz).clamp(-(MAX_DELTA_KHZ as i64), MAX_DELTA_KHZ as i64) as i32 };
-                (p.index, d)
+            .filter_map(|s| match s.outcome {
+                Outcome::Pass(m) => Some((s.pos, m)),
+                _ => None,
             })
             .collect()
     }
 
-    /// Najniższy punkt, który przeszedł test (bez zapasu).
-    pub fn lowest_pass(&self) -> Option<usize> {
-        self.steps.iter().filter(|s| matches!(s.outcome, Outcome::Pass(_)) && !self.failed(s.pos)).map(|s| s.pos).min()
-    }
-
-    /// Ostatni udany pomiar punktu.
-    pub fn measure(&self, pos: usize) -> Option<Measure> {
-        self.steps.iter().rev().find_map(|s| match s.outcome {
-            Outcome::Pass(m) if s.pos == pos => Some(m),
-            _ => None,
-        })
-    }
-
-    /// Szacowana liczba pozostałych przebiegów testu (do paska postępu).
-    pub fn runs_left(&self) -> usize {
-        let mut sim = self.clone();
-        let mut n = 0;
-        // Symulacja optymistyczna: każdy kolejny krok przechodzi.
-        while n < 40 {
-            match sim.next() {
-                Next::Baseline => {
-                    return 8;
-                }
-                Next::Test(pos) => {
-                    sim.steps.push(Step { pos, outcome: Outcome::Pass(Measure::default()) });
-                    n += 1;
-                }
-                Next::Done(_) => break,
+    /// Najlepszy wynik na wat: `None` - fabryczne, `Some(pos)` - limit.
+    pub fn best(&self) -> Option<Option<usize>> {
+        let base = self.baseline?;
+        let mut best = (None, base.per_watt());
+        for (pos, m) in self.results() {
+            if m.per_watt() > best.1 {
+                best = (Some(pos), m.per_watt());
             }
         }
-        n
+        Some(best.0)
+    }
+
+    /// Najlepszy wynik na wat przy co najmniej 95 % wyniku fabrycznego.
+    pub fn balanced(&self) -> Option<Option<usize>> {
+        let base = self.baseline?;
+        let mut best = (None, base.per_watt());
+        for (pos, m) in self.results() {
+            if m.score >= base.score * BALANCE_SCORE && m.per_watt() > best.1 {
+                best = (Some(pos), m.per_watt());
+            }
+        }
+        Some(best.0)
+    }
+
+    /// Szacowana liczba pozostałych przebiegów testu.
+    pub fn runs_left(&self) -> usize {
+        if self.baseline.is_none() {
+            return 1 + (400.0 / self.step_mv.max(1.0)) as usize;
+        }
+        self.plan().iter().filter(|p| !self.steps.iter().any(|s| s.pos == **p)).count()
     }
 }
 
@@ -296,7 +262,7 @@ fn save(s: &State) {
     }
 }
 
-// ------------------------------- wątek szukania ------------------------------
+// --------------------------------- pomiary -----------------------------------
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -323,36 +289,11 @@ pub struct Shared {
     pub changed: bool,
 }
 
-/// Zapisuje krzywą i sprawdza odczytem, że żaden punkt powyżej `pos` nie ma
-/// wyższego zegara (sterownik zaokrągla zegary do własnego kroku).
-fn apply_curve(b: &mut dyn Backend, gpu: usize, state: &State, pos: Option<usize>) -> Result<(), String> {
-    let mut deltas = match pos {
-        Some(p) => state.deltas(p),
-        None => state.points.iter().map(|p| (p.index, 0)).collect(),
-    };
-    b.set_curve(gpu, &deltas)?;
-    let Some(pos) = pos else {
-        return Ok(());
-    };
-    let anchor_index = state.points[pos].index;
-    for round in 0..4 {
-        let read = b.curve(gpu)?;
-        let Some(anchor) = read.iter().find(|p| p.index == anchor_index).map(|p| p.freq_khz as i64) else {
-            return Err(tr("karta nie zwróciła punktu krzywej", "the card did not return the curve point").to_owned());
-        };
-        let mut lowered = false;
-        for p in read.iter().filter(|p| p.index > anchor_index && p.freq_khz as i64 > anchor) {
-            if let Some(d) = deltas.iter_mut().find(|d| d.0 == p.index) {
-                d.1 = (d.1 - (p.freq_khz as i64 - anchor) as i32 - round * 7_500).clamp(-MAX_DELTA_KHZ, MAX_DELTA_KHZ);
-                lowered = true;
-            }
-        }
-        if !lowered {
-            return Ok(());
-        }
-        b.set_curve(gpu, &deltas)?;
-    }
-    Err(tr("sterownik ustawia wyższy zegar powyżej limitu napięcia", "the driver sets a higher clock above the voltage limit").to_owned())
+/// Krzywa fabryczna i limit zegara dla limitu `pos` (`None`: bez limitu).
+fn apply_limit(b: &mut dyn Backend, gpu: usize, state: &State, pos: Option<usize>) -> Result<(), String> {
+    let stock: Vec<(usize, i32)> = state.points.iter().map(|p| (p.index, 0)).collect();
+    b.set_curve(gpu, &stock)?;
+    b.set_clock_limit(gpu, pos.map(|p| state.clock_mhz(p)))
 }
 
 /// Błąd sterownika karty w dzienniku Windows w ostatnich `since` sekundach.
@@ -376,7 +317,7 @@ fn driver_error(_since: Duration) -> bool {
 enum Run {
     Ok(Measure),
     Fail(String),
-    /// Użytkownik przerwał szukanie albo zamknął okno testu.
+    /// Użytkownik przerwał pomiary albo zamknął okno testu.
     Cancelled,
 }
 
@@ -448,7 +389,6 @@ impl Search {
         self.stop.store(true, Relaxed);
     }
 
-    /// Usuwa zapisany stan (wynik zostaje na karcie do restartu albo zmiany).
     pub fn clear(&self) {
         if let Ok(mut s) = self.shared.lock() {
             if !s.running {
@@ -461,8 +401,8 @@ impl Search {
         }
     }
 
-    /// Zaczyna szukanie od nowa (`resume` = false) albo podejmuje przerwane.
-    pub fn start(&self, gpu: usize, gpu_name: String, resume: bool, wake: impl Fn() + Send + Sync + 'static) {
+    /// Zaczyna pomiary od nowa (`resume` = false) albo podejmuje przerwane.
+    pub fn start(&self, gpu: usize, gpu_name: String, step_mv: f32, resume: bool, wake: impl Fn() + Send + Sync + 'static) {
         {
             let Ok(mut s) = self.shared.lock() else { return };
             if s.running {
@@ -472,12 +412,12 @@ impl Search {
             s.message = None;
             s.phase = tr("Przygotowanie...", "Preparing...").to_owned();
             if !resume {
-                s.state = State { gpu: gpu_name, ..Default::default() };
+                s.state = State { gpu: gpu_name, step_mv, ..Default::default() };
             }
         }
         self.stop.store(false, Relaxed);
         let (shared, stop) = (self.shared.clone(), self.stop.clone());
-        crate::spawn("gpu-undervolt", move || {
+        crate::spawn("gpu-efficiency", move || {
             let result = work(&shared, &stop, gpu, &wake);
             if let Ok(mut s) = shared.lock() {
                 s.running = false;
@@ -513,7 +453,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, gpu: usize, wake: &impl 
     let mut backend = super::load_drivers().ok_or_else(no_driver)?;
     let mut state = shared.lock().map(|s| s.state.clone()).map_err(|_| no_driver())?;
 
-    // Nowe szukanie: zapamiętujemy ustawienia karty i krzywą fabryczną.
+    // Nowe pomiary: zapamiętujemy ustawienia karty i krzywą fabryczną.
     if state.points.is_empty() {
         let curve = backend.curve(gpu)?;
         let core = backend.offsets(gpu)?.core.map(|c| c.value_khz).unwrap_or(0);
@@ -522,10 +462,11 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, gpu: usize, wake: &impl 
             s.state.points = curve.iter().map(|p| Point { index: p.index, mv: p.volt_uv as f32 / 1000.0, base_khz: p.freq_khz as i64 - p.delta_khz as i64 }).collect();
         });
     }
-    // Offset rdzenia przesuwa całą krzywą - na czas szukania zero.
+    // Offset rdzenia przesuwa całą krzywą - na czas pomiarów zero.
     backend.set_offset(gpu, Domain::Core, 0)?;
 
     let restore = |b: &mut dyn Backend, state: &State| {
+        let _ = b.set_clock_limit(gpu, None);
         let _ = b.set_curve(gpu, &state.previous.deltas);
         let _ = b.set_offset(gpu, Domain::Core, state.previous.core_khz);
     };
@@ -533,47 +474,37 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, gpu: usize, wake: &impl 
     loop {
         if stop.load(Relaxed) {
             restore(&mut *backend, &state);
-            return Err(tr("Szukanie przerwane. Przywrócono poprzednie ustawienia karty; „Wznów” podejmie je w tym samym miejscu.", "Search stopped. The card's previous settings were restored; \"Resume\" continues from the same place.").to_owned());
+            return Err(tr("Pomiary przerwane. Przywrócono poprzednie ustawienia karty; „Wznów” podejmie je w tym samym miejscu.", "Measurements stopped. The card's previous settings were restored; \"Resume\" continues from the same place.").to_owned());
         }
         match state.next() {
             Next::Baseline => {
-                update(shared, wake, |s| s.phase = tr("Punkt odniesienia: test na krzywej fabrycznej", "Baseline: benchmark on the stock curve").to_owned());
-                apply_curve(&mut *backend, gpu, &state, None)?;
+                update(shared, wake, |s| s.phase = tr("Ustawienia fabryczne: punkt odniesienia", "Stock settings: baseline").to_owned());
+                apply_limit(&mut *backend, gpu, &state, None)?;
                 std::thread::sleep(Duration::from_secs(2));
                 match run_test(&mut *backend, gpu, stop) {
                     Ok(Run::Ok(m)) => {
-                        state = update(shared, wake, |s| {
-                            s.state.baseline = Some(m);
-                            s.state.target_khz = (m.mhz * 1000.0) as i64;
-                        });
+                        state = update(shared, wake, |s| s.state.baseline = Some(m));
                     }
                     Ok(Run::Cancelled) => stop.store(true, Relaxed),
                     Ok(Run::Fail(e)) | Err(e) => {
                         restore(&mut *backend, &state);
-                        return Err(crate::trf!("Test na ustawieniach fabrycznych się nie powiódł ({e}). Szukanie nie ma punktu odniesienia.", "The benchmark failed on stock settings ({e}). The search has no baseline."));
+                        return Err(crate::trf!("Test na ustawieniach fabrycznych się nie powiódł ({e}).", "The benchmark failed on stock settings ({e})."));
                     }
                 }
             }
             Next::Test(pos) => {
-                let mv = state.points[pos].mv;
+                let p = state.points[pos];
                 state = update(shared, wake, |s| {
-                    s.phase = crate::trf!("Test przy {:.1} mV", "Testing at {:.1} mV", mv);
+                    s.phase = crate::trf!("Limit {:.0} mV, {} MHz", "Limit {:.0} mV, {} MHz", p.mv, state.clock_mhz(pos));
                     // Zapis przed testem: po zawieszeniu wiadomo, który krok je spowodował.
                     s.state.steps.push(Step { pos, outcome: Outcome::Testing });
                 });
-                let outcome = match apply_curve(&mut *backend, gpu, &state, Some(pos)) {
+                let outcome = match apply_limit(&mut *backend, gpu, &state, Some(pos)) {
                     Err(e) => Outcome::Fail(e),
                     Ok(()) => {
                         std::thread::sleep(Duration::from_secs(2));
                         match run_test(&mut *backend, gpu, stop) {
-                            Ok(Run::Ok(m)) => {
-                                let floor = state.baseline.map_or(0.0, |b| b.score * SCORE_FLOOR);
-                                if m.score < floor {
-                                    Outcome::Fail(crate::trf!("wynik spadł do {:.0}", "the score dropped to {:.0}", m.score))
-                                } else {
-                                    Outcome::Pass(m)
-                                }
-                            }
+                            Ok(Run::Ok(m)) => Outcome::Pass(m),
                             Ok(Run::Fail(e)) => Outcome::Fail(e),
                             Ok(Run::Cancelled) => {
                                 // Przerwany krok nie jest wynikiem - usuwamy go.
@@ -600,172 +531,17 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, gpu: usize, wake: &impl 
                     }
                 });
                 if failed {
-                    // Po awarii sterownik mógł się zrestartować: fabryczna
-                    // krzywa, przerwa i nowe połączenie ze sterownikiem.
-                    let _ = apply_curve(&mut *backend, gpu, &state, None);
+                    // Po awarii sterownik mógł się zrestartować.
                     std::thread::sleep(RECOVERY);
                     backend = super::load_drivers().ok_or_else(no_driver)?;
-                    let _ = backend.set_offset(gpu, Domain::Core, 0);
                 }
             }
-            Next::Done(result) => {
-                update(shared, wake, |s| {
-                    s.state.finished = true;
-                    s.state.result = result;
-                });
-                return match result {
-                    Some(pos) => {
-                        apply_curve(&mut *backend, gpu, &state, Some(pos))?;
-                        Ok(crate::trf!(
-                            "Gotowe: zastosowano limit {:.1} mV. Zapisz wynik w jednym z profili 1-5, żeby został po restarcie.",
-                            "Done: a {:.1} mV limit was applied. Save the result to one of profiles 1-5 to keep it after a restart.",
-                            state.points[pos].mv
-                        ))
-                    }
-                    None => {
-                        restore(&mut *backend, &state);
-                        Err(tr("Nie znaleziono stabilnego napięcia niższego niż fabryczne przy tym zegarze. Przywrócono poprzednie ustawienia karty.", "No stable voltage below stock was found at this clock. The card's previous settings were restored.").to_owned())
-                    }
-                };
+            Next::Done => {
+                state = update(shared, wake, |s| s.state.finished = true);
+                restore(&mut *backend, &state);
+                return Ok(tr("Pomiary zakończone. Przywrócono ustawienia karty sprzed pomiarów - wybrany limit zastosujesz przyciskiem w tabeli.", "Measurements finished. The card's settings from before were restored - apply a chosen limit with the button in the table.").to_owned());
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Krzywa jak w RTX 5070: punkty co 6,25 mV, zegar rośnie z napięciem.
-    fn state(load_mv: f32, target_mhz: i64) -> State {
-        let points = (0..128)
-            .map(|i| {
-                let mv = 450.0 + i as f32 * 6.25;
-                Point { index: i, mv, base_khz: ((mv as i64 - 450) * 4 + 180) * 1000 }
-            })
-            .collect();
-        State {
-            points,
-            baseline: Some(Measure { score: 3600.0, watts: 100.0, temp: 70.0, mhz: target_mhz as f32, mv: load_mv }),
-            target_khz: target_mhz * 1000,
-            ..Default::default()
-        }
-    }
-
-    /// Prowadzi szukanie do końca; `stable_mv` - najniższe napięcie, przy
-    /// którym karta przechodzi test. Zwraca (wynik w mV, liczba testów).
-    fn drive(mut s: State, stable_mv: f32) -> (Option<f32>, usize) {
-        for n in 0..60 {
-            match s.next() {
-                Next::Baseline => panic!("baseline"),
-                Next::Test(pos) => {
-                    let ok = s.points[pos].mv >= stable_mv - 0.01;
-                    let outcome = if ok { Outcome::Pass(Measure { score: 3600.0, ..Default::default() }) } else { Outcome::Fail("x".into()) };
-                    s.steps.push(Step { pos, outcome });
-                }
-                Next::Done(r) => return (r.map(|p| s.points[p].mv), n),
-            }
-        }
-        panic!("search does not end");
-    }
-
-    #[test]
-    fn starts_with_baseline() {
-        assert_eq!(State::default().next(), Next::Baseline);
-    }
-
-    #[test]
-    fn finds_lowest_stable_plus_margin() {
-        // Fabrycznie 1000 mV; karta stabilna od 900 mV.
-        let (result, runs) = drive(state(1000.0, 2400), 900.0);
-        // 975, 950, 925, 900 przechodzą, 875 nie, 887,5 nie -> 900 + 12,5.
-        assert_eq!(result, Some(912.5));
-        // 5 zgrubnych + pośredni + 2 potwierdzenia.
-        assert_eq!(runs, 8);
-    }
-
-    #[test]
-    fn fine_step_lowers_the_result() {
-        // Stabilna od 887,5 mV: pośredni krok przechodzi, wynik to 900 mV
-        // (zapas 12,5 mV), już raz sprawdzone - jedno potwierdzenie.
-        let (result, runs) = drive(state(1000.0, 2400), 887.5);
-        assert_eq!(result, Some(900.0));
-        assert_eq!(runs, 7);
-    }
-
-    #[test]
-    fn never_goes_to_or_above_stock_voltage() {
-        // Karta niestabilna poniżej fabrycznego: brak wyniku.
-        let (result, _) = drive(state(1000.0, 2400), 1000.0);
-        assert_eq!(result, None);
-        // Stabilna dopiero 12,5 mV poniżej fabrycznego: to jest wynik
-        // (zapas nie może dojść do napięcia fabrycznego).
-        let (result, _) = drive(state(1000.0, 2400), 987.5);
-        assert_eq!(result, Some(987.5));
-    }
-
-    #[test]
-    fn failed_confirmation_moves_up() {
-        let mut s = state(1000.0, 2400);
-        let pass = Outcome::Pass(Measure { score: 3600.0, ..Default::default() });
-        let pos = |s: &State, mv: f32| s.at_or_below(mv).unwrap();
-        for mv in [975.0, 950.0] {
-            let p = pos(&s, mv);
-            s.steps.push(Step { pos: p, outcome: pass.clone() });
-        }
-        for mv in [925.0, 937.5] {
-            let p = pos(&s, mv);
-            s.steps.push(Step { pos: p, outcome: Outcome::Fail("x".into()) });
-        }
-        // Najniższy udany 950 -> wynik 962,5 (nietestowany).
-        assert_eq!(s.next(), Next::Test(pos(&s, 962.5)));
-        let p = pos(&s, 962.5);
-        s.steps.push(Step { pos: p, outcome: Outcome::Fail("x".into()) });
-        // Nieudane potwierdzenie: 975 (ma jeden udany test, potrzebuje drugiego).
-        assert_eq!(s.next(), Next::Test(pos(&s, 975.0)));
-    }
-
-    #[test]
-    fn stops_at_driver_offset_limit() {
-        // Zegar docelowy 2400 MHz; punkt 700 mV ma fabrycznie 1180 MHz, czyli
-        // potrzebowałby ponad +1000 MHz - szukanie kończy się wcześniej.
-        let (result, _) = drive(state(1000.0, 2400), 0.0);
-        let mv = result.unwrap();
-        let s = state(1000.0, 2400);
-        let p = s.at_or_below(mv).unwrap();
-        assert!(s.feasible(p));
-        assert!(mv > 700.0, "{mv}");
-    }
-
-    #[test]
-    fn deltas_flatten_above_candidate() {
-        let s = state(1000.0, 2400);
-        let pos = s.at_or_below(900.0).unwrap();
-        let d = s.deltas(pos);
-        assert!(d[..pos].iter().all(|x| x.1 == 0));
-        for (i, p) in s.points.iter().enumerate().skip(pos) {
-            let khz = p.base_khz + d[i].1 as i64;
-            // Płasko na zegarze docelowym (albo niżej przy granicy offsetu).
-            assert!(khz <= s.target_khz, "{i}");
-        }
-        assert_eq!(s.points[pos].base_khz + d[pos].1 as i64, s.target_khz);
-    }
-
-    #[test]
-    fn interrupted_step_counts_as_failed() {
-        let mut s = state(1000.0, 2400);
-        let p = s.at_or_below(975.0).unwrap();
-        s.steps.push(Step { pos: p, outcome: Outcome::Testing });
-        assert!(interrupted(&mut s));
-        assert!(s.failed(p));
-        // Pierwszy kandydat zawiódł: próba 12,5 mV wyżej.
-        assert_eq!(s.next(), Next::Test(s.at_or_below(987.5).unwrap()));
-    }
-
-    #[test]
-    fn median_of_readings() {
-        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(median(&mut []), 0.0);
     }
 }
 
@@ -775,19 +551,31 @@ use eframe::egui::{self, RichText};
 
 use crate::theme::{accent, muted, ok, warn};
 
-/// Panel nad krzywą V/F. Zwraca `true`, gdy trwa szukanie (edycja krzywej
-/// jest wtedy zablokowana).
-pub fn ui(search: &Search, ui: &mut egui::Ui, gpu: usize, gpu_name: &str) -> bool {
+/// Co zakładka ma zrobić po kliknięciu.
+pub enum Action {
+    None,
+    /// Krzywa fabryczna i limit zegara (MHz).
+    Apply(u32),
+    /// Krzywa fabryczna bez limitu zegara.
+    Stock,
+    /// Zdjęcie limitu zegara (krzywa bez zmian).
+    ClearLimit,
+}
+
+/// Panel nad krzywą V/F. Zwraca akcję i `true`, gdy trwają pomiary (edycja
+/// krzywej jest wtedy zablokowana).
+pub fn ui(search: &Search, ui: &mut egui::Ui, gpu: usize, gpu_name: &str, step_choice: &mut f32, active: Option<u32>) -> (Action, bool) {
     let sh = search.shared();
     let st = &sh.state;
-    egui::CollapsingHeader::new(RichText::new(tr("Auto undervolt - szukanie najniższego stabilnego napięcia", "Auto undervolt - search for the lowest stable voltage")).strong())
-        .id_salt("gpu_undervolt")
-        .default_open(sh.running || !st.steps.is_empty())
+    let mut action = Action::None;
+    egui::CollapsingHeader::new(RichText::new(tr("Sprawność - wydajność na wat przy kolejnych limitach napięcia", "Efficiency - performance per watt at stepped voltage limits")).strong())
+        .id_salt("gpu_efficiency")
+        .default_open(sh.running || st.baseline.is_some())
         .show(ui, |ui| {
             ui.label(
                 RichText::new(tr(
-                    "Program szuka najniższego napięcia rdzenia, przy którym karta trzyma fabryczny zegar pod obciążeniem: ta sama wydajność, mniejszy pobór mocy i niższa temperatura. Zmienia tylko krzywą rdzenia - pamięci karty nie dotyka, zegara nie podnosi ponad fabryczny, napięcia nie podnosi wcale. Każdy krok sprawdza testem Tune Mark (ok. minuty), razem 8-12 przebiegów. Schodzi co 25 mV do pierwszego nieudanego kroku, a wynik to najniższe udane napięcie plus 12,5 mV zapasu, potwierdzone dwa razy. Nie używaj komputera w trakcie - test zajmuje cały ekran. Jeśli komputer się zawiesi, po restarcie karta ma ustawienia fabryczne, a „Wznów” podejmie szukanie z pominięciem tego kroku.",
-                    "The program looks for the lowest core voltage at which the card holds its stock clock under load: the same performance, lower power draw and temperature. It only changes the core curve - it does not touch the card's memory, never raises the clock above stock and never raises the voltage. Each step is checked with the Tune Mark benchmark (about a minute), 8-12 runs in total. It goes down in 25 mV steps until the first failed step; the result is the lowest passing voltage plus a 12.5 mV margin, confirmed twice. Do not use the computer meanwhile - the benchmark takes the whole screen. If the computer freezes, the card is back on stock settings after the restart and \"Resume\" continues the search, skipping that step.",
+                    "Program mierzy kartę testem Tune Mark najpierw na ustawieniach fabrycznych, a potem przy kolejnych limitach napięcia co 100 mV (albo 50 mV) w dół. Przy każdym limicie karta dostaje limit zegara równy fabrycznemu zegarowi przy tym napięciu, a krzywa zostaje fabryczna - napięcie i zegar spadają razem, więc to nie jest podkręcanie. Tabela pokazuje wynik, pobór mocy, zegar i wynik na wat; program wskazuje najlepszy wynik na wat i najlepszy kompromis (najwięcej na wat przy co najmniej 95 % wydajności). Pamięci karty nie dotyka. Każdy pomiar trwa około minuty, test zajmuje cały ekran. Po pomiarach karta wraca do ustawień sprzed nich. „Zastosuj” w tabeli ustawia krzywą fabryczną i limit zegara; zapisz to w profilu 1-5, bo limit zegara znika po restarcie komputera. Wymaga administratora.",
+                    "The program measures the card with the Tune Mark benchmark, first on stock settings and then at voltage limits stepped down by 100 mV (or 50 mV). At every limit the card gets a clock limit equal to its stock clock at that voltage and the curve stays stock - voltage and clock drop together, so this is not overclocking. The table shows score, power draw, clock and score per watt; the program marks the best score per watt and the best balance (most per watt at 95 % of performance or more). It does not touch the card's memory. Each measurement takes about a minute and the benchmark takes the whole screen. Afterwards the card returns to its settings from before. \"Apply\" in the table sets the stock curve and the clock limit; save it to profiles 1-5, because the clock limit is cleared by a restart. Needs administrator rights.",
                 ))
                 .small()
                 .color(muted()),
@@ -808,86 +596,184 @@ pub fn ui(search: &Search, ui: &mut egui::Ui, gpu: usize, gpu_name: &str) -> boo
                         search.stop();
                     }
                     ui.spinner();
-                    let left = st.runs_left();
-                    ui.label(RichText::new(crate::trf!("{} - zostało około {} przebiegów", "{} - about {} runs left", sh.phase, left)).color(accent()));
-                } else {
-                    let resumable = !st.finished && (st.baseline.is_some() || !st.steps.is_empty()) && !other_card;
-                    if resumable && ui.add_enabled(installed, egui::Button::new(tr("Wznów", "Resume"))).clicked() {
-                        search.start(gpu, gpu_name.to_owned(), true, wake.clone());
-                    }
-                    let label = if st.steps.is_empty() && st.baseline.is_none() { tr("Szukaj undervoltu", "Find undervolt") } else { tr("Szukaj od nowa", "Search again") };
-                    if ui.add_enabled(installed, egui::Button::new(label)).clicked() {
-                        search.start(gpu, gpu_name.to_owned(), false, wake);
-                    }
-                    if (st.baseline.is_some() || !st.steps.is_empty()) && ui.button(tr("Wyczyść wyniki", "Clear results")).clicked() {
-                        search.clear();
-                    }
+                    ui.label(RichText::new(crate::trf!("{} - zostało około {} pomiarów", "{} - about {} runs left", sh.phase, st.runs_left())).color(accent()));
+                    return;
+                }
+                ui.label(tr("Krok:", "Step:"));
+                for s in STEPS_MV {
+                    ui.selectable_value(step_choice, s, format!("{s:.0} mV"));
+                }
+                let resumable = !st.finished && st.baseline.is_some() && !other_card;
+                if resumable && ui.add_enabled(installed, egui::Button::new(tr("Wznów", "Resume"))).clicked() {
+                    search.start(gpu, gpu_name.to_owned(), st.step_mv, true, wake.clone());
+                }
+                let label = if st.baseline.is_none() { tr("Zmierz sprawność", "Measure efficiency") } else { tr("Zmierz od nowa", "Measure again") };
+                if ui.add_enabled(installed, egui::Button::new(label)).clicked() {
+                    search.start(gpu, gpu_name.to_owned(), *step_choice, false, wake);
+                }
+                if st.baseline.is_some() && ui.button(tr("Wyczyść wyniki", "Clear results")).clicked() {
+                    search.clear();
                 }
             });
             if let Some((text, error)) = &sh.message {
                 ui.label(RichText::new(text).color(if *error { warn() } else { ok() }));
+            }
+            if let (Some(mhz), false) = (active, sh.running) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(crate::trf!("Aktywny limit zegara: {} MHz.", "Active clock limit: {} MHz.", mhz)).color(accent()));
+                    if ui.button(tr("Zdejmij limit", "Remove limit")).clicked() {
+                        action = Action::ClearLimit;
+                    }
+                });
             }
             let Some(base) = st.baseline else {
                 return;
             };
             ui.add_space(6.0);
             let pct = |a: f64, b: f64| if b > 0.0 { (a / b - 1.0) * 100.0 } else { 0.0 };
-            egui::Grid::new("gpu_undervolt_steps").num_columns(7).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
-                for h in [tr("Napięcie", "Voltage"), tr("Zegar", "Clock"), tr("Wynik", "Score"), tr("Moc", "Power"), tr("Wynik / W", "Score / W"), tr("Temp. maks.", "Max temp."), tr("Stan", "State")] {
+            let best = st.best();
+            let balanced = st.balanced();
+            let mark = |which: Option<usize>| {
+                let mut tags = Vec::new();
+                if best == Some(which) {
+                    tags.push(tr("najlepszy wynik na wat", "best score per watt"));
+                }
+                if balanced == Some(which) {
+                    tags.push(tr("najlepszy kompromis", "best balance"));
+                }
+                tags.join(", ")
+            };
+            egui::Grid::new("gpu_efficiency_steps").num_columns(8).spacing([14.0, 4.0]).striped(true).show(ui, |ui| {
+                for h in [tr("Limit", "Limit"), tr("Zegar", "Clock"), tr("Wynik", "Score"), tr("Moc", "Power"), tr("Wynik / W", "Score / W"), tr("Temp. maks.", "Max temp."), "", ""] {
                     ui.label(RichText::new(h).strong().color(accent()));
                 }
                 ui.end_row();
-                let row = |ui: &mut egui::Ui, mv: String, m: Option<&Measure>, state: RichText| {
-                    ui.label(mv);
+                let mut row = |ui: &mut egui::Ui, limit: String, m: Option<&Measure>, note: RichText, which: Option<usize>| {
+                    ui.label(limit);
                     match m {
                         Some(m) => {
                             ui.label(format!("{:.0} MHz", m.mhz));
-                            ui.label(format!("{:.0}", m.score));
+                            ui.label(format!("{:.0} ({:+.0} %)", m.score, pct(m.score, base.score)));
                             ui.label(format!("{:.0} W ({:+.0} %)", m.watts, pct(m.watts as f64, base.watts as f64)));
-                            ui.label(format!("{:.1} ({:+.0} %)", m.per_watt(), pct(m.per_watt(), base.per_watt())));
+                            let tag = mark(which);
+                            let text = RichText::new(format!("{:.1} ({:+.0} %)", m.per_watt(), pct(m.per_watt(), base.per_watt())));
+                            ui.label(if tag.is_empty() { text } else { text.color(ok()).strong() });
                             ui.label(format!("{:.0} °C", m.temp));
+                            ui.label(if tag.is_empty() { note } else { RichText::new(tag).color(ok()) });
+                            let clicked = match which {
+                                Some(pos) => ui.button(tr("Zastosuj", "Apply")).clicked().then(|| Action::Apply(st.clock_mhz(pos))),
+                                None => ui.button(tr("Fabryczne", "Stock")).clicked().then_some(Action::Stock),
+                            };
+                            if let Some(a) = clicked {
+                                action = a;
+                            }
                         }
                         None => {
                             for _ in 0..5 {
                                 ui.label("-");
                             }
+                            ui.label(note);
+                            ui.label("");
                         }
                     }
-                    ui.label(state);
                     ui.end_row();
                 };
-                row(ui, crate::trf!("{:.1} mV (fabryczne)", "{:.1} mV (stock)", base.mv), Some(&base), RichText::new(tr("punkt odniesienia", "baseline")).color(muted()));
+                row(ui, crate::trf!("fabryczne ({:.0} mV)", "stock ({:.0} mV)", base.mv), Some(&base), RichText::new(tr("punkt odniesienia", "baseline")).color(muted()), None);
                 for s in &st.steps {
-                    let mv = format!("{:.1} mV", st.points.get(s.pos).map_or(0.0, |p| p.mv));
+                    let limit = st.points.get(s.pos).map_or(String::new(), |p| format!("{:.0} mV / {} MHz", p.mv, st.clock_mhz(s.pos)));
                     match &s.outcome {
-                        Outcome::Pass(m) => {
-                            let chosen = st.finished && st.result == Some(s.pos);
-                            let text = if chosen { RichText::new(tr("stabilne - zastosowane", "stable - applied")).color(ok()).strong() } else { RichText::new(tr("stabilne", "stable")).color(ok()) };
-                            row(ui, mv, Some(m), text);
-                        }
-                        Outcome::Fail(e) => row(ui, mv, None, RichText::new(e).color(warn())),
-                        Outcome::Testing => row(ui, mv, None, RichText::new(tr("test trwa...", "testing...")).color(accent())),
+                        Outcome::Pass(m) => row(ui, limit, Some(m), RichText::new(""), Some(s.pos)),
+                        Outcome::Fail(e) => row(ui, limit, None, RichText::new(e).color(warn()), Some(s.pos)),
+                        Outcome::Testing => row(ui, limit, None, RichText::new(tr("test trwa...", "testing...")).color(accent()), Some(s.pos)),
                     }
                 }
             });
-            if let (true, Some(m)) = (st.finished, st.result.and_then(|p| st.measure(p))) {
-                ui.add_space(4.0);
-                let low = st.lowest_pass().and_then(|p| st.points.get(p)).map_or(0.0, |p| p.mv);
-                ui.label(
-                    RichText::new(crate::trf!(
-                        "Wynik: {:.1} mV zamiast {:.1} mV (najniższe udane {:.1} mV + zapas). Moc {:+.0} %, wynik {:+.1} %, wynik na wat {:+.0} %, temperatura {:+.0} °C. Test trwa minutę i nie zastąpi dłuższej gry: jeśli jakaś gra się wysypie, zaznacz na krzywej punkt o 12,5 mV wyższy i wyrównaj w prawo.",
-                        "Result: {:.1} mV instead of {:.1} mV (lowest passing {:.1} mV + margin). Power {:+.0} %, score {:+.1} %, score per watt {:+.0} %, temperature {:+.0} °C. The benchmark runs for a minute and does not replace longer play: if a game crashes, select the point 12.5 mV higher on the curve and flatten to the right.",
-                        st.result.and_then(|p| st.points.get(p)).map_or(m.mv, |p| p.mv),
-                        base.mv,
-                        low,
-                        pct(m.watts as f64, base.watts as f64),
-                        pct(m.score, base.score),
-                        pct(m.per_watt(), base.per_watt()),
-                        m.temp - base.temp
-                    ))
-                    .color(ok()),
-                );
-            }
+            ui.label(
+                RichText::new(tr(
+                    "Wynik na wat to punkty testu na wat poboru karty. Moc to średnia z odczytów pod obciążeniem. Na laptopie limit mocy karty ustawia producent - przy limitach blisko fabrycznego karta może i tak pracować na tym samym poborze.",
+                    "Score per watt is benchmark points per watt of card power. Power is the average of readings under load. On a laptop the maker sets the card's power limit - at limits close to stock the card may still run at the same power draw.",
+                ))
+                .small()
+                .color(muted()),
+            );
         });
-    sh.running
+    (action, sh.running)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Krzywa jak w RTX 5070 Laptop: punkty co 6,25 mV, zegar rośnie z napięciem.
+    fn state(load_mv: f32, load_mhz: f32, step: f32) -> State {
+        let points = (0..128)
+            .map(|i| {
+                let mv = 450.0 + i as f32 * 6.25;
+                Point { index: i, mv, base_khz: ((mv as i64 - 450) * 4 + 180) * 1000 }
+            })
+            .collect();
+        State { points, baseline: Some(Measure { score: 3600.0, watts: 100.0, temp: 70.0, mhz: load_mhz, mv: load_mv }), step_mv: step, ..Default::default() }
+    }
+
+    fn pass(score: f64, watts: f32) -> Outcome {
+        Outcome::Pass(Measure { score, watts, ..Default::default() })
+    }
+
+    #[test]
+    fn starts_with_baseline() {
+        assert_eq!(State::default().next(), Next::Baseline);
+    }
+
+    #[test]
+    fn plan_steps_down_until_clock_floor() {
+        // 1000 mV i 2400 MHz: próg zegara 720 MHz, czyli punkt >= 585 mV.
+        let s = state(1000.0, 2400.0, 100.0);
+        let mvs: Vec<f32> = s.plan().iter().map(|p| s.points[*p].mv).collect();
+        assert_eq!(mvs, [900.0, 800.0, 700.0, 600.0]);
+        let s = state(1000.0, 2400.0, 50.0);
+        assert_eq!(s.plan().len(), 8);
+    }
+
+    #[test]
+    fn tests_in_order_and_stops_after_failure() {
+        let mut s = state(1000.0, 2400.0, 100.0);
+        let plan = s.plan();
+        assert_eq!(s.next(), Next::Test(plan[0]));
+        s.steps.push(Step { pos: plan[0], outcome: pass(3500.0, 80.0) });
+        assert_eq!(s.next(), Next::Test(plan[1]));
+        s.steps.push(Step { pos: plan[1], outcome: Outcome::Testing });
+        assert!(interrupted(&mut s));
+        assert_eq!(s.next(), Next::Done);
+        assert_eq!(s.runs_left(), 2);
+    }
+
+    #[test]
+    fn clock_limit_is_stock_clock_at_voltage() {
+        let s = state(1000.0, 2400.0, 100.0);
+        let pos = s.plan()[0];
+        // 900 mV: (450 * 4 + 180) MHz.
+        assert_eq!(s.clock_mhz(pos), 1980);
+    }
+
+    #[test]
+    fn best_and_balanced() {
+        let mut s = state(1000.0, 2400.0, 100.0);
+        let plan = s.plan();
+        // Fabryczne: 3600 / 100 W = 36 pkt/W.
+        s.steps.push(Step { pos: plan[0], outcome: pass(3500.0, 80.0) }); // 43,75, 97 %
+        s.steps.push(Step { pos: plan[1], outcome: pass(2800.0, 55.0) }); // 50,9, 78 %
+        s.steps.push(Step { pos: plan[2], outcome: pass(1800.0, 40.0) }); // 45
+        assert_eq!(s.best(), Some(Some(plan[1])));
+        assert_eq!(s.balanced(), Some(Some(plan[0])));
+        // Żaden limit nie jest lepszy od fabrycznych.
+        let mut s = state(1000.0, 2400.0, 100.0);
+        s.steps.push(Step { pos: plan[0], outcome: pass(3000.0, 100.0) });
+        assert_eq!(s.best(), Some(None));
+    }
+
+    #[test]
+    fn median_of_readings() {
+        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&mut []), 0.0);
+    }
 }

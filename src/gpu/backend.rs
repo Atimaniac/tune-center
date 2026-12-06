@@ -132,6 +132,11 @@ pub trait Backend {
         )
         .to_string())
     }
+    /// Najwyższy zegar rdzenia w MHz (`None`: bez limitu). Napięcie idzie
+    /// za zegarem po krzywej V/F. Znika po restarcie komputera.
+    fn set_clock_limit(&mut self, _gpu: usize, _max_mhz: Option<u32>) -> Result<()> {
+        Err(crate::i18n::tr("sterownik karty nie udostępnia limitu zegara", "the card driver does not expose a clock limit").to_string())
+    }
     fn offsets(&mut self, gpu: usize) -> Result<Offsets>;
     fn set_offset(&mut self, gpu: usize, domain: Domain, khz: i32) -> Result<()>;
     fn curve(&mut self, gpu: usize) -> Result<Vec<CurvePoint>>;
@@ -338,6 +343,11 @@ impl Backend for Multi {
     fn set_fan(&mut self, gpu: usize, pct: Option<u32>) -> Result<()> {
         let (b, g) = self.route(gpu)?;
         b.set_fan(g, pct)
+    }
+
+    fn set_clock_limit(&mut self, gpu: usize, max_mhz: Option<u32>) -> Result<()> {
+        let (b, g) = self.route(gpu)?;
+        b.set_clock_limit(g, max_mhz)
     }
 
     fn offsets(&mut self, gpu: usize) -> Result<Offsets> {

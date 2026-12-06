@@ -531,6 +531,14 @@ impl Backend for NvApi {
         self.nvml.as_ref().is_some_and(|n| n.fan_controllable(gpu, name))
     }
 
+    fn set_clock_limit(&mut self, gpu: usize, max_mhz: Option<u32>) -> Result<()> {
+        let name = self.names.get(gpu).cloned().unwrap_or_default();
+        match &self.nvml {
+            Some(n) => n.clock_limit(gpu, &name, max_mhz),
+            None => Err(crate::i18n::tr("brak biblioteki NVML (nvml.dll) - limit zegara niedostępny", "NVML (nvml.dll) not available - clock limit unavailable").to_string()),
+        }
+    }
+
     fn set_fan(&mut self, gpu: usize, pct: Option<u32>) -> Result<()> {
         let name = self.names.get(gpu).cloned().unwrap_or_default();
         match &self.nvml {
