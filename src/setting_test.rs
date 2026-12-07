@@ -1104,6 +1104,69 @@ mod live {
         eprintln!("verdict {:?}", verdict(&o));
     }
 
+    /// A/B ustawień w "Tune Power Plan" (podgrupa procesora, prąd sieciowy):
+    /// na czas testu plan jest aktywny, ustawienia TC_SET ("guid=wartość,...")
+    /// zmieniane w przebiegach B; poprzednie wartości i aktywny plan wracają w Drop:
+    /// `TC_SET=4d2b0152-7d5c-498b-88e2-34345392a2c5=15 cargo test plan_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn plan_ab_live() {
+        const PLAN: &str = crate::tune_plan::GUID;
+        const SUB: &str = "54533251-82be-4824-96c1-47b60b740d00";
+        fn read(key: &str) -> u32 {
+            let out = std::process::Command::new("powercfg").args(["/qh", PLAN, SUB, key]).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            let line = text.lines().find(|l| l.contains("Current AC")).expect("AC");
+            u32::from_str_radix(line.rsplit("0x").next().unwrap().trim(), 16).unwrap()
+        }
+        fn write(vals: &[(String, u32)]) {
+            for (k, v) in vals {
+                std::process::Command::new("powercfg").args(["/setacvalueindex", PLAN, SUB, k, &v.to_string()]).status().unwrap();
+            }
+            std::process::Command::new("powercfg").args(["/setactive", PLAN]).status().unwrap();
+        }
+        let set: Vec<(String, u32)> = std::env::var("TC_SET")
+            .expect("TC_SET")
+            .split(',')
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap();
+                (k.trim().to_owned(), v.trim().parse().unwrap())
+            })
+            .collect();
+        let base: Vec<(String, u32)> = set.iter().map(|(k, _)| (k.clone(), read(k))).collect();
+        let active = crate::power_plan::active().expect("active");
+        eprintln!("A: {base:?}\nB: {set:?}\nplan przed testem: {active}");
+        struct Restore(Vec<(String, u32)>, String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                write(&self.0);
+                std::process::Command::new("powercfg").args(["/setactive", &self.1]).status().unwrap();
+                let now: Vec<(String, u32)> = self.0.iter().map(|(k, _)| (k.clone(), read(k))).collect();
+                eprintln!("przywrócone: {} plan {:?}", now == self.0, crate::power_plan::active());
+            }
+        }
+        let g = Restore(base.clone(), active);
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mon = crate::cpu::monitor::Monitor::start(module);
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            write(if b { &set } else { &base });
+            let (m, text) = sampled_run(&mon, opts, &stop);
+            eprintln!("{i} {} {text}", if b { "B" } else { "A" });
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        drop(g);
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
+
     /// A/B preferencji EPP planu zasilania (PERFEPP i PERFEPP1, prąd sieciowy),
     /// kolejność ABBA, poprzednie wartości przywracane w Drop:
     /// `TC_EPP=0 cargo test epp_ab_live -- --ignored --nocapture`.
