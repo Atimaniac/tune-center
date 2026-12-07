@@ -59,6 +59,69 @@ czujniki i wentylatory mają nazwy dopasowane do płyty (np. "VRM MOS",
 Kartę graficzną obsługują bezpośrednio biblioteki sterowników: `nvapi64.dll`
 i `nvml.dll` (Nvidia), `amdadlx64.dll` (AMD, ADLX) i Intel IGCL.
 
+## Czego nie znajdziesz gdzie indziej
+
+Większość programów do strojenia zmienia ustawienia i zostawia Cię z
+pytaniem, czy to coś dało. Tune Center **mierzy** - a części jego funkcji
+nie ma żaden znany nam darmowy program:
+
+- **Test ustawień na prawdziwym benchmarku** - wybierasz ustawienia ze strony
+  System, a program 4 razy uruchamia Tune Mark (bez zmiany, ze zmianą, bez,
+  ze zmianą) i w tle mierzy klatki, 1% low, opóźnienie, reakcję systemu, DPC
+  sterowników i pobór karty. Zmiana liczy się dopiero, gdy przekracza próg
+  i rozrzut między przebiegami; potem wszystko wraca do stanu sprzed testu.
+- **Auto Tune z werdyktem przed/po** - sam przegląda komputer, przy każdej
+  zmianie mówi, co da i co kosztuje, stosuje zaznaczone z kopią oryginałów
+  i porównuje Twoje pomiary FPS sprzed zmian i po nich.
+- **Automatyczne szukanie undervoltu karty** - najniższe napięcie i najwyższy
+  zegar, który karta przy nim faktycznie utrzymuje, sprawdzone benchmarkiem
+  i dziennikiem błędów sterownika - najlepsza wydajność na wat.
+- **Resizable BAR dla pojedynczej gry** - włączany w profilu sterownika,
+  z różnicą FPS zmierzoną przed i po.
+- **Opóźnienie w pomiarze FPS** - PC Latency (ze znaczników Reflex gry, gdy
+  je ma) albo czas od klatki do ekranu, obok średnich FPS, 1% low, 0.1% low,
+  płynności i prawdopodobnej przyczyny każdego zacięcia (limit mocy, dysk,
+  DPC sterownika, inne programy).
+- **Tune Power Plan i strojenie procesora na czas gry** - plan zasilania dla
+  gier (EPP 0, pełne taktowanie) włączany tylko na czas gry, procesy gry na
+  rdzeniach P, zdejmowanie trybu wydajności, podtrzymywany rdzeń przerwań
+  karty, a na procesorach Intel 12.-14. generacji wyłączone na czas gry
+  prefetchery L2 rdzeni E (zmierzone: 1% low +4 %, opóźnienie -11 %).
+- **Kompilacja shaderów z plików gry** dla około 20 silników, **Fast Load**
+  (gry w RAM), **naprawa** ustawień zostawionych przez programy do
+  "optymalizacji" i **nakładka w grze**, która niczego do gry nie wstrzykuje.
+
+## Programy, których już nie potrzebujesz
+
+Przy Tune Center do codziennego grania te programy są zbędne:
+
+| Program | Co go zastępuje w Tune Center |
+|---|---|
+| **CPU-Z** | zakładka CPU (model, zegary rdzeni, temperatury, napięcia) i wynik procesora w BENCH |
+| **GPU-Z** | NVIDIA > Overclock > Informacje: czujniki na żywo z wykresami, stan Resizable BAR |
+| **Cinebench** | BENCH: wynik jedno- i wielowątkowy z najwyższą temperaturą i mocą - do porównań przed/po na Twoim komputerze |
+| **NVIDIA App** | ustawienia 3D, nadpisania i wersje DLSS, RTX HDR i Vibrance, Smooth Motion, nakładka, aktualizacje sterownika - zostaw ją tylko do nagrywania rozgrywki |
+| **AMD Software / Ryzen Master** | zakładka RADEON (ustawienia 3D, FSR, FreeSync) i CPU (Curve Optimizer, Curve Shaper, limity PBO) |
+| **Programy wentylatorów płyty głównej (Smart Fan i podobne)** | zakładka FAN: wentylatory płyty i karty, krzywe, profile przełączane przez grę |
+| **Mierniki DPC (LatencyMon i podobne)** | TUNE > Stutter: czasy DPC i ISR każdego sterownika i rdzenie przerwań |
+| **SCSKiller** | Shader compilation - jego czytniki silników są przetłumaczone do Tune Center (zob. Licencja) |
+| **MSI Afterburner + RTSS, Intel XTU / ThrottleStop, FanControl, PresentMon, NVIDIA Profile Inspector, DLSS Swapper** | podkręcanie i krzywa V/F, nakładka, limity mocy i undervolt procesora, krzywe wentylatorów, pomiar FPS, ustawienia profili sterownika, podmiana bibliotek DLSS |
+
+## O programach do "optymalizacji" i listach tweaków
+
+Optymalizatory "jednym kliknięciem", skrypty "debloat" i listy wpisów do
+rejestru kopiowane po internecie powtarzają w większości te same wartości,
+rzadko zmierzone. Gdy przejrzeliśmy takie skrypty i zmierzyliśmy ich pomysły
+na prawdziwym sprzęcie, wiele zmian nie dawało nic, część skryptów zapisywała
+wartości błędnie (więc nigdy nie działały), a część szkodziła: wyłączała
+Windows Defender, wyłączała odzyskiwanie karty po zawieszeniu (wtedy
+zawieszenie karty zamraża cały komputer), kasowała pliki sterownika albo nie
+pozwalała procesorowi nigdy odpocząć. Tune Center działa odwrotnie: każda
+zmiana ma opis efektu i kosztu, oryginalna wartość trafia do kopii, każdy
+zapis jest sprawdzany odczytem, wszystko cofa się jednym kliknięciem - a
+każdą zmianę możesz **zmierzyć** na swoim komputerze, zanim ją zostawisz.
+Strona TUNE > System naprawia też ustawienia zostawione przez takie programy.
+
 ## Wymagania
 
 - Rust: https://rustup.rs (toolchain `stable-x86_64-pc-windows-msvc`,

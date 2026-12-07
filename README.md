@@ -38,9 +38,53 @@ Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Ma
 - 💡 **RGB** – one tab for all lighting: one color (with brightness), hardware effects (breathing, flashing, color cycle, rainbow wave – whatever the device supports) with speed, or off, on every device or per device, or leave it to the device. RAM with an ENE controller (G.Skill Trident Z RGB and others, Intel and AMD chipsets), Corsair RAM (Vengeance RGB PRO), Skydimo LED strips, Logitech G keyboards and mice (HID++), NVIDIA cards with lighting zones in the driver, and – not yet tested on real hardware – ASUS Aura (USB), Gigabyte RGB Fusion 2 (USB), Corsair Lighting Node / Commander Pro, MSI Mystic Light, ASRock Polychrome (USB) and Lian Li UNI FAN AL V2 hubs. Nothing is written to device memory.
 - 🔄 **Auto-update** – checks GitHub every 15 minutes and updates silently with one click; also notifies you about new NVIDIA Game Ready drivers and installs just the driver with one click.
 
+## What you won't find elsewhere
+
+Most tuning tools change settings and leave you to guess whether it helped. Tune Center **measures** – and a few of its features exist in no other free tool we know of:
+
+- 🧪 **Setting test on a real benchmark** – pick System page settings and Tune Center runs its Tune Mark benchmark four times (unchanged, changed, unchanged, changed), measuring frames, 1% low, latency, system response, driver DPC and GPU power in the background. A change only counts as real when it beats both a threshold and the spread between runs; afterwards every setting goes back to how it was.
+- 🎯 **Auto Tune with a before/after verdict** – scans the PC, explains what each change gives and costs, applies the ticked ones with a backup, then compares your FPS runs from before and after.
+- 📉 **Automatic GPU undervolt search** – finds the lowest voltage and the highest clock your card actually holds at it, checks stability with the benchmark and the driver's error log, and gives you the best performance per watt.
+- 🧭 **Per-game Resizable BAR** – turns ReBAR on for a single game in the driver profile and shows the FPS difference measured before and after.
+- ⏱️ **Latency in the FPS measurement** – PC latency (from the game's own Reflex markers when present) or frame-to-screen time, next to average FPS, 1% low, 0.1% low, smoothness and the likely cause of every hitch (power limit, disk, driver DPC, other programs).
+- ⚡ **Tune Power Plan and game-time CPU tuning** – a gaming power plan (EPP 0, full clock speed) switched on only while a game runs, the game's processes on the P cores, efficiency mode removed, the graphics card's interrupt core kept awake, and on Intel 12th–14th gen the E cores' L2 prefetchers turned off during the game (measured: 1% low +4 %, latency −11 %).
+- 🧩 **Shader pre-compilation from the game files** for about 20 engines, **Fast Load** (games in RAM), a **repair** for settings left behind by "optimizer" programs and an **in-game overlay** that injects nothing into the game.
+
+## Programs you no longer need
+
+With Tune Center running, these are redundant for everyday gaming use:
+
+| Program | What replaces it in Tune Center |
+|---|---|
+| **CPU-Z** | CPU tab (model, per-core clocks, temperatures, voltages) and the CPU score in BENCH |
+| **GPU-Z** | NVIDIA → Overclock → Info: live sensors with charts, Resizable BAR status |
+| **Cinebench** | BENCH: single- and multi-thread CPU score with peak temperature and power – for before/after comparisons on your PC |
+| **NVIDIA App** | 3D settings, DLSS overrides and versions, RTX HDR and Vibrance, Smooth Motion, the overlay, driver updates – keep it only for recording gameplay |
+| **AMD Software / Ryzen Master** | RADEON tab (3D settings, FSR, FreeSync) and CPU tab (Curve Optimizer, Curve Shaper, PBO limits) |
+| **Motherboard fan utilities (Smart Fan and similar)** | FAN tab: motherboard and GPU fans, curves, profiles switched by game |
+| **DPC meters (LatencyMon and similar)** | TUNE → Stutter: DPC and ISR time per driver and the interrupt cores |
+| **SCSKiller** | Shader compilation – its engine readers are translated into Tune Center (see Credits) |
+| **MSI Afterburner + RTSS, Intel XTU / ThrottleStop, FanControl, PresentMon, NVIDIA Profile Inspector, DLSS Swapper** | Overclock and V/F curve, overlay, CPU power limits and undervolt, fan curves, FPS measurement, driver profile settings, DLSS library swap |
+
+## About "optimizer" programs and tweak lists
+
+One-click optimizers, debloat scripts and registry tweak lists copied around the internet mostly repeat the same values, rarely measured. When we went through such scripts and measured their ideas on real hardware, many changes did nothing, some scripts wrote the values wrongly so they never took effect, and some did real harm: they turned off Windows Defender, disabled the GPU timeout recovery (a GPU hang then freezes the whole PC), deleted driver files or kept the CPU from ever idling. Tune Center works the other way round: every change is described with its effect and cost, the original value is backed up, every write is verified by reading it back, everything can be undone with one click – and you can **measure** each change on your own PC before keeping it. The TUNE → System page also repairs settings that such programs leave behind.
+
 ## Screenshots
 
 <table>
+<tr>
+<td width="50%"><img src="docs/screenshots/autotune.png" alt="Auto Tune"><br><b>Auto Tune</b> – scan, recommended changes with effect and cost, before/after comparison</td>
+<td width="50%"><img src="docs/screenshots/setting-test.png" alt="Setting test"><br><b>Setting test</b> – A/B test of Windows settings on the Tune Mark benchmark</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/fps.png" alt="FPS"><br><b>FPS</b> – 1% low, 0.1% low, smoothness, latency and hitch causes per run</td>
+<td><img src="docs/screenshots/power-plan.png" alt="Power plan"><br><b>Power plan</b> – Tune Power Plan, P cores and E-core prefetchers while a game runs</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/undervolt.png" alt="Undervolt"><br><b>V/F curve</b> – curve editor and automatic undervolt search</td>
+<td><img src="docs/screenshots/rebar.png" alt="ReBAR"><br><b>ReBAR</b> – Resizable BAR per game with the measured difference</td>
+</tr>
 <tr>
 <td width="50%"><img src="docs/screenshots/nvidia-info.png" alt="NVIDIA sensors"><br><b>NVIDIA</b> – GPU-Z style sensors with full-width live charts</td>
 <td width="50%"><img src="docs/screenshots/cpu.png" alt="CPU"><br><b>CPU</b> – XTU-style monitor with per-core temperature, clock and VID</td>
