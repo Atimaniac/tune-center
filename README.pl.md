@@ -82,8 +82,10 @@ nie ma żaden znany nam darmowy program:
   je ma) albo czas od klatki do ekranu, obok średnich FPS, 1% low, 0.1% low,
   płynności i prawdopodobnej przyczyny każdego zacięcia (limit mocy, dysk,
   DPC sterownika, inne programy).
-- **Tune Power Plan i strojenie procesora na czas gry** - plan zasilania dla
-  gier (EPP 0, pełne taktowanie) włączany tylko na czas gry, procesy gry na
+- **Intel Power Plan, AMD Power Plan i strojenie procesora na czas gry** - plan
+  zasilania dla gier dobrany do producenta procesora (Intel: EPP 0 i pełne
+  taktowanie; AMD: EPP 0 z parkowaniem rdzeni zostawionym sterownikowi
+  chipsetu) włączany tylko na czas gry, procesy gry na
   rdzeniach P, zdejmowanie trybu wydajności, podtrzymywany rdzeń przerwań
   karty, a na procesorach Intel 12.-14. generacji wyłączone na czas gry
   prefetchery L2 rdzeni E (zmierzone: 1% low +4 %, opóźnienie -11 %).
@@ -1148,9 +1150,17 @@ Kompilację shaderów program rozpoznaje pewnie tylko wtedy, gdy plik pamięci
 podręcznej został otwarty już w trakcie pomiaru - najlepiej kliknąć Start
 przed uruchomieniem gry.
 
-### Rdzenie P dla gry
+### Rdzenie P albo jeden blok rdzeni dla gry
 
-Opcja na stronie Power plan (tylko procesory hybrydowe, domyślnie wyłączona):
+Na procesorach z kilkoma blokami rdzeni o osobnej pamięci L3 (np. Ryzen
+z dwoma CCD) ta sama opcja przypisuje grę do pierwszego bloku - w modelach
+X3D to blok z 3D V-Cache - bo wątek przenoszony między blokami traci dane
+z pamięci podręcznej. Sterownik chipsetu AMD robi podobną rzecz parkowaniem
+drugiego bloku, więc nie potrzeba obu naraz. Wariant dla bloków rdzeni nie
+był jeszcze sprawdzony na sprzęcie AMD.
+
+Opcja na stronie Power plan (procesory hybrydowe i z kilkoma blokami rdzeni,
+domyślnie wyłączona):
 procesy uruchomionej gry dostają do dyspozycji tylko rdzenie wydajne (P).
 Program używa zestawów procesorów Windows (CPU Sets,
 `SetProcessDefaultCpuSets`), więc po zamknięciu gry albo wyłączeniu opcji nic
@@ -1250,13 +1260,24 @@ po zamknięciu gry wraca na drugi wybrany plan. Plan jest zmieniany tylko przy
 uruchomieniu i zamknięciu gry - ręczna zmiana planu w Windows między grami
 nie jest cofana. Przy zamykaniu programu w trakcie gry wraca plan "po grze".
 
-**Tune Power Plan** - instalator dodaje plan zasilania na czas gry (tylko gdy
-go nie ma; na stronie jest też przycisk "Utwórz plan"): kopia planu
-Zrównoważony z EPP 0 dla rdzeni P i E, minimalnym stanem procesora 100 %,
+**Intel Power Plan i AMD Power Plan** - instalator dodaje plan zasilania na
+czas gry dla procesora tego komputera (tylko gdy go nie ma; na stronie jest
+też przycisk "Utwórz plan"). Intel Power Plan (w 0.66 nazywał się Tune Power
+Plan; istniejący dostaje nową nazwę): kopia planu Zrównoważony z EPP 0 dla rdzeni P i E, minimalnym stanem procesora 100 %,
 tylko płytkimi stanami bezczynności i bez oszczędzania energii łączy PCI
 Express, USB i dysków. W Tune Mark samo EPP 0 dało czas klatki równiejszy
 o 12 % i opóźnienie niższe o 7,5 %. Bez wybranego planu gry strona podpowiada
 ten plan.
+
+AMD Power Plan: te same ustawienia łączy, USB, dysków i uśpienia oraz EPP 0
+i agresywny tryb zwiększania wydajności, ale parkowanie rdzeni, stany
+bezczynności i minimalny stan procesora wracają do wartości domyślnych
+Windows (albo dostarczonych przez sterownik chipsetu) - także wtedy, gdy plan
+Zrównoważony ma je już zmienione. Na Ryzenach z dwoma blokami rdzeni
+(zwłaszcza X3D) sterownik chipsetu AMD parkuje na czas gry drugi blok, a plan
+bez parkowania to psuje; głębokie uśpienie pozostałych rdzeni jest też
+potrzebne do najwyższego taktowania pojedynczych rdzeni. Plan AMD nie był
+jeszcze sprawdzony na sprzęcie AMD.
 
 **Prefetchery L2 rdzeni E wyłączone w trakcie gry** (strona Power plan,
 Intel Core 12.-14. generacji z rdzeniami E Gracemont, domyślnie wyłączone):

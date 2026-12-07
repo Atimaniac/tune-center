@@ -160,4 +160,46 @@ mod tests {
         drop(a);
         assert_eq!(read_all(), before);
     }
+
+    /// Tylko odczyt: czy procesor ma Intel RDT (podział pamięci podręcznej,
+    /// CAT) - CPUID 7 i 0x10 na rdzeniu P i E oraz rejestry klas (MSR 0xC8F,
+    /// 0xC90.., 0xD10..): `cargo test rdt_probe_live -- --ignored --nocapture`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore]
+    #[allow(unused_unsafe)]
+    fn rdt_probe_live() {
+        use std::arch::x86_64::__cpuid_count;
+        let topo = topology();
+        let max = topo.iter().map(|t| t.class).max().unwrap();
+        let p = topo.iter().find(|t| t.class == max).unwrap().mask;
+        let e = topo.iter().find(|t| t.class < max).map(|t| t.mask);
+        let mut io = PawnIo::open(&module().unwrap()).unwrap();
+        for (name, mask) in [("P", Some(p)), ("E", e)] {
+            let Some(mask) = mask else { continue };
+            on_cpu(mask, || {
+                let l7 = unsafe { __cpuid_count(7, 0) };
+                let l10 = unsafe { __cpuid_count(0x10, 0) };
+                eprintln!(
+                    "rdzeń {name}: CPUID.7.EBX bit12 (monitoring) {} bit15 (alokacja) {}; CPUID.10.0.EBX = {:#x} (bit1 L3 CAT, bit2 L2 CAT, bit3 MBA)",
+                    l7.ebx >> 12 & 1, l7.ebx >> 15 & 1, l10.ebx
+                );
+                for (sub, what) in [(1u32, "L3"), (2, "L2"), (3, "MBA")] {
+                    if l10.ebx >> sub & 1 == 1 {
+                        let r = unsafe { __cpuid_count(0x10, sub) };
+                        eprintln!("  {what}: długość maski {} bitów, wspólne bity {:#x}, ECX {:#x}, klas {}", (r.eax & 0x1F) + 1, r.ebx, r.ecx, (r.edx & 0xFFFF) + 1);
+                    }
+                }
+                for msr in [0xC8Fu64, 0xC90, 0xC91, 0xD10, 0xD11] {
+                    eprintln!("  MSR {msr:#x} = {:x?}", io.read(msr));
+                }
+                let l4 = (0..5).map(|i| unsafe { __cpuid_count(4, i) }).filter(|r| r.eax & 0x1F != 0);
+                for r in l4 {
+                    let ways = (r.ebx >> 22) + 1;
+                    let size = ways * ((r.ebx >> 12 & 0x3FF) + 1) * ((r.ebx & 0xFFF) + 1) * (r.ecx + 1) / 1024;
+                    eprintln!("  cache L{} typ {}: {} KB, {} dróg, wspólna dla {} wątków", r.eax >> 5 & 7, r.eax & 0x1F, size, ways, (r.eax >> 14 & 0xFFF) + 1);
+                }
+            });
+        }
+    }
 }

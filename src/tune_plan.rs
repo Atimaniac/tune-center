@@ -1,21 +1,106 @@
-//! Plan zasilania "Tune Power Plan" - plan na czas gry instalowany razem z
-//! programem (instalator wywołuje `tunecenter.exe --install-power-plan`).
+//! Plany zasilania na czas gry instalowane razem z programem (instalator
+//! wywołuje `tunecenter.exe --install-power-plan`): "Intel Power Plan" na
+//! procesorach Intel i "AMD Power Plan" na procesorach AMD.
 //!
 //! Plan powstaje jako kopia planu "Zrównoważony" o stałym GUID, a potem
-//! dostaje ustawienia z tabeli: m.in. EPP 0 dla rdzeni P i E (szybsze
-//! podnoszenie taktowania - w Tune Mark czas klatki równiejszy o 12 %,
-//! opóźnienie -7,5 %), minimalny stan procesora 100 %, tylko płytkie stany
-//! bezczynności, bez oszczędzania energii łącza PCI Express, USB i dysków.
-//! Ustawienia, których Windows na danym komputerze nie przyjmie (inny
-//! sprzęt, wartość poza zakresem), są pomijane. Istniejący plan o tym GUID
-//! zostaje bez zmian - użytkownik mógł go dostroić.
+//! dostaje ustawienia z tabeli. Ustawienia, których Windows na danym
+//! komputerze nie przyjmie (inny sprzęt, wartość poza zakresem), są pomijane.
+//! Istniejący plan o tym GUID zostaje bez zmian - użytkownik mógł go dostroić.
+//!
+//! Intel: m.in. EPP 0 dla rdzeni P i E (szybsze podnoszenie taktowania -
+//! w Tune Mark czas klatki równiejszy o 12 %, opóźnienie -7,5 %), minimalny
+//! stan procesora 100 %, tylko płytkie stany bezczynności, bez oszczędzania
+//! energii łącza PCI Express, USB i dysków.
+//!
+//! AMD: te same ustawienia łączy, USB, dysków i uśpienia oraz EPP 0 i
+//! agresywny tryb zwiększania wydajności, ale parkowanie rdzeni, stany
+//! bezczynności, minimalny stan procesora i typ planu zostają jak w planie
+//! "Zrównoważony". Sterownik chipsetu AMD na Ryzenach z dwoma blokami rdzeni
+//! (zwłaszcza X3D) parkuje na czas gry drugi blok - plan bez parkowania
+//! (Wysoka wydajność) to psuje, a głębokie uśpienie pozostałych rdzeni jest
+//! potrzebne do najwyższego taktowania pojedynczych rdzeni. Plan AMD nie był
+//! sprawdzony na sprzęcie AMD.
 
-/// Stały identyfikator planu (ten sam na każdym komputerze).
-pub const GUID: &str = "b2ccb566-93d9-4846-89ff-83c7c8a27801";
-pub const NAME: &str = "Tune Power Plan";
+/// Plan do zainstalowania.
+pub struct Plan {
+    /// Stały identyfikator planu (ten sam na każdym komputerze).
+    pub guid: &'static str,
+    pub name: &'static str,
+    description: (&'static str, &'static str),
+    amd: bool,
+}
+
+pub const INTEL: Plan = Plan {
+    guid: "b2ccb566-93d9-4846-89ff-83c7c8a27801",
+    name: "Intel Power Plan",
+    description: (
+        "Plan Tune Center na czas gry (Intel): EPP 0, pełne taktowanie, bez oszczędzania energii łączy.",
+        "Tune Center plan for gaming (Intel): EPP 0, full clock speed, no link power saving.",
+    ),
+    amd: false,
+};
+
+pub const AMD: Plan = Plan {
+    guid: "b2ccb566-93d9-4846-89ff-83c7c8a27802",
+    name: "AMD Power Plan",
+    description: (
+        "Plan Tune Center na czas gry (AMD): EPP 0, bez oszczędzania energii łączy, parkowanie rdzeni jak w planie Zrównoważony.",
+        "Tune Center plan for gaming (AMD): EPP 0, no link power saving, core parking as in Balanced.",
+    ),
+    amd: true,
+};
+
+/// Identyfikator planu Intel (dawniej "Tune Power Plan").
+pub const GUID: &str = INTEL.guid;
+/// Nazwa planu Intel w wersjach 0.66.x.
+const OLD_NAME: &str = "Tune Power Plan";
 pub const ARG: &str = "--install-power-plan";
 /// Plan "Zrównoważony" - jest w każdym Windows (także z Modern Standby).
 const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+/// Podgrupa ustawień procesora i ustawienie "typ planu zasilania".
+const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
+const PERSONALITY: &str = "245d8541-3943-4422-b025-13a784f679b7";
+/// Ustawienia procesora w planie AMD: EPP 0 i agresywny tryb zwiększania
+/// wydajności; reszta zostaje z planu "Zrównoważony".
+const AMD_PROCESSOR: &[(&str, &str, u32, u32)] = &[
+    (SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", 0, 50),
+    (SUB_PROCESSOR, "be337238-0d82-4146-a960-4f3749d470c7", 2, 2),
+];
+/// Ustawienia procesora, które w planie AMD wracają do wartości domyślnych
+/// Windows (albo dostarczonych przez sterownik chipsetu): parkowanie rdzeni,
+/// minimalny stan procesora i wyłączenie stanów bezczynności. Plan
+/// "Zrównoważony", z którego powstaje kopia, mógł mieć je już zmienione.
+const AMD_DEFAULTS: &[&str] = &[
+    "0cc5b647-c1df-4637-891a-dec35c318583",
+    "0cc5b647-c1df-4637-891a-dec35c318584",
+    "893dee8e-2bef-41e0-89c6-b55d0929964c",
+    "893dee8e-2bef-41e0-89c6-b55d0929964d",
+    "5d76a2ca-e8c0-402f-a133-2158492d58ad",
+];
+
+/// Plan dla procesora tego komputera.
+pub fn for_this_cpu() -> &'static Plan {
+    if crate::cpu::cpu_info().amd {
+        &AMD
+    } else {
+        &INTEL
+    }
+}
+
+impl Plan {
+    /// Ustawienia planu: (podgrupa, ustawienie, prąd sieciowy, bateria).
+    pub fn settings(&self) -> Vec<(&'static str, &'static str, u32, u32)> {
+        if self.amd {
+            SETTINGS.iter().filter(|s| s.0 != SUB_PROCESSOR && s.1 != PERSONALITY).chain(AMD_PROCESSOR).copied().collect()
+        } else {
+            SETTINGS.to_vec()
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        crate::i18n::tr(self.description.0, self.description.1)
+    }
+}
 
 /// (podgrupa, ustawienie, prąd sieciowy, bateria).
 #[rustfmt::skip]
@@ -165,12 +250,14 @@ const SETTINGS: &[(&str, &str, u32, u32)] = &[
     ("9596fb26-9850-41fd-ac3e-f7c3c00afd4b", "34c7b99f-9a6d-4b3c-8dc7-b6693b78cef4", 0x00000000, 0x00000001), // Podczas odtwarzania wideo
 ];
 
-/// Wynik instalacji: czy plan utworzono, ile ustawień zapisano i ile odrzucił system.
+/// Wynik instalacji: czy plan utworzono, ile ustawień zapisano i ile odrzucił
+/// system; `renamed` - istniejący plan dostał nową nazwę.
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
     pub created: bool,
     pub written: usize,
     pub refused: usize,
+    pub renamed: bool,
 }
 
 #[cfg(windows)]
@@ -213,14 +300,28 @@ mod sys {
     }
 }
 
-/// Tworzy plan, jeśli go nie ma. Istniejącego nie zmienia.
+/// Tworzy plan dla procesora tego komputera, jeśli go nie ma; istniejącego
+/// nie zmienia. Plan Intel o dawnej nazwie "Tune Power Plan" dostaje nową.
 #[cfg(windows)]
 pub fn install() -> Result<Report, String> {
-    install_as(GUID)
+    let renamed = rename_old();
+    let mut report = install_as(for_this_cpu(), for_this_cpu().guid)?;
+    report.renamed = renamed;
+    Ok(report)
+}
+
+/// Zmienia nazwę planu z wersji 0.66.x; `true`, gdy zmieniono.
+#[cfg(windows)]
+fn rename_old() -> bool {
+    let old = crate::power_plan::plans().into_iter().any(|p| p.id.eq_ignore_ascii_case(INTEL.guid) && p.name == OLD_NAME);
+    if old {
+        sys::name(&crate::tune::power::Guid::parse(INTEL.guid), INTEL.name, INTEL.description());
+    }
+    old
 }
 
 #[cfg(windows)]
-fn install_as(id: &str) -> Result<Report, String> {
+fn install_as(plan: &Plan, id: &str) -> Result<Report, String> {
     use crate::tune::power::Guid;
     let exists = || crate::power_plan::plans().iter().any(|p| p.id.eq_ignore_ascii_case(id));
     if exists() {
@@ -232,21 +333,28 @@ fn install_as(id: &str) -> Result<Report, String> {
         return Err(crate::i18n::tr("Windows nie utworzył planu zasilania.", "Windows did not create the power plan.").to_string());
     }
     let mut report = Report { created: true, ..Default::default() };
-    for (sub, setting, ac, dc) in SETTINGS {
-        if sys::write(&scheme, &Guid::parse(sub), &Guid::parse(setting), *ac, *dc) {
+    for (sub, setting, ac, dc) in plan.settings() {
+        if sys::write(&scheme, &Guid::parse(sub), &Guid::parse(setting), ac, dc) {
             report.written += 1;
         } else {
             report.refused += 1;
         }
     }
-    sys::name(
-        &scheme,
-        NAME,
-        crate::i18n::tr(
-            "Plan Tune Center na czas gry: EPP 0, pełne taktowanie, bez oszczędzania energii łączy.",
-            "Tune Center plan for gaming: EPP 0, full clock speed, no link power saving.",
-        ),
-    );
+    if plan.amd {
+        // Wartości domyślne planu "Zrównoważony" z rejestru: najpierw te
+        // dostarczone przez sterownik (Prov...), potem systemowe.
+        use crate::tune::reg;
+        for setting in AMD_DEFAULTS {
+            let path = format!(r"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\{SUB_PROCESSOR}\{setting}\DefaultPowerSchemeValues\{BALANCED}");
+            let read = |prov: &str, plain: &str| reg::get_dword(reg::HKLM, &path, prov).or_else(|| reg::get_dword(reg::HKLM, &path, plain));
+            if let (Some(ac), Some(dc)) = (read("ProvAcSettingIndex", "ACSettingIndex"), read("ProvDcSettingIndex", "DCSettingIndex")) {
+                if sys::write(&scheme, &Guid::parse(SUB_PROCESSOR), &Guid::parse(setting), ac, dc) {
+                    report.written += 1;
+                }
+            }
+        }
+    }
+    sys::name(&scheme, plan.name, plan.description());
     Ok(report)
 }
 
@@ -259,11 +367,11 @@ pub fn install() -> Result<Report, String> {
 pub fn run_install() -> i32 {
     match install() {
         Ok(r) => {
-            println!("{NAME}: {r:?}");
+            println!("{}: {r:?}", for_this_cpu().name);
             0
         }
         Err(e) => {
-            eprintln!("{NAME}: {e}");
+            eprintln!("{}: {e}", for_this_cpu().name);
             1
         }
     }
@@ -276,40 +384,63 @@ mod tests {
     #[test]
     fn table_is_valid() {
         let guid = |s: &str| s.len() == 36 && s.chars().filter(|c| *c == '-').count() == 4;
-        assert!(guid(GUID) && guid(BALANCED));
+        assert!(guid(INTEL.guid) && guid(AMD.guid) && guid(BALANCED) && INTEL.guid != AMD.guid);
         assert!(SETTINGS.len() > 100);
         for (sub, setting, _, _) in SETTINGS {
             assert!(guid(sub) && guid(setting), "{sub} {setting}");
         }
         // EPP 0 dla rdzeni P i E na prąd sieciowy.
-        let ac = |s: &str| SETTINGS.iter().find(|x| x.1 == s).map(|x| x.2);
+        let intel = INTEL.settings();
+        let ac = |s: &str| intel.iter().find(|x| x.1 == s).map(|x| x.2);
         assert_eq!(ac("36687f9e-e3a5-4dbf-b1dc-15eb381c6863"), Some(0));
         assert_eq!(ac("36687f9e-e3a5-4dbf-b1dc-15eb381c6864"), Some(0));
+        assert_eq!(intel.len(), SETTINGS.len());
     }
 
-    /// Utworzenie planu pod testowym GUID, odczyt EPP i usunięcie:
+    #[test]
+    fn amd_plan_keeps_balanced_processor_settings() {
+        let amd = AMD.settings();
+        let has = |s: &str| amd.iter().find(|x| x.1 == s).map(|x| x.2);
+        // Z ustawień procesora tylko EPP 0 i tryb zwiększania wydajności.
+        let processor: Vec<_> = amd.iter().filter(|x| x.0 == SUB_PROCESSOR).collect();
+        assert_eq!(processor.len(), 2);
+        assert_eq!(has("36687f9e-e3a5-4dbf-b1dc-15eb381c6863"), Some(0));
+        assert_eq!(has("be337238-0d82-4146-a960-4f3749d470c7"), Some(2));
+        // Parkowanie rdzeni, minimalny stan, stany bezczynności i typ planu
+        // zostają z planu "Zrównoważony".
+        for untouched in ["0cc5b647-c1df-4637-891a-dec35c318583", "893dee8e-2bef-41e0-89c6-b55d0929964c", "9943e905-9a30-4ec1-9b99-44dd3b76f7a2", PERSONALITY] {
+            assert_eq!(has(untouched), None, "{untouched}");
+        }
+        // Łącze PCI Express bez oszczędzania energii - jak w planie Intel.
+        assert_eq!(has("ee12f906-d277-404b-b6da-e5fa1a576df5"), Some(0));
+        assert!(amd.len() > 40 && amd.len() < INTEL.settings().len());
+    }
+
+    /// Utworzenie obu planów pod testowymi GUID, odczyt i usunięcie:
     /// `cargo test tune_plan_install_live -- --ignored --nocapture`.
     #[cfg(windows)]
     #[test]
     #[ignore]
     fn tune_plan_install_live() {
-        const TEST: &str = "7e57c0de-0000-4000-8000-000000000001";
-        let _ = std::process::Command::new("powercfg").args(["/delete", TEST]).output();
-        let r = install_as(TEST).expect("install");
-        eprintln!("{r:?}");
-        let q = std::process::Command::new("powercfg")
-            .args(["/qh", TEST, "54533251-82be-4824-96c1-47b60b740d00", "36687f9e-e3a5-4dbf-b1dc-15eb381c6864"])
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&q.stdout).to_string();
-        eprintln!("{}", text.lines().filter(|l| l.contains("Current")).collect::<Vec<_>>().join("\n"));
-        let listed = crate::power_plan::plans().into_iter().find(|p| p.id == TEST).map(|p| p.name);
-        eprintln!("nazwa: {listed:?}");
-        // Drugie wywołanie nic nie zmienia.
-        assert_eq!(install_as(TEST).unwrap(), Report::default());
-        std::process::Command::new("powercfg").args(["/delete", TEST]).status().unwrap();
-        assert!(r.created && r.written > 100);
-        assert!(text.contains("0x00000000"));
-        assert_eq!(listed.as_deref(), Some(NAME));
+        for (plan, test) in [(&INTEL, "7e57c0de-0000-4000-8000-000000000001"), (&AMD, "7e57c0de-0000-4000-8000-000000000002")] {
+            let _ = std::process::Command::new("powercfg").args(["/delete", test]).output();
+            let r = install_as(plan, test).expect("install");
+            eprintln!("{}: {r:?}", plan.name);
+            let query = |setting: &str| {
+                let q = std::process::Command::new("powercfg").args(["/qh", test, SUB_PROCESSOR, setting]).output().unwrap();
+                let text = String::from_utf8_lossy(&q.stdout).to_string();
+                text.lines().find(|l| l.contains("Current AC")).map(|l| l.trim().to_owned())
+            };
+            let epp = query("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
+            let parking = query("0cc5b647-c1df-4637-891a-dec35c318583");
+            eprintln!("  EPP {epp:?}, parkowanie {parking:?}");
+            let listed = crate::power_plan::plans().into_iter().find(|p| p.id == test).map(|p| p.name);
+            // Drugie wywołanie nic nie zmienia.
+            assert_eq!(install_as(plan, test).unwrap(), Report::default());
+            std::process::Command::new("powercfg").args(["/delete", test]).status().unwrap();
+            assert!(r.created && r.written > 40 && r.refused == 0);
+            assert!(epp.is_some_and(|l| l.ends_with("0x00000000")));
+            assert_eq!(listed.as_deref(), Some(plan.name));
+        }
     }
 }

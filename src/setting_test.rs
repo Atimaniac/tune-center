@@ -1104,6 +1104,101 @@ mod live {
         eprintln!("verdict {:?}", verdict(&o));
     }
 
+    /// A/B "programy w tle na rdzeniach E": obciążenie w tle chodzące po dużej
+    /// tablicy (jak przeglądarka - zajmuje pamięć podręczną) działa na dowolnych
+    /// rdzeniach (A) albo jest przypięte do rdzeni E (B), kolejność ABBA.
+    /// TC_BG = liczba wątków (domyślnie 8), TC_BG_MB = MB na wątek (domyślnie 64):
+    /// `cargo test bg_ecores_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bg_ecores_ab_live() {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+        let topo = crate::cpu::monitor::topology();
+        let max = topo.iter().map(|t| t.class).max().unwrap();
+        let e_mask: usize = topo.iter().filter(|t| t.class < max).map(|t| t.mask).fold(0, |a, m| a | m);
+        assert!(e_mask != 0, "brak rdzeni E");
+        let threads: usize = std::env::var("TC_BG").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+        let mb: usize = std::env::var("TC_BG_MB").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+        // TC_BG_MODE=eco: wariant B to tryb wydajności (EcoQoS) zamiast przypięcia.
+        let eco = std::env::var("TC_BG_MODE").is_ok_and(|m| m == "eco");
+        eprintln!("rdzenie E: maska {e_mask:#x}, obciążenie: {threads} wątków po {mb} MB, 3 ms pracy / 3 ms przerwy, B = {}", if eco { "tryb wydajności" } else { "rdzenie E" });
+        let start_load = |pin: bool| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let handles: Vec<_> = (0..threads)
+                .map(|i| {
+                    let flag = stop.clone();
+                    std::thread::spawn(move || {
+                        if pin && eco {
+                            // Tryb wydajności Windows (EcoQoS) dla wątku: najniższy
+                            // priorytet i zgoda na wolniejsze, oszczędne taktowanie.
+                            #[repr(C)]
+                            struct Throttling {
+                                version: u32,
+                                control: u32,
+                                state: u32,
+                            }
+                            #[link(name = "kernel32")]
+                            extern "system" {
+                                fn SetThreadInformation(thread: isize, class: i32, info: *const core::ffi::c_void, size: u32) -> i32;
+                                fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+                                fn GetCurrentThread() -> isize;
+                            }
+                            let t = Throttling { version: 1, control: 1, state: 1 };
+                            // SAFETY: ustawienia bieżącego wątku; klasa 3 = ThreadPowerThrottling, -15 = IDLE.
+                            unsafe {
+                                SetThreadInformation(GetCurrentThread(), 3, &t as *const _ as *const _, 12);
+                                SetThreadPriority(GetCurrentThread(), -15);
+                            }
+                        } else if pin {
+                            // SAFETY: powinowactwo bieżącego wątku.
+                            unsafe { SetThreadAffinityMask(GetCurrentThread(), e_mask) };
+                        }
+                        let n = mb * 1024 * 1024 / 8;
+                        let mut data = vec![1u64; n];
+                        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ i as u64;
+                        while !flag.load(Relaxed) {
+                            let t = Instant::now();
+                            while t.elapsed() < Duration::from_millis(3) {
+                                for _ in 0..2000 {
+                                    x ^= x << 13;
+                                    x ^= x >> 7;
+                                    x ^= x << 17;
+                                    let k = (x as usize) % n;
+                                    data[k] = data[k].wrapping_add(x);
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(3));
+                        }
+                        std::hint::black_box(&data);
+                    })
+                })
+                .collect();
+            (stop, handles)
+        };
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mon = crate::cpu::monitor::Monitor::start(module);
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: false, cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            let (flag, handles) = start_load(b);
+            let (m, text) = sampled_run(&mon, opts, &stop);
+            flag.store(true, Relaxed);
+            for h in handles {
+                let _ = h.join();
+            }
+            eprintln!("{i} {} {text}", if b { "B" } else { "A" });
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
+
     /// A/B wartości DWORD w rejestrze, która działa bez restartu (np.
     /// Win32PrioritySeparation), kolejność ABBA, poprzednia wartość wraca w Drop:
     /// `TC_REG="HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl|Win32PrioritySeparation|40" cargo test reg_ab_live -- --ignored --nocapture`.

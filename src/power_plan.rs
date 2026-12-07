@@ -389,7 +389,7 @@ impl PowerPlan {
                 // rdzeni P; po wyłączeniu opcji ograniczenie jest zdejmowane.
                 #[cfg(windows)]
                 let p_cores_state = {
-                    let ids = crate::irq::p_core_set_ids();
+                    let ids: &[u32] = crate::irq::game_cores().map(|g| g.0).unwrap_or(&[]);
                     if settings.p_cores && !ids.is_empty() {
                         for pid in &game_pids {
                             if !pinned.contains_key(pid) {
@@ -564,24 +564,41 @@ impl PowerPlan {
         theme::info(
             ui,
             tr(
-                "Gdy uruchomisz grę, program włącza wybrany plan zasilania Windows, a po jej zamknięciu wraca na drugi wybrany plan. Na czas gry najlepszy jest plan z wyłączonym parkowaniem rdzeni i pełnym taktowaniem, np. Najwyższa wydajność (Ultimate Performance) - można go utworzyć na stronie System. Gra to każdy program uruchomiony z folderu gry wykrytej w Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net i Riot Games. Zmianę planu ręcznie w Windows między grami program zostawia w spokoju.",
-                "When you start a game, the program turns on the chosen Windows power plan, and when the game closes it returns to the second chosen plan. For gaming the best plan has core parking off and full clock speed, e.g. Ultimate Performance - you can create it on the System page. A game is any program started from the folder of a game detected in Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net and Riot Games. A plan you change by hand in Windows between games is left alone.",
+                "Gdy uruchomisz grę, program włącza wybrany plan zasilania Windows, a po jej zamknięciu wraca na drugi wybrany plan. Na czas gry najlepszy jest plan z wyłączonym parkowaniem rdzeni i pełnym taktowaniem, np. Najwyższa wydajność (Ultimate Performance) - można go utworzyć na stronie System - albo plan instalowany z programem: Intel Power Plan lub AMD Power Plan (ten zostawia parkowanie rdzeni, którego potrzebuje sterownik chipsetu AMD). Gra to każdy program uruchomiony z folderu gry wykrytej w Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net i Riot Games. Zmianę planu ręcznie w Windows między grami program zostawia w spokoju.",
+                "When you start a game, the program turns on the chosen Windows power plan, and when the game closes it returns to the second chosen plan. For gaming the best plan has core parking off and full clock speed, e.g. Ultimate Performance - you can create it on the System page - or the plan installed with the program: Intel Power Plan or AMD Power Plan (the latter keeps core parking, which the AMD chipset driver needs). A game is any program started from the folder of a game detected in Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net and Riot Games. A plan you change by hand in Windows between games is left alone.",
             ),
         );
         ui.add_space(6.0);
         ui.checkbox(&mut settings.enabled, tr("Przełączaj plan zasilania dla gier", "Switch the power plan for games"));
-        // Rdzenie P: tylko w procesorach hybrydowych.
-        let hybrid = !crate::irq::p_core_set_ids().is_empty();
+        // Rdzenie dla gry: rdzenie P (procesor hybrydowy) albo pierwszy blok
+        // rdzeni z własną pamięcią L3 (np. Ryzen z dwoma CCD).
+        let game_cores = crate::irq::game_cores().map(|g| g.1);
+        let hybrid = game_cores.is_some();
+        let block = game_cores == Some(crate::irq::GameCores::CacheBlock);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled(
                 hybrid,
-                egui::Checkbox::new(&mut settings.p_cores, tr("W trakcie gry przypisz grę do rdzeni P", "While a game runs, assign it to the P cores")),
+                egui::Checkbox::new(
+                    &mut settings.p_cores,
+                    if block {
+                        tr("W trakcie gry przypisz grę do jednego bloku rdzeni (CCD)", "While a game runs, assign it to one core block (CCD)")
+                    } else {
+                        tr("W trakcie gry przypisz grę do rdzeni P", "While a game runs, assign it to the P cores")
+                    },
+                ),
             )
-            .on_hover_text(tr(
+            .on_hover_text(if block {
+                tr(
+                    "Procesor ma kilka bloków rdzeni, każdy z własną pamięcią podręczną L3. Wątek gry przenoszony między blokami traci dane z pamięci podręcznej. Procesy uruchomionej gry dostają tylko pierwszy blok (w modelach X3D to blok z 3D V-Cache); drugi zostaje dla reszty systemu. W grach używających więcej rdzeni niż ma jeden blok może to zaszkodzić, więc sprawdź na stronie FPS przed i po. Sterownik chipsetu AMD robi podobną rzecz parkowaniem drugiego bloku - nie potrzebujesz obu naraz. Używa zestawów procesorów Windows (CPU Sets); po zamknięciu gry albo wyłączeniu opcji nic nie zostaje. Ta opcja nie była sprawdzona na sprzęcie AMD.",
+                    "The processor has several core blocks, each with its own L3 cache. A game thread moved between blocks loses its cached data. The running game's processes get only the first block (on X3D models the one with 3D V-Cache); the second stays for the rest of the system. In games that use more cores than one block has this can hurt, so check on the FPS page before and after. The AMD chipset driver does a similar thing by parking the second block - you do not need both. Uses Windows CPU Sets; nothing stays after the game closes or the option is turned off. This option has not been tested on AMD hardware.",
+                )
+            } else {
+                tr(
                 "Procesy uruchomionej gry dostają do dyspozycji tylko rdzenie wydajne (P); rdzenie E zostają dla reszty systemu. Pomaga w grach, których wątki Windows przenosi na rdzenie E - w innych nic nie zmienia albo szkodzi, więc sprawdź na stronie FPS przed i po. Używa zestawów procesorów Windows (CPU Sets); po zamknięciu gry albo wyłączeniu opcji nic nie zostaje. Gra chroniona przez anticheat może odrzucić zmianę - wtedy program to pokaże.",
                 "The running game's processes get only the performance (P) cores; the E cores stay for the rest of the system. Helps in games whose threads Windows moves to E cores - in others it changes nothing or hurts, so check on the FPS page before and after. Uses Windows CPU Sets; nothing stays after the game closes or the option is turned off. A game protected by anti-cheat may reject the change - the program shows it then.",
-            ))
-            .on_disabled_hover_text(tr("Ten procesor nie ma rdzeni E.", "This processor has no E cores."));
+                )
+            })
+            .on_disabled_hover_text(tr("Ten procesor nie ma rdzeni E ani kilku bloków rdzeni.", "This processor has neither E cores nor several core blocks."));
             if settings.p_cores {
                 match self.p_cores() {
                     Some((ok, 0)) => {
@@ -639,15 +656,17 @@ impl PowerPlan {
             }
         });
         ui.add_space(6.0);
-        // Plan "Tune Power Plan": instalowany razem z programem; gdy go brak -
+        // Plan na czas gry dla procesora tego komputera ("Intel Power Plan" albo
+        // "AMD Power Plan"): instalowany razem z programem; gdy go brak -
         // przycisk. Bez wybranego planu gry program podpowiada ten plan.
-        let tune_plan = self.plans.iter().any(|p| p.id.eq_ignore_ascii_case(crate::tune_plan::GUID));
+        let own = crate::tune_plan::for_this_cpu();
+        let tune_plan = self.plans.iter().any(|p| p.id.eq_ignore_ascii_case(own.guid));
         if tune_plan && settings.game.is_empty() {
-            settings.game = crate::tune_plan::GUID.to_owned();
+            settings.game = own.guid.to_owned();
         }
         if !tune_plan {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(tr("Brak planu \"Tune Power Plan\" (EPP 0, pełne taktowanie).", "The \"Tune Power Plan\" plan is missing (EPP 0, full clock speed).")).color(theme::muted()));
+                ui.label(RichText::new(crate::trf!("Brak planu \"{}\" na czas gry.", "The \"{}\" plan for gaming is missing.", own.name)).color(theme::muted()));
                 if ui.button(tr("Utwórz plan", "Create the plan")).clicked() {
                     self.install_message = Some(match crate::tune_plan::install() {
                         Ok(_) => tr("Plan utworzony.", "Plan created.").to_owned(),

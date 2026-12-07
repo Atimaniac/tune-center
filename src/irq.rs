@@ -644,63 +644,110 @@ mod live {
     }
 }
 
-/// Identyfikatory zestawów procesorów (CPU Sets) rdzeni P z listy struktur
-/// SYSTEM_CPU_SET_INFORMATION (identyfikator: u32 pod 8, klasa: u8 pod 18).
-/// Pusta lista, gdy wszystkie rdzenie są jednakowe.
-pub fn parse_p_core_ids(mut data: &[u8]) -> Vec<u32> {
-    let mut sets: Vec<(u32, u8)> = Vec::new();
+/// Które rdzenie dostaje gra przy opcji "przypisz grę do rdzeni".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameCores {
+    /// Procesor hybrydowy: rdzenie wydajne (P).
+    Performance,
+    /// Procesor z kilkoma blokami rdzeni o osobnej pamięci L3 (np. Ryzen
+    /// z dwoma CCD): pierwszy blok - w modelach X3D ten z 3D V-Cache.
+    CacheBlock,
+}
+
+/// Zestawy procesorów (CPU Sets) dla gry z listy struktur
+/// SYSTEM_CPU_SET_INFORMATION (identyfikator: u32 pod 8, indeks wspólnej
+/// pamięci ostatniego poziomu: u8 pod 16, klasa wydajności: u8 pod 18).
+/// Rdzenie różnej klasy: te najwydajniejsze. Jednakowe rdzenie w kilku
+/// blokach o osobnej pamięci L3: blok o najniższym indeksie. `None`, gdy nie
+/// ma czego wybierać.
+pub fn parse_game_cores(mut data: &[u8]) -> Option<(Vec<u32>, GameCores)> {
+    // (identyfikator, blok pamięci L3, klasa)
+    let mut sets: Vec<(u32, u8, u8)> = Vec::new();
     while data.len() >= 20 {
         let size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
         if size < 20 || size > data.len() {
             break;
         }
         if u32::from_le_bytes([data[4], data[5], data[6], data[7]]) == 0 {
-            sets.push((u32::from_le_bytes([data[8], data[9], data[10], data[11]]), data[18]));
+            sets.push((u32::from_le_bytes([data[8], data[9], data[10], data[11]]), data[16], data[18]));
         }
         data = &data[size..];
     }
-    let top = sets.iter().map(|s| s.1).max().unwrap_or(0);
-    if sets.iter().all(|s| s.1 == top) {
-        return Vec::new();
+    let top = sets.iter().map(|s| s.2).max()?;
+    if sets.iter().any(|s| s.2 != top) {
+        return Some((sets.into_iter().filter(|s| s.2 == top).map(|s| s.0).collect(), GameCores::Performance));
     }
-    sets.into_iter().filter(|s| s.1 == top).map(|s| s.0).collect()
+    let first = sets.iter().map(|s| s.1).min()?;
+    if sets.iter().any(|s| s.1 != first) {
+        return Some((sets.into_iter().filter(|s| s.1 == first).map(|s| s.0).collect(), GameCores::CacheBlock));
+    }
+    None
 }
 
-/// Zestawy procesorów rdzeni P tego komputera (odczyt raz); puste w
-/// procesorze bez rdzeni E.
-pub fn p_core_set_ids() -> &'static [u32] {
-    static IDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    IDS.get_or_init(|| parse_p_core_ids(&sys::cpu_sets_raw()))
+/// Identyfikatory zestawów procesorów rdzeni P; pusta lista, gdy wszystkie
+/// rdzenie są jednakowe.
+pub fn parse_p_core_ids(data: &[u8]) -> Vec<u32> {
+    match parse_game_cores(data) {
+        Some((ids, GameCores::Performance)) => ids,
+        _ => Vec::new(),
+    }
+}
+
+/// Zestawy procesorów dla gry na tym komputerze (odczyt raz): rdzenie P albo
+/// pierwszy blok rdzeni; `None`, gdy procesor ma jednakowe rdzenie w jednym bloku.
+pub fn game_cores() -> Option<(&'static [u32], GameCores)> {
+    static SETS: std::sync::OnceLock<Option<(Vec<u32>, GameCores)>> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| parse_game_cores(&sys::cpu_sets_raw())).as_ref().map(|(ids, kind)| (ids.as_slice(), *kind))
 }
 
 #[cfg(test)]
 mod cpu_set_tests {
     use super::*;
 
+    fn entry(id: u32, cache: u8, class: u8) -> Vec<u8> {
+        let mut e = vec![0u8; 32];
+        e[0] = 32;
+        e[8..12].copy_from_slice(&id.to_le_bytes());
+        e[16] = cache;
+        e[18] = class;
+        e
+    }
+
     #[test]
     fn p_core_ids() {
-        let entry = |id: u32, class: u8| {
-            let mut e = vec![0u8; 32];
-            e[0] = 32;
-            e[8..12].copy_from_slice(&id.to_le_bytes());
-            e[18] = class;
-            e
-        };
-        let mut data = entry(256, 1);
-        data.extend(entry(257, 1));
-        data.extend(entry(258, 0));
+        let mut data = entry(256, 0, 1);
+        data.extend(entry(257, 0, 1));
+        data.extend(entry(258, 0, 0));
         assert_eq!(parse_p_core_ids(&data), vec![256, 257]);
+        assert_eq!(parse_game_cores(&data), Some((vec![256, 257], GameCores::Performance)));
         // Jednakowe rdzenie: nie ma czego wybierać.
-        let mut same = entry(256, 0);
-        same.extend(entry(257, 0));
+        let mut same = entry(256, 0, 0);
+        same.extend(entry(257, 0, 0));
         assert!(parse_p_core_ids(&same).is_empty());
+        assert_eq!(parse_game_cores(&same), None);
         assert!(parse_p_core_ids(&[]).is_empty());
+        assert_eq!(parse_game_cores(&[]), None);
+    }
+
+    #[test]
+    fn cache_blocks() {
+        // Dwa bloki po 2 procesory logiczne (indeks L3: 0 i 16), jednakowa klasa.
+        let mut data = entry(256, 0, 0);
+        data.extend(entry(257, 0, 0));
+        data.extend(entry(272, 16, 0));
+        data.extend(entry(273, 16, 0));
+        assert_eq!(parse_game_cores(&data), Some((vec![256, 257], GameCores::CacheBlock)));
+        // To nie są rdzenie P.
+        assert!(parse_p_core_ids(&data).is_empty());
+        // Hybryda ma pierwszeństwo przed blokami pamięci.
+        data.extend(entry(280, 16, 1));
+        assert_eq!(parse_game_cores(&data), Some((vec![280], GameCores::Performance)));
     }
 
     #[cfg(windows)]
     #[test]
     #[ignore]
-    fn p_core_ids_live() {
-        eprintln!("P core set ids: {:?}", p_core_set_ids());
+    fn game_cores_live() {
+        eprintln!("game cores: {:?}", game_cores());
     }
 }

@@ -2024,7 +2024,7 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some(gsp::UNINSTALL_ARG) {
         std::process::exit(gsp::run_uninstall());
     }
-    // Instalator: plan zasilania "Tune Power Plan" - bez okna.
+    // Instalator: plan zasilania na czas gry (Intel albo AMD Power Plan) - bez okna.
     if args.get(1).map(String::as_str) == Some(tune_plan::ARG) {
         std::process::exit(tune_plan::run_install());
     }
