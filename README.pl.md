@@ -859,7 +859,10 @@ Do przetestowania na własnym sprzęcie (porównaj LatencyMon przed i po):
 - Tryb MSI przerwań dla karty graficznej, sieci, audio i USB.
 - Kompresja pamięci wyłączona (przy 16 GB RAM i więcej).
 - Fault Tolerant Heap wyłączony, szybkie uruchamianie wyłączone.
-- `Win32PrioritySeparation` = 0x26. Pozycja `SystemResponsiveness` została
+- `Win32PrioritySeparation` = 0x28 (krótkie, równe kwanty czasu dla gry
+  i programów w tle; w Tune Mark z obciążeniem w tle 99. percentyl reakcji
+  systemu spadł z 1,6 do 1,0 ms, wynik gry bez zmian; starsze wersje
+  ustawiały 0x26, czyli to samo co domyślne 2). Pozycja `SystemResponsiveness` została
   wycofana (brak pomiarów korzyści); zmianę zrobioną starszą wersją cofa
   "Przywróć ustawienia Windows" albo naprawa poniżej.
 - Dysk NVMe: tolerancja opóźnień 0 ms (dwie pozycje) - dysk po chwili

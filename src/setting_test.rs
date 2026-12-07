@@ -1104,6 +1104,56 @@ mod live {
         eprintln!("verdict {:?}", verdict(&o));
     }
 
+    /// A/B wartości DWORD w rejestrze, która działa bez restartu (np.
+    /// Win32PrioritySeparation), kolejność ABBA, poprzednia wartość wraca w Drop:
+    /// `TC_REG="HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl|Win32PrioritySeparation|40" cargo test reg_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn reg_ab_live() {
+        fn read(key: &str, name: &str) -> u32 {
+            let out = std::process::Command::new("reg").args(["query", key, "/v", name]).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            let hex = text.split("0x").nth(1).expect("REG_DWORD").trim().to_owned();
+            u32::from_str_radix(hex.split_whitespace().next().unwrap(), 16).unwrap()
+        }
+        fn write(key: &str, name: &str, v: u32) {
+            let ok = std::process::Command::new("reg").args(["add", key, "/v", name, "/t", "REG_DWORD", "/d", &v.to_string(), "/f"]).output().unwrap().status.success();
+            assert!(ok && read(key, name) == v, "zapis {name}={v}");
+        }
+        let spec = std::env::var("TC_REG").expect("TC_REG");
+        let parts: Vec<&str> = spec.split('|').collect();
+        let (key, name, value) = (parts[0].to_owned(), parts[1].to_owned(), parts[2].parse::<u32>().unwrap());
+        let base = read(&key, &name);
+        eprintln!("A: {name} = {base:#x}, B: {value:#x}");
+        struct Restore(String, String, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                write(&self.0, &self.1, self.2);
+                eprintln!("przywrócone: {:#x}", read(&self.0, &self.1));
+            }
+        }
+        let g = Restore(key.clone(), name.clone(), base);
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mon = crate::cpu::monitor::Monitor::start(module);
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            write(&key, &name, if b { value } else { base });
+            let (m, text) = sampled_run(&mon, opts, &stop);
+            eprintln!("{i} {} {text}", if b { "B" } else { "A" });
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        drop(g);
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
+
     /// A/B ustawień w "Tune Power Plan" (podgrupa procesora, prąd sieciowy):
     /// na czas testu plan jest aktywny, ustawienia TC_SET ("guid=wartość,...")
     /// zmieniane w przebiegach B; poprzednie wartości i aktywny plan wracają w Drop:

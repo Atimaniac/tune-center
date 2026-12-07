@@ -64,9 +64,10 @@ fn bcd_why(option: &str) -> &'static str {
 }
 
 /// Czy wartość Win32PrioritySeparation pochodzi z cudzej paczki poprawek:
-/// inna niż domyślna Windows (2) i niż ustawiana przez ten program (0x26).
+/// inna niż domyślna Windows (2) i niż ustawiane przez ten program (0x28,
+/// w starszych wersjach 0x26).
 pub fn odd_priority(value: u32) -> bool {
-    value != 2 && value != 0x26
+    !matches!(value, 2 | 0x26 | 0x28)
 }
 
 #[cfg(windows)]
@@ -393,6 +394,7 @@ mod tests {
     fn priority_values() {
         assert!(!odd_priority(2));
         assert!(!odd_priority(0x26));
+        assert!(!odd_priority(0x28));
         assert!(odd_priority(0x2A));
         assert!(odd_priority(0xFFFF_3F91));
     }
