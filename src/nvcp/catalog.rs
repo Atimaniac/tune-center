@@ -15,6 +15,10 @@
 pub const VSYNCMODE: u32 = 0x00A8_79CF;
 pub const VSYNCTEARCONTROL: u32 = 0x005A_375C;
 pub const PRERENDERLIMIT: u32 = 0x007B_A09E;
+/// Tryb niskich opóźnień "Ultra": stan pokazywany w panelu (0 = wył.,
+/// 1 = wł., 2 = ultra) i właściwy włącznik (spoza `NvApiDriverSettings.h`).
+pub const ULL_CPL_STATE: u32 = 0x0005_F543;
+pub const ULL_ENABLED: u32 = 0x1083_5000;
 pub const FRL_FPS: u32 = 0x1083_5002;
 /// Ogranicznik klatek dla gry, która nie jest aktywnym oknem (spoza
 /// `NvApiDriverSettings.h`).
@@ -76,6 +80,8 @@ pub fn unlisted_default(id: u32) -> Option<u32> {
     matches!(
         id,
         FRL_FPS_BACKGROUND
+            | ULL_CPL_STATE
+            | ULL_ENABLED
             | SMOOTH_MOTION_ENABLE
             | RTX_HDR_ENABLE
             | RTX_HDR_PEAK
@@ -222,6 +228,18 @@ pub static ITEMS: &[Item] = &[
             o("Adaptacyjna", "Adaptive", &[(VSYNCMODE, VSYNC_FORCEON), (VSYNCTEARCONTROL, TEAR_ENABLE)]),
             o("Adaptacyjna (połowa odświeżania)", "Adaptive (half refresh rate)", &[(VSYNCMODE, VSYNC_FLIPINTERVAL2), (VSYNCTEARCONTROL, TEAR_ENABLE)]),
             o("Szybka", "Fast", &[(VSYNCMODE, VSYNC_VIRTUAL)]),
+        ]),
+    },
+    Item {
+        section: Section::Sync,
+        pl: "Tryb niskich opóźnień",
+        en: "Low latency mode",
+        help_pl: "Jak w panelu Nvidia. \"Wł.\" ogranicza kolejkę do 1 przygotowanej klatki. \"Ultra\" dodatkowo wysyła klatkę do karty tuż przed tym, gdy jest potrzebna - najniższe opóźnienie, gdy karta jest obciążona w pełni. Działa w grach DirectX 9/11; w DirectX 12 i Vulkan kolejką steruje sama gra (tam służy do tego Reflex). \"Wył.\" nie zmienia liczby klatek przygotowanych - ustawia ją pozycja poniżej.",
+        help_en: "As in the Nvidia panel. \"On\" limits the queue to 1 pre-rendered frame. \"Ultra\" also submits the frame to the card just before it is needed - lowest latency when the card is fully loaded. Works in DirectX 9/11 games; in DirectX 12 and Vulkan the game controls the queue itself (Reflex does this there). \"Off\" does not change the pre-rendered frame count - the item below sets it.",
+        kind: Kind::Choice(&[
+            o("Wyłączony", "Off", &[(ULL_CPL_STATE, 0), (ULL_ENABLED, 0)]),
+            o("Włączony", "On", &[(ULL_CPL_STATE, 1), (ULL_ENABLED, 0), (PRERENDERLIMIT, 1)]),
+            o("Ultra", "Ultra", &[(ULL_CPL_STATE, 2), (ULL_ENABLED, 1), (PRERENDERLIMIT, 1)]),
         ]),
     },
     Item {
@@ -961,7 +979,7 @@ mod tests {
         let api = std::sync::Arc::new(crate::nvcp::api::Api::load().expect("NVAPI"));
         let drs = crate::nvcp::drs::Drs::open(api).expect("DRS");
         for id in [
-            0xB0D3_84C0u32, 0xB0CC_0875, 0xB03A_4546, 0xB03A_4547, 0x1083_5005, 0x00DD_48FB, 0x0043_2F84, 0x00DD_48FC, 0x00DD_48FD,
+            0x0005_F543u32, 0x1083_5000, 0x007B_A09E, 0xB0D3_84C0, 0xB0CC_0875, 0xB03A_4546, 0xB03A_4547, 0x1083_5005, 0x00DD_48FB, 0x0043_2F84, 0x00DD_48FC, 0x00DD_48FD,
             0x00DD_48FE, 0x00DD_48FF, 0x0098_0880, 0x00AB_AB13, 0x00AB_AB22,
         ] {
             let read = drs.read_any(&crate::nvcp::drs::Target::Global, id);
