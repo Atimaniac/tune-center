@@ -19,7 +19,7 @@
 ; aktualizacji program jest uruchamiany ponownie.
 
 #define AppName "Tune Center"
-#define AppVersion "0.65.1"
+#define AppVersion "0.66.0"
 #define AppGuid "2F9C1B7A-4D3E-4E8B-B1C6-7A5D0E9F3C42"
 #define AppExe "tunecenter.exe"
 
@@ -125,6 +125,8 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags
 [Run]
 Filename: "{cmd}"; Parameters: "/C winget install --id namazso.PawnIO --exact --silent --accept-package-agreements --accept-source-agreements"; StatusMsg: "{cm:StatusPawnIO}"; Tasks: pawnio; Flags: waituntilterminated
 Filename: "{cmd}"; Parameters: "/C winget upgrade --id namazso.PawnIO --exact --silent --accept-package-agreements --accept-source-agreements"; StatusMsg: "{cm:StatusPawnIOUpdate}"; Tasks: pawnioupdate; Flags: waituntilterminated
+; Plan zasilania "Tune Power Plan" na czas gry (tworzony tylko, gdy go nie ma).
+Filename: "{app}\{#AppExe}"; Parameters: "--install-power-plan"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#AppExe}"; Description: "{cm:RunApp}"; Flags: nowait postinstall skipifsilent
 ; Po cichej aktualizacji (przycisk "Zainstaluj" w programie) program wraca sam.
 Filename: "{app}\{#AppExe}"; Flags: nowait; Check: SilentUpgrade

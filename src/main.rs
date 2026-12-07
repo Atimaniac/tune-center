@@ -87,6 +87,7 @@ mod shaders;
 mod theme;
 mod tray;
 mod tune;
+mod tune_plan;
 mod tunemark;
 mod update;
 mod zstd;
@@ -1787,6 +1788,9 @@ impl eframe::App for App {
                             if c.gpu_core_awake {
                                 setup.push(crate::i18n::tr("rdzeń karty", "GPU core awake"));
                             }
+                            if c.game_e_prefetch {
+                                setup.push(crate::i18n::tr("prefetchery E", "E prefetchers"));
+                            }
                             self.fps.ui(ui, self.elevated, &setup.join(", "));
                         }
                         7 => {
@@ -1818,6 +1822,7 @@ impl eframe::App for App {
                                 c.power_plan_idle = s.idle;
                                 c.game_p_cores = s.p_cores;
                                 c.game_no_eco = s.no_eco;
+                                c.game_e_prefetch = s.e_prefetch;
                                 c.save();
                             }
                         }
@@ -2019,6 +2024,10 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some(gsp::UNINSTALL_ARG) {
         std::process::exit(gsp::run_uninstall());
     }
+    // Instalator: plan zasilania "Tune Power Plan" - bez okna.
+    if args.get(1).map(String::as_str) == Some(tune_plan::ARG) {
+        std::process::exit(tune_plan::run_install());
+    }
     // Raport awarii (panika i awarie natywne, np. w nvml.dll): plik obok
     // programu i okno z opisem błędu. Tylko dla programu z oknem - procesy
     // pomocnicze (kompilacja shaderów) kończą się kodem błędu.
@@ -2122,6 +2131,7 @@ fn plan_settings(c: &config::Config, demo: bool) -> power_plan::Settings {
         keep_awake: c.gpu_core_awake && !demo,
         p_cores: c.game_p_cores && !demo,
         no_eco: c.game_no_eco && !demo,
+        e_prefetch: c.game_e_prefetch && !demo,
         slow_sensors: c.sensors_slow_in_game && !demo,
     }
 }

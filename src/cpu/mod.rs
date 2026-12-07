@@ -8,6 +8,7 @@
 
 pub mod amd;
 pub mod codec;
+pub mod eprefetch;
 pub mod intel;
 pub mod monitor;
 pub mod pawnio;

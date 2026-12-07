@@ -890,6 +890,339 @@ mod live {
         let after = candidates(&crate::tune::read_all(false)).into_iter().find(|x| x.key == key).map(|x| x.optimized);
         eprintln!("state restored: {}", after == Some(c.optimized));
     }
+
+    /// Przebieg Tune Mark z próbkami procesora: (pomiar, opis temperatur/mocy/zegarów).
+    fn sampled_run(mon: &crate::cpu::monitor::Monitor, opts: Options, stop: &AtomicBool) -> (Result<Measure, String>, String) {
+        type S = (f32, f32, f32, f32);
+        let samples = Arc::new(Mutex::new(Vec::<S>::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (s2, d2, lat) = (samples.clone(), done.clone(), mon.latest.clone());
+        let h = std::thread::spawn(move || {
+            while !d2.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Some(r) = lat.lock().unwrap().clone() {
+                    s2.lock().unwrap().push((r.package_c.unwrap_or(0.0), r.package_w.unwrap_or(0.0), r.max_core(false).unwrap_or(0.0), r.ring_ghz.unwrap_or(0.0)));
+                }
+            }
+        });
+        let m = run_once(opts, stop);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.join().unwrap();
+        let s = samples.lock().unwrap();
+        let busy: Vec<&S> = s.iter().filter(|x| x.1 > 20.0).collect();
+        let avg = |f: &dyn Fn(&S) -> f32| busy.iter().map(|x| f(x)).sum::<f32>() / busy.len().max(1) as f32;
+        let maxv = |f: &dyn Fn(&S) -> f32| busy.iter().map(|x| f(x)).fold(0.0, f32::max);
+        let text = format!(
+            "temp śr {:.0} max {:.0} °C, moc śr {:.0} max {:.0} W, P śr {:.0} MHz, ring śr {:.2} GHz",
+            avg(&|x| x.0), maxv(&|x| x.0), avg(&|x| x.1), maxv(&|x| x.1), avg(&|x| x.2), avg(&|x| x.3)
+        );
+        (m, text)
+    }
+
+    /// Obciążenie `threads` wątkami przez `secs` s z kontrolą wyników obliczeń
+    /// (ta sama praca musi dać ten sam wynik). Zwraca liczbę błędnych wyników.
+    fn checked_load(threads: usize, secs: u64) -> usize {
+        fn work() -> u64 {
+            let mut x = 0x9E37_79B9_7F4A_7C15u64;
+            let mut acc = 0u64;
+            let mut f = 1.000_001f64;
+            for i in 0..2_000_000u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                f = (f * 1.000_000_3 + (i & 7) as f64 * 1e-9).sqrt() + 0.5;
+                acc = acc.wrapping_add(x.rotate_left((i & 63) as u32) ^ f.to_bits());
+            }
+            acc
+        }
+        let expected = work();
+        let end = Instant::now() + Duration::from_secs(secs);
+        let hs: Vec<_> = (0..threads)
+            .map(|_| std::thread::spawn(move || {
+                let mut bad = 0;
+                while Instant::now() < end {
+                    if std::hint::black_box(work()) != expected {
+                        bad += 1;
+                    }
+                }
+                bad
+            }))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    }
+
+    /// Offsety napięcia rdzeni P i cache oraz opcjonalnie limity mocy: najpierw
+    /// test stabilności (obciążenie z kontrolą wyników), potem A/B Tune Mark (ABBA).
+    /// Offsety i MSR 0x610 przywracane w Drop:
+    /// `TC_MV=-150 TC_RING=-50 TC_PL=85:105 cargo test voltage_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn voltage_ab_live() {
+        use crate::cpu::intel::{read_power_limits, read_voltage, set_power_limits, set_voltage_offset, Msr, DOMAINS};
+        use crate::cpu::pawnio::PawnIo;
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let env_i = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<i32>().ok());
+        let (p, e, ring) = (DOMAINS[0], DOMAINS[1], DOMAINS[2]);
+        struct Restore(PawnIo, Vec<(crate::cpu::intel::Domain, i32)>, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (d, mv) in self.1.clone() {
+                    eprintln!("offset {} przywrócony: {:?}", d.label(), set_voltage_offset(&mut self.0, d, mv));
+                }
+                let ok = self.0.write(0x610, self.2).is_ok() && self.0.read(0x610).ok() == Some(self.2);
+                eprintln!("MSR 0x610 przywrócony: {ok} {:?}", read_power_limits(&mut self.0));
+            }
+        }
+        let mut io = PawnIo::open(&module).expect("PawnIO");
+        let base_p = read_voltage(&mut io, p).expect("odczyt").offset_mv;
+        let base_r = read_voltage(&mut io, ring).expect("odczyt").offset_mv;
+        let base_e = read_voltage(&mut io, e).expect("odczyt").offset_mv;
+        let raw = io.read(0x610).expect("odczyt");
+        let base_pl = read_power_limits(&mut io).unwrap();
+        let mv = env_i("TC_MV").unwrap_or(base_p);
+        let mv_r = env_i("TC_RING").unwrap_or(base_r);
+        let mv_e = env_i("TC_E").unwrap_or(base_e);
+        let pl = std::env::var("TC_PL").ok().and_then(|s| s.split_once(':').map(|(a, b)| (a.parse::<f64>().unwrap(), b.parse::<f64>().unwrap())));
+        eprintln!("A: P {base_p} mV, E {base_e} mV, cache {base_r} mV, {base_pl:?}\nB: P {mv} mV, E {mv_e} mV, cache {mv_r} mV, PL {pl:?}");
+        let mut g = Restore(io, vec![(p, base_p), (e, base_e), (ring, base_r)], raw);
+        let apply = |g: &mut Restore, b: bool| {
+            let (a, r, ee) = if b { (mv, mv_r, mv_e) } else { (base_p, base_r, base_e) };
+            // Kolejność: najpierw wyższe napięcie, potem niższe.
+            let ra = set_voltage_offset(&mut g.0, ring, r);
+            let pa = set_voltage_offset(&mut g.0, p, a);
+            let ea = set_voltage_offset(&mut g.0, e, ee);
+            let la = match (b, pl) {
+                (true, Some((l1, l2))) => set_power_limits(&mut g.0, l1, l2, base_pl.tau_s).map(|_| ()),
+                _ => g.0.write(0x610, raw),
+            };
+            eprintln!("ustawiono P {pa:?} E {ea:?} cache {ra:?} PL {la:?}");
+        };
+        let mon = crate::cpu::monitor::Monitor::start(module.clone());
+        std::thread::sleep(Duration::from_secs(2));
+        apply(&mut g, true);
+        let all = std::thread::available_parallelism().unwrap().get();
+        for (threads, secs) in [(2, 30), (all, 60), (1, 20), (8, 30)] {
+            let bad = checked_load(threads, secs);
+            let r = mon.get();
+            eprintln!(
+                "stabilność {threads} wątki {secs} s: błędów {bad}, {:?} °C {:?} W P max {:?} MHz ring {:?}",
+                r.as_ref().and_then(|r| r.package_c), r.as_ref().and_then(|r| r.package_w.map(|w| w.round())),
+                r.as_ref().and_then(|r| r.max_core(false).map(|m| m.round())), r.as_ref().and_then(|r| r.ring_ghz)
+            );
+            assert_eq!(bad, 0, "błędy obliczeń");
+        }
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: false, cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            apply(&mut g, b);
+            let (m, text) = sampled_run(&mon, opts, &stop);
+            eprintln!("{i} {} {text}", if b { "B" } else { "A" });
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        drop(g);
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
+
+    /// A/B prefetcherów rdzeni E: ustawia bity TC_PF (domyślnie 0x21 - MLC Streamer
+    /// i L2 AMP wyłączone) w MSR 0x1A4 na każdym rdzeniu E, kolejność ABBA,
+    /// oryginalne wartości przywracane w Drop. TC_PF_READ=1 tylko odczytuje:
+    /// `TC_PF=0x21 cargo test eprefetch_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn eprefetch_ab_live() {
+        use crate::cpu::intel::Msr;
+        use crate::cpu::monitor::{on_cpu, topology};
+        use crate::cpu::pawnio::PawnIo;
+        const MSR: u64 = 0x1A4;
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let topo = topology();
+        let max_class = topo.iter().map(|t| t.class).max().unwrap();
+        let mut io = PawnIo::open(&module).expect("PawnIO");
+        let vals: Vec<(usize, bool, u64, u64, u64)> = topo
+            .iter()
+            .map(|t| {
+                on_cpu(t.mask, || {
+                    (t.mask, t.class < max_class, io.read(MSR).unwrap_or(u64::MAX), io.read(0x1320).unwrap_or(u64::MAX), io.read(0x1321).unwrap_or(u64::MAX))
+                })
+            })
+            .collect();
+        for (m, e, v, a, b) in &vals {
+            eprintln!("cpu mask {m:#x} {} 0x1A4={v:#x} 0x1320={a:#x} 0x1321={b:#x}", if *e { "E" } else { "P" });
+        }
+        if std::env::var("TC_PF_READ").is_ok() {
+            return;
+        }
+        let bits = std::env::var("TC_PF").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0x21);
+        let e_cores: Vec<(usize, u64)> = vals.iter().filter(|x| x.1).map(|x| (x.0, x.2)).collect();
+        assert!(!e_cores.is_empty() && e_cores.iter().all(|x| x.1 != u64::MAX));
+        struct Restore(PawnIo, Vec<(usize, u64)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut ok = true;
+                for (mask, v) in self.1.clone() {
+                    ok &= on_cpu(mask, || self.0.write(0x1A4, v).is_ok() && self.0.read(0x1A4).ok() == Some(v));
+                }
+                eprintln!("prefetchery rdzeni E przywrócone: {ok}");
+            }
+        }
+        let mut g = Restore(io, e_cores.clone());
+        let mut apply = |g: &mut Restore, b: bool| {
+            let mut got = Vec::new();
+            for (mask, v) in &e_cores {
+                let want = if b { v | bits } else { *v };
+                got.push(on_cpu(*mask, || {
+                    let _ = g.0.write(MSR, want);
+                    g.0.read(MSR).ok() == Some(want)
+                }));
+            }
+            eprintln!("ustawiono {} (bity {bits:#x}): zapis OK {}/{}", if b { "B" } else { "A" }, got.iter().filter(|x| **x).count(), got.len());
+        };
+        let mon = crate::cpu::monitor::Monitor::start(module);
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            apply(&mut g, b);
+            let (m, text) = sampled_run(&mon, opts, &stop);
+            eprintln!("{i} {} {text}", if b { "B" } else { "A" });
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        drop(g);
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
+
+    /// A/B preferencji EPP planu zasilania (PERFEPP i PERFEPP1, prąd sieciowy),
+    /// kolejność ABBA, poprzednie wartości przywracane w Drop:
+    /// `TC_EPP=0 cargo test epp_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn epp_ab_live() {
+        const SUB: &str = "54533251-82be-4824-96c1-47b60b740d00";
+        const KEYS: [&str; 2] = ["36687f9e-e3a5-4dbf-b1dc-15eb381c6863", "36687f9e-e3a5-4dbf-b1dc-15eb381c6864"];
+        fn read(key: &str) -> u32 {
+            let out = std::process::Command::new("powercfg").args(["/qh", "scheme_current", SUB, key]).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            let line = text.lines().find(|l| l.contains("Current AC")).expect("AC");
+            u32::from_str_radix(line.rsplit("0x").next().unwrap().trim(), 16).unwrap()
+        }
+        fn set(vals: [u32; 2]) {
+            for (k, v) in KEYS.iter().zip(vals) {
+                std::process::Command::new("powercfg").args(["/setacvalueindex", "scheme_current", SUB, k, &v.to_string()]).status().unwrap();
+            }
+            std::process::Command::new("powercfg").args(["/setactive", "scheme_current"]).status().unwrap();
+        }
+        struct Restore([u32; 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set(self.0);
+                eprintln!("EPP przywrócone: {:?} -> {:?}", self.0, [read(KEYS[0]), read(KEYS[1])]);
+            }
+        }
+        let epp: u32 = std::env::var("TC_EPP").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let base = [read(KEYS[0]), read(KEYS[1])];
+        eprintln!("A: EPP {base:?}, B: EPP {epp}");
+        let _g = Restore(base);
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mon = crate::cpu::monitor::Monitor::start(module);
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: false, cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            set(if b { [epp, epp] } else { base });
+            eprintln!("ustawiono EPP {:?}", [read(KEYS[0]), read(KEYS[1])]);
+            let (m, text) = sampled_run(&mon, opts, &stop);
+            eprintln!("{i} {} {text}", if b { "B" } else { "A" });
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        drop(_g);
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
+
+    /// A/B limitów mocy procesora (PL1/PL2) w trybie CPU-bound, kolejność ABBA,
+    /// surowa wartość MSR 0x610 przywracana w Drop:
+    /// `TC_PL=110:130 cargo test power_limit_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn power_limit_ab_live() {
+        use crate::cpu::intel::{read_power_limits, set_power_limits, Msr};
+        use crate::cpu::pawnio::PawnIo;
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let pl = std::env::var("TC_PL").unwrap_or_else(|_| "110:130".into());
+        let (pl1, pl2) = pl.split_once(':').map(|(a, b)| (a.parse::<f64>().unwrap(), b.parse::<f64>().unwrap())).unwrap();
+        struct Restore(PawnIo, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let ok = self.0.write(0x610, self.1).is_ok() && self.0.read(0x610).ok() == Some(self.1);
+                eprintln!("MSR 0x610 przywrócony: {ok} {:?}", read_power_limits(&mut self.0));
+            }
+        }
+        let mut io = PawnIo::open(&module).expect("PawnIO");
+        let raw = io.read(0x610).expect("odczyt");
+        let base = read_power_limits(&mut io).unwrap();
+        eprintln!("bazowe {base:?}");
+        let mut g = Restore(io, raw);
+        let mon = crate::cpu::monitor::Monitor::start(module.clone());
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            if b {
+                eprintln!("ustawiono {:?}", set_power_limits(&mut g.0, pl1, pl2, base.tau_s));
+            } else {
+                g.0.write(0x610, raw).unwrap();
+            }
+            let samples = Arc::new(Mutex::new(Vec::<(f32, f32, f32, f32)>::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            let (s2, d2, lat) = (samples.clone(), done.clone(), mon.latest.clone());
+            let h = std::thread::spawn(move || {
+                while !d2.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if let Some(r) = lat.lock().unwrap().clone() {
+                        s2.lock().unwrap().push((r.package_c.unwrap_or(0.0), r.package_w.unwrap_or(0.0), r.max_core(false).unwrap_or(0.0), r.ring_ghz.unwrap_or(0.0)));
+                    }
+                }
+            });
+            let m = run_once(opts, &stop);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            h.join().unwrap();
+            let s = samples.lock().unwrap();
+            let busy: Vec<_> = s.iter().filter(|x| x.1 > 20.0).collect();
+            let avg = |f: &dyn Fn(&(f32, f32, f32, f32)) -> f32| busy.iter().map(|x| f(x)).sum::<f32>() / busy.len().max(1) as f32;
+            let maxv = |f: &dyn Fn(&(f32, f32, f32, f32)) -> f32| busy.iter().map(|x| f(x)).fold(0.0, f32::max);
+            eprintln!(
+                "{i} {} temp śr {:.0} max {:.0} °C, moc śr {:.0} max {:.0} W, P śr {:.0} MHz, ring śr {:.2} GHz",
+                if b { "B" } else { "A" }, avg(&|x| x.0), maxv(&|x| x.0), avg(&|x| x.1), maxv(&|x| x.1), avg(&|x| x.2), avg(&|x| x.3)
+            );
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        drop(g);
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
 }
 
 /// Zdjęcie i przywrócenie limitu FPS sterownika (bez testu Tune Mark):

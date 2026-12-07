@@ -1184,6 +1184,26 @@ po zamknięciu gry wraca na drugi wybrany plan. Plan jest zmieniany tylko przy
 uruchomieniu i zamknięciu gry - ręczna zmiana planu w Windows między grami
 nie jest cofana. Przy zamykaniu programu w trakcie gry wraca plan "po grze".
 
+**Tune Power Plan** - instalator dodaje plan zasilania na czas gry (tylko gdy
+go nie ma; na stronie jest też przycisk "Utwórz plan"): kopia planu
+Zrównoważony z EPP 0 dla rdzeni P i E, minimalnym stanem procesora 100 %,
+tylko płytkimi stanami bezczynności i bez oszczędzania energii łączy PCI
+Express, USB i dysków. W Tune Mark samo EPP 0 dało czas klatki równiejszy
+o 12 % i opóźnienie niższe o 7,5 %. Bez wybranego planu gry strona podpowiada
+ten plan.
+
+**Prefetchery L2 rdzeni E wyłączone w trakcie gry** (strona Power plan,
+Intel Core 12.-14. generacji z rdzeniami E Gracemont, domyślnie wyłączone):
+rdzenie E same wczytują dane "na zapas" do wspólnej pamięci L3 i RAM,
+konkurując z wątkami gry na rdzeniach P. Dopóki działa gra, program wyłącza
+na każdym rdzeniu E MLC Streamer i L2 AMP (rejestr MSR 0x1A4, opisany przez
+Intela), a po zamknięciu gry albo programu przywraca zapamiętane wartości;
+co 10 s sprawdza je ponownie, bo uśpienie przywraca wartości fabryczne. Na
+i7-13850HX w Tune Mark: 1% low +4 %, średnie FPS +2 %, czas klatki
+równiejszy o 13 %, opóźnienie -11 %. Programy obciążające rdzenie E
+(kompilacja, kodowanie wideo) działają w trakcie gry wolniej. Wymaga PawnIO
+i uprawnień administratora.
+
 ## BENCH - test wydajności procesora i karty graficznej
 
 - **Wydajność procesora** (w stylu CPU-Z): po 10 s na jednym wątku (rdzenie

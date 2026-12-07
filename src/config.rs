@@ -98,6 +98,9 @@ pub struct Config {
     /// W trakcie gry zdejmować z niej tryb wydajności Windows (EcoQoS).
     #[serde(default = "yes")]
     pub game_no_eco: bool,
+    /// W trakcie gry wyłączać prefetchery L2 rdzeni E (Intel, MSR 0x1A4).
+    #[serde(default)]
+    pub game_e_prefetch: bool,
     /// W trakcie gry czujniki są odczytywane co 3 s zamiast co sekundę.
     #[serde(default = "yes")]
     pub sensors_slow_in_game: bool,
@@ -193,6 +196,7 @@ impl Default for Config {
             gpu_core_awake: false,
             game_p_cores: false,
             game_no_eco: true,
+            game_e_prefetch: false,
             sensors_slow_in_game: true,
             osd: Default::default(),
             irq_backup: Vec::new(),

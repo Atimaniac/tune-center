@@ -152,7 +152,7 @@ pub(crate) fn topology() -> Vec<Topo> {
 
 /// Uruchamia `f` na procesorze logicznym z maski (przypięcie wątku).
 #[cfg(windows)]
-fn on_cpu<T>(mask: usize, f: impl FnOnce() -> T) -> T {
+pub(crate) fn on_cpu<T>(mask: usize, f: impl FnOnce() -> T) -> T {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
     // SAFETY: zmiana powinowactwa bieżącego wątku; przywracana po wywołaniu.
     unsafe {
@@ -168,7 +168,7 @@ fn on_cpu<T>(mask: usize, f: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(not(windows))]
-fn on_cpu<T>(_mask: usize, f: impl FnOnce() -> T) -> T {
+pub(crate) fn on_cpu<T>(_mask: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 

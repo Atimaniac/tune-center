@@ -655,6 +655,72 @@ mod hardware {
     //! `cargo test intel_ratio_roundtrip -- --ignored --nocapture`.
     use super::*;
 
+    /// Tylko odczyt: limity, napięcia, mnożniki, potem TC_SECS s obciążenia
+    /// TC_THREADS wątkami z próbkami co sekundę (moc, temperatura, zegary, powody).
+    /// `cargo test cpu_limits_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cpu_limits_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let exe = std::env::current_exe().unwrap();
+        let module = exe.parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mut io = crate::cpu::pawnio::PawnIo::open(&module).expect("PawnIO");
+        println!("{:#?}", read_state(&mut io, true));
+        drop(io);
+        let secs: u64 = std::env::var("TC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        let threads: usize = std::env::var("TC_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mon = crate::cpu::monitor::Monitor::start(module);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let n = if threads == 0 { std::thread::available_parallelism().unwrap().get() } else { threads };
+        let hs: Vec<_> = (0..n)
+            .map(|_| {
+                let s = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 1u64;
+                    while !s.load(Ordering::Relaxed) {
+                        for _ in 0..100_000 {
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        }
+                    }
+                    std::hint::black_box(x);
+                })
+            })
+            .collect();
+        println!("obciążenie: {n} wątków");
+        for t in 0..secs {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if let Some(r) = mon.get() {
+                println!(
+                    "{t:>3}s pakiet {:?}°C {:?} W  P max {:?} MHz  E max {:?} MHz  ring {:?}  powody {:?}",
+                    r.package_c, r.package_w.map(|w| w.round()), r.max_core(false).map(|m| m.round()),
+                    r.max_core(true).map(|m| m.round()), r.ring_ghz, r.limits
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in hs {
+            h.join().unwrap();
+        }
+    }
+
+    /// Ustawia na stałe (do restartu) offset rdzeni P i cache oraz PL1/PL2,
+    /// bez przywracania: `TC_APPLY=-150:-150:85:105 cargo test cpu_apply_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cpu_apply_live() {
+        let v: Vec<f64> = std::env::var("TC_APPLY").expect("TC_APPLY").split(':').map(|s| s.parse().unwrap()).collect();
+        let exe = std::env::current_exe().unwrap();
+        let module = exe.parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mut io = crate::cpu::pawnio::PawnIo::open(&module).expect("PawnIO");
+        let tau = read_power_limits(&mut io).unwrap().tau_s;
+        println!("cache {:?}", set_voltage_offset(&mut io, DOMAINS[2], v[1] as i32));
+        println!("P {:?}", set_voltage_offset(&mut io, DOMAINS[0], v[0] as i32));
+        println!("PL {:?}", set_power_limits(&mut io, v[2], v[3], tau));
+        println!("{:#?}", read_state(&mut io, true));
+    }
+
     #[test]
     #[ignore]
     fn intel_ratio_roundtrip() {

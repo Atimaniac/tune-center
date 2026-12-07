@@ -125,6 +125,8 @@ pub struct Settings {
     pub slow_sensors: bool,
     /// W trakcie gry zdejmować z niej tryb wydajności Windows (EcoQoS).
     pub no_eco: bool,
+    /// W trakcie gry wyłączać prefetchery L2 rdzeni E (Intel, MSR 0x1A4).
+    pub e_prefetch: bool,
 }
 
 #[derive(Default)]
@@ -142,6 +144,9 @@ struct Shared {
     p_cores: Option<(usize, usize)>,
     /// Ile razy w tej grze zdjęto z jej procesu tryb wydajności.
     eco_cleared: u32,
+    /// Prefetchery rdzeni E wyłączone przez program (Drop przywraca) i błąd.
+    prefetch: Option<crate::cpu::eprefetch::Applied>,
+    prefetch_error: Option<String>,
     quit: bool,
 }
 
@@ -152,6 +157,10 @@ pub struct PowerPlan {
     active: Option<String>,
     read: Option<Instant>,
     dry: bool,
+    /// Procesor z rdzeniami E Gracemont (odczyt raz).
+    gracemont: Option<bool>,
+    /// Wynik przycisku "Utwórz plan".
+    install_message: Option<String>,
 }
 
 /// Nazwa gry, której proces działa: foldery gier (małymi literami) i nazwy.
@@ -334,6 +343,9 @@ impl PowerPlan {
             let mut pinned: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
             // Ile razy w bieżącej grze zdjęto tryb wydajności.
             let mut eco_cleared = 0u32;
+            // Prefetchery rdzeni E: w tej sesji gry już próbowano; licznik obiegów.
+            let mut prefetch_tried = false;
+            let mut tick = 0u32;
             loop {
                 let (settings, quit) = match s.lock() {
                     Ok(g) => (g.settings.clone(), g.quit),
@@ -343,7 +355,7 @@ impl PowerPlan {
                     crate::bridge::SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco {
+                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch {
                     // Lista gier odświeżana co 5 minut (nowo zainstalowane gry).
                     if listed.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
                         listed = Some(Instant::now());
@@ -400,6 +412,35 @@ impl PowerPlan {
                     let _ = &game_pids;
                     None
                 };
+                // Prefetchery rdzeni E: wyłączone, dopóki działa gra; co ok. 10 s
+                // sprawdzane, bo uśpienie systemu przywraca wartości fabryczne.
+                tick = tick.wrapping_add(1);
+                let prefetch_changed = match s.lock() {
+                    Ok(mut g) => {
+                        let before = (g.prefetch.as_ref().map(|a| a.cores()), g.prefetch_error.clone());
+                        if settings.e_prefetch && now.is_some() {
+                            if g.prefetch.is_none() && !prefetch_tried {
+                                prefetch_tried = true;
+                                match crate::cpu::eprefetch::Applied::apply() {
+                                    Ok(a) => {
+                                        g.prefetch = Some(a);
+                                        g.prefetch_error = None;
+                                    }
+                                    Err(e) => g.prefetch_error = Some(e),
+                                }
+                            } else if let Some(a) = g.prefetch.as_mut().filter(|_| tick % 5 == 0) {
+                                a.ensure();
+                            }
+                        } else {
+                            // Drop przywraca zapamiętane wartości.
+                            g.prefetch = None;
+                            prefetch_tried = false;
+                            g.prefetch_error = None;
+                        }
+                        before != (g.prefetch.as_ref().map(|a| a.cores()), g.prefetch_error.clone())
+                    }
+                    Err(_) => false,
+                };
                 // Plan zasilania: przy uruchomieniu gry i po jej zamknięciu (albo
                 // po wyłączeniu funkcji w trakcie gry).
                 if now.is_none() {
@@ -441,7 +482,8 @@ impl PowerPlan {
                     None
                 };
                 if let Ok(mut g) = s.lock() {
-                    let changed = g.running != now
+                    let changed = prefetch_changed
+                        || g.running != now
                         || g.awake_cpu != awake_cpu
                         || awake_error.is_some()
                         || g.p_cores != p_cores_state
@@ -469,7 +511,7 @@ impl PowerPlan {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
-        Self { shared, plans: Vec::new(), active: None, read: None, dry }
+        Self { shared, plans: Vec::new(), active: None, read: None, dry, gracemont: None, install_message: None }
     }
 
     /// Działająca gra, podtrzymywany rdzeń i błąd jego wykrycia.
@@ -481,6 +523,11 @@ impl PowerPlan {
     /// przez system); `None`, gdy nic nie jest przypisane.
     pub fn p_cores(&self) -> Option<(usize, usize)> {
         self.shared.lock().ok().and_then(|s| s.p_cores)
+    }
+
+    /// Prefetchery rdzeni E: liczba rdzeni ze zmianą (gdy działa) i błąd.
+    pub fn prefetch(&self) -> (Option<usize>, Option<String>) {
+        self.shared.lock().map(|s| (s.prefetch.as_ref().map(|a| a.cores()), s.prefetch_error.clone())).unwrap_or_default()
     }
 
     /// Ile razy w bieżącej grze zdjęto z niej tryb wydajności.
@@ -495,6 +542,7 @@ impl PowerPlan {
             settings.keep_awake = false;
             settings.p_cores = false;
             settings.no_eco = false;
+            settings.e_prefetch = false;
         }
         if let Ok(mut s) = self.shared.lock() {
             s.settings = settings;
@@ -563,6 +611,55 @@ impl PowerPlan {
                 ui.label(RichText::new(crate::trf!("zdjęto w tej grze: {n}", "removed in this game: {n}")).size(12.5).color(theme::ok()));
             }
         });
+        // Prefetchery rdzeni E: tylko Intel z rdzeniami E Gracemont.
+        let gracemont = *self.gracemont.get_or_insert_with(crate::cpu::eprefetch::supported);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(
+                gracemont,
+                egui::Checkbox::new(&mut settings.e_prefetch, tr("W trakcie gry wyłącz prefetchery L2 rdzeni E", "While a game runs, turn off the E cores' L2 prefetchers")),
+            )
+            .on_hover_text(tr(
+                "Rdzenie E same wczytują dane \"na zapas\" do wspólnej pamięci L3 i RAM (MLC Streamer i L2 AMP). Wątki gry na rdzeniach P konkurują wtedy z nimi o pamięć podręczną i łącze do pamięci. Program wyłącza te dwa prefetchery na rdzeniach E (rejestr MSR 0x1A4, opisany przez Intela), dopóki działa gra, i przywraca poprzednie wartości po jej zamknięciu. Na i7-13850HX w Tune Mark: 1% low +4 %, średnie FPS +2 %, czas klatki równiejszy o 13 %, opóźnienie -11 %. Programy obciążające rdzenie E (kompilacja, kodowanie wideo) uruchomione w trakcie gry mogą działać wolniej. Wymaga sterownika PawnIO; restart przywraca wartości fabryczne.",
+                "E cores fetch data \"ahead\" into the shared L3 cache and RAM on their own (MLC Streamer and L2 AMP). Game threads on the P cores then compete with them for cache and the memory link. The program turns these two prefetchers off on the E cores (MSR 0x1A4, documented by Intel) while a game runs and restores the previous values after it closes. On an i7-13850HX in Tune Mark: 1% low +4 %, average FPS +2 %, frame time 13 % steadier, latency -11 %. Programs loading the E cores (compiling, video encoding) started during the game may run slower. Needs the PawnIO driver; a restart restores the factory values.",
+            ))
+            .on_disabled_hover_text(tr(
+                "Dotyczy procesorów Intel z rdzeniami E Gracemont (Core 12. i 13./14. generacji).",
+                "Applies to Intel processors with Gracemont E cores (12th and 13th/14th gen Core).",
+            ));
+            if settings.e_prefetch {
+                match self.prefetch() {
+                    (Some(n), _) => {
+                        ui.label(RichText::new(crate::trf!("wyłączone na rdzeniach E: {n}", "off on E cores: {n}")).size(12.5).color(theme::ok()));
+                    }
+                    (None, Some(e)) => {
+                        ui.label(RichText::new(e).size(12.5).color(theme::warn()));
+                    }
+                    (None, None) => {}
+                }
+            }
+        });
+        ui.add_space(6.0);
+        // Plan "Tune Power Plan": instalowany razem z programem; gdy go brak -
+        // przycisk. Bez wybranego planu gry program podpowiada ten plan.
+        let tune_plan = self.plans.iter().any(|p| p.id.eq_ignore_ascii_case(crate::tune_plan::GUID));
+        if tune_plan && settings.game.is_empty() {
+            settings.game = crate::tune_plan::GUID.to_owned();
+        }
+        if !tune_plan {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Brak planu \"Tune Power Plan\" (EPP 0, pełne taktowanie).", "The \"Tune Power Plan\" plan is missing (EPP 0, full clock speed).")).color(theme::muted()));
+                if ui.button(tr("Utwórz plan", "Create the plan")).clicked() {
+                    self.install_message = Some(match crate::tune_plan::install() {
+                        Ok(_) => tr("Plan utworzony.", "Plan created.").to_owned(),
+                        Err(e) => e,
+                    });
+                    self.read = None;
+                }
+            });
+        }
+        if let Some(m) = &self.install_message {
+            ui.label(RichText::new(m).size(12.5).color(theme::muted()));
+        }
         ui.add_space(6.0);
 
         let plans = self.plans.clone();
@@ -586,7 +683,7 @@ impl PowerPlan {
             ui.label(tr("Gra", "Game"));
             match &running {
                 Some(name) => ui.label(RichText::new(name).color(theme::ok())),
-                None if settings.enabled || settings.p_cores || settings.keep_awake => {
+                None if settings.enabled || settings.p_cores || settings.keep_awake || settings.e_prefetch => {
                     ui.label(RichText::new(tr("żadna nie jest uruchomiona", "none is running")).color(theme::muted()))
                 }
                 None => ui.label(RichText::new(tr("funkcja wyłączona", "feature off")).color(theme::muted())),
@@ -617,6 +714,8 @@ impl Drop for PowerPlan {
         // Program zamykany w trakcie gry: wracamy na plan "po grze".
         if let Ok(mut s) = self.shared.lock() {
             s.quit = true;
+            // Prefetchery rdzeni E wracają do wartości sprzed gry.
+            s.prefetch = None;
             if s.switched && !s.settings.idle.is_empty() {
                 let _ = sys::set_active(&s.settings.idle);
             }
