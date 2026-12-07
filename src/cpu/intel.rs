@@ -20,6 +20,8 @@ pub const OFFSET_MAX_MV: i32 = 50;
 
 pub const POWER_MIN_W: f64 = 1.0;
 pub const POWER_MAX_W: f64 = 4095.0;
+/// Największy PL4, jaki mieści pole rejestru przy jednostce 1/8 W.
+pub const PL4_MAX_W: f64 = 1023.0;
 pub const TAU_MIN_S: f64 = 0.001;
 pub const TAU_MAX_S: f64 = 448.0;
 pub const ICCMAX_MIN_A: f32 = 1.0;
@@ -92,6 +94,8 @@ pub struct Voltage {
 #[derive(Clone, Debug)]
 pub struct State {
     pub limits: Result<PowerLimits, String>,
+    /// Limit mocy szczytowej PL4.
+    pub pl4: Result<Pl4, String>,
     /// (domena, wynik odczytu)
     pub voltages: Vec<(Domain, Result<Voltage, String>)>,
     /// `None`: ten procesor nie jest obsługiwany dla IccMax.
@@ -137,6 +141,50 @@ pub fn read_power_limits(msr: &mut impl Msr) -> Result<PowerLimits, String> {
     Ok(decode_power_limits(msr.read(MSR_PKG_POWER_LIMIT)?, units))
 }
 
+pub fn read_pl4(msr: &mut impl Msr) -> Result<Pl4, String> {
+    let units = read_units(msr)?;
+    Ok(decode_pl4(msr.read(MSR_PL4)?, units))
+}
+
+/// Ustawia limit mocy szczytowej PL4. Zwraca wartość odczytaną po zapisie.
+/// PL4 poniżej PL2 dławiłby procesor przy każdym skoku obciążenia, więc
+/// taka wartość jest odrzucana.
+pub fn set_pl4(msr: &mut impl Msr, watts: f64) -> Result<Pl4, String> {
+    // 0 W wyłącza limit.
+    if watts != 0.0 && !(POWER_MIN_W..=PL4_MAX_W).contains(&watts) {
+        return Err(crate::trf!(
+            "PL4 = {watts} W jest poza zakresem {POWER_MIN_W}-{PL4_MAX_W} W",
+            "PL4 = {watts} W is outside the range {POWER_MIN_W}-{PL4_MAX_W} W"
+        ));
+    }
+    let units = read_units(msr)?;
+    let pl2_w = decode_power_limits(msr.read(MSR_PKG_POWER_LIMIT)?, units).pl2_w;
+    if watts != 0.0 && watts < pl2_w {
+        return Err(crate::trf!(
+            "PL4 = {watts} W jest niższy niż PL2 ({pl2_w} W)",
+            "PL4 = {watts} W is lower than PL2 ({pl2_w} W)"
+        ));
+    }
+    let old = msr.read(MSR_PL4)?;
+    if decode_pl4(old, units).locked {
+        return Err(crate::i18n::tr(
+            "PL4 jest zablokowany przez BIOS do następnego restartu",
+            "PL4 is locked by the BIOS until the next restart",
+        )
+        .to_string());
+    }
+    let new = encode_pl4(old, watts, units);
+    msr.write(MSR_PL4, new)?;
+    let after = msr.read(MSR_PL4)?;
+    if after != new {
+        return Err(crate::trf!(
+            "procesor nie przyjął PL4 (zapisano 0x{new:X}, odczytano 0x{after:X})",
+            "the CPU did not accept PL4 (wrote 0x{new:X}, read back 0x{after:X})"
+        ));
+    }
+    Ok(decode_pl4(after, units))
+}
+
 pub fn read_voltage(msr: &mut impl Msr, domain: Domain) -> Result<Voltage, String> {
     let data = mailbox(msr, OC_READ_VF, domain.id, 0, 0)?;
     Ok(Voltage {
@@ -158,6 +206,7 @@ pub fn read_iccmax(msr: &mut impl Msr) -> Result<f32, String> {
 pub fn read_state(msr: &mut impl Msr, hybrid: bool) -> State {
     State {
         limits: read_power_limits(msr),
+        pl4: read_pl4(msr),
         voltages: DOMAINS
             .iter()
             .filter(|d| hybrid || !d.hybrid_only)
@@ -381,6 +430,8 @@ mod tests {
                 MSR_PKG_POWER_LIMIT,
                 1000 | (1 << 15) | (1 << 16) | (tau << 17) | (2024u64 << 32) | (1 << 47),
             );
+            // PL4 450 W, bez blokady.
+            regs.insert(MSR_PL4, 0xE10);
             regs.insert(MSR_TURBO_RATIO_LIMIT, 0x2E2E_2E2E_2E2E_3030);
             regs.insert(MSR_SECONDARY_TURBO_RATIO_LIMIT, 0x2424_2424_2424_2424);
             let mut vf = HashMap::new();
@@ -609,6 +660,24 @@ mod tests {
     }
 
     #[test]
+    fn pl4_read_write_and_guards() {
+        let mut cpu = Fake::new();
+        assert_eq!(read_pl4(&mut cpu).unwrap(), Pl4 { watts: 450.0, locked: false });
+        // PL2 symulowanego procesora to 253 W: niższy PL4 jest odrzucany bez zapisu.
+        assert!(set_pl4(&mut cpu, 200.0).is_err());
+        assert!(set_pl4(&mut cpu, 2000.0).is_err());
+        assert!(cpu.writes.is_empty());
+        assert_eq!(set_pl4(&mut cpu, 300.0).unwrap().watts, 300.0);
+        assert_eq!(cpu.regs[&MSR_PL4], 2400);
+        // 0 W wyłącza limit.
+        assert_eq!(set_pl4(&mut cpu, 0.0).unwrap().watts, 0.0);
+        // Blokada BIOS-u (bit 31): zapis odrzucony, pozostałe bity nietknięte.
+        cpu.regs.insert(MSR_PL4, 0xE10 | (1 << 31));
+        assert!(set_pl4(&mut cpu, 300.0).is_err());
+        assert_eq!(cpu.regs[&MSR_PL4], 0xE10 | (1 << 31));
+    }
+
+    #[test]
     fn sets_iccmax_through_discovered_regulator() {
         let mut cpu = Fake::new();
         assert_eq!(set_iccmax(&mut cpu, 307.0).unwrap(), 307.0);
@@ -654,6 +723,70 @@ mod hardware {
     //! grupie, odczyt kontrolny, przywrócenie (administrator):
     //! `cargo test intel_ratio_roundtrip -- --ignored --nocapture`.
     use super::*;
+
+    /// Zapisuje do PL4 tę samą wartość, którą odczytał (sprawdza, czy moduł
+    /// sterownika pozwala na zapis MSR 0x601). TC_PL4=W ustawia inną wartość
+    /// i od razu przywraca poprzednią.
+    #[test]
+    #[ignore]
+    fn pl4_roundtrip_live() {
+        let exe = std::env::current_exe().unwrap();
+        let module = exe.parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mut io = crate::cpu::pawnio::PawnIo::open(&module).expect("PawnIO");
+        let before = read_pl4(&mut io).expect("odczyt PL4");
+        println!("PL4 przed: {before:?}");
+        println!("zapis tej samej wartości: {:?}", set_pl4(&mut io, before.watts));
+        if let Some(w) = std::env::var("TC_PL4").ok().and_then(|s| s.parse::<f64>().ok()) {
+            println!("zapis {w} W: {:?}", set_pl4(&mut io, w));
+            println!("przywrócenie: {:?}", set_pl4(&mut io, before.watts));
+        }
+    }
+
+    /// Tylko odczyt: dodatkowe limity mocy (MSR) i punkty V/F skrzynki OC.
+    #[test]
+    #[ignore]
+    fn cpu_hidden_limits_live() {
+        let exe = std::env::current_exe().unwrap();
+        let module = exe.parent().unwrap().join("modules").join("IntelMSR.bin");
+        let mut io = crate::cpu::pawnio::PawnIo::open(&module).expect("PawnIO");
+        for (name, msr) in [
+            ("RAPL_UNIT 0x606", 0x606u64),
+            ("PKG_POWER_LIMIT 0x610", 0x610),
+            ("PKG_POWER_INFO 0x614", 0x614),
+            ("PL3_CONTROL 0x615", 0x615),
+            ("VR_CURRENT_CONFIG/PL4 0x601", 0x601),
+            ("PP0_POWER_LIMIT 0x638", 0x638),
+            ("PLATFORM_POWER_LIMIT 0x65C", 0x65C),
+            ("CORE_PERF_LIMIT_REASONS 0x64F", 0x64F),
+            ("TEMPERATURE_TARGET 0x1A2", 0x1A2),
+            ("POWER_CTL 0x1FC", 0x1FC),
+            ("FLEX_RATIO 0x194", 0x194),
+            ("CONFIG_TDP_CONTROL 0x64B", 0x64B),
+            ("PKG_THERM_STATUS 0x1B1", 0x1B1),
+        ] {
+            match io.read(msr) {
+                Ok(v) => println!("{name}: 0x{v:016X}"),
+                Err(e) => println!("{name}: BLAD {e}"),
+            }
+        }
+        for (label, dom) in [("P", DOMAIN_P_CORE), ("Ring", DOMAIN_RING), ("E", DOMAIN_E_CORE)] {
+            for point in 0u8..=15 {
+                match mailbox(&mut io, OC_READ_VF, dom, point, 0) {
+                    Ok(d) => println!(
+                        "VF {label} punkt {point}: 0x{d:08X} mnoznik {} offset {} mV",
+                        vf_max_ratio(d),
+                        vf_offset_mv(d)
+                    ),
+                    Err(e) => {
+                        println!("VF {label} punkt {point}: BLAD {e}");
+                        if point > 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Tylko odczyt: limity, napięcia, mnożniki, potem TC_SECS s obciążenia
     /// TC_THREADS wątkami z próbkami co sekundę (moc, temperatura, zegary, powody).

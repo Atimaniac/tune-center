@@ -1030,6 +1030,93 @@ mod live {
         eprintln!("verdict {:?}", verdict(&o));
     }
 
+    /// Dodatkowy offset w punktach V/F rdzeni P i cache (ponad offset globalny):
+    /// test stabilności, potem A/B Tune Mark (ABBA). Punkty przywracane w Drop.
+    /// TC_VF_ONLY=1 kończy po zapisie i odczycie kontrolnym:
+    /// `TC_VF=4:-30,5:-30,6:-30 cargo test vf_points_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vf_points_ab_live() {
+        use crate::cpu::codec::{offset_mv_to_field, vf_max_ratio, vf_offset_mv, DOMAIN_P_CORE, DOMAIN_RING, OC_READ_VF, OC_WRITE_VF};
+        use crate::cpu::intel::mailbox;
+        use crate::cpu::pawnio::PawnIo;
+        let module = std::env::current_exe().unwrap().parent().unwrap().join("modules").join("IntelMSR.bin");
+        let want: Vec<(u8, i32)> = std::env::var("TC_VF")
+            .expect("TC_VF")
+            .split(',')
+            .map(|s| {
+                let (a, b) = s.split_once(':').unwrap();
+                (a.trim().parse().unwrap(), b.trim().parse().unwrap())
+            })
+            .collect();
+        assert!(want.iter().all(|(p, mv)| (1..=11).contains(p) && (-80..=0).contains(mv)));
+        let doms = [("P", DOMAIN_P_CORE), ("cache", DOMAIN_RING)];
+        fn set(io: &mut PawnIo, dom: u8, point: u8, mv: i32) -> Result<i32, String> {
+            mailbox(io, OC_WRITE_VF, dom, point, offset_mv_to_field(mv) << 21)?;
+            Ok(vf_offset_mv(mailbox(io, OC_READ_VF, dom, point, 0)?))
+        }
+        struct Restore(PawnIo, Vec<(u8, u8, i32)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (dom, point, mv) in self.1.clone() {
+                    eprintln!("punkt {point} domeny {dom} przywrócony: {:?}", set(&mut self.0, dom, point, mv));
+                }
+            }
+        }
+        let mut io = PawnIo::open(&module).expect("PawnIO");
+        let mut base = Vec::new();
+        for (label, dom) in doms {
+            for (point, _) in &want {
+                let d = mailbox(&mut io, OC_READ_VF, dom, *point, 0).expect("odczyt punktu");
+                eprintln!("A: {label} punkt {point} (x{}) offset {} mV", vf_max_ratio(d), vf_offset_mv(d));
+                base.push((dom, *point, vf_offset_mv(d)));
+            }
+        }
+        let mut g = Restore(io, base.clone());
+        let apply = |g: &mut Restore, b: bool| {
+            for (dom, point, old) in &base {
+                let mv = if b { want.iter().find(|w| w.0 == *point).unwrap().1 } else { *old };
+                let r = set(&mut g.0, *dom, *point, mv);
+                eprintln!("  domena {dom} punkt {point}: zadano {mv} mV, odczyt {r:?}");
+                assert!(matches!(r, Ok(v) if (v - mv).abs() <= 1), "procesor nie przyjął zapisu punktu");
+            }
+        };
+        apply(&mut g, true);
+        if std::env::var("TC_VF_ONLY").is_ok() {
+            return;
+        }
+        let mon = crate::cpu::monitor::Monitor::start(module.clone());
+        std::thread::sleep(Duration::from_secs(2));
+        let all = std::thread::available_parallelism().unwrap().get();
+        for (threads, secs) in [(2, 30), (all, 60), (1, 20), (8, 30), (4, 30)] {
+            let bad = checked_load(threads, secs);
+            let r = mon.get();
+            eprintln!(
+                "stabilność {threads} wątki {secs} s: błędów {bad}, {:?} °C {:?} W P max {:?} MHz ring {:?}",
+                r.as_ref().and_then(|r| r.package_c), r.as_ref().and_then(|r| r.package_w.map(|w| w.round())),
+                r.as_ref().and_then(|r| r.max_core(false).map(|m| m.round())), r.as_ref().and_then(|r| r.ring_ghz)
+            );
+            assert_eq!(bad, 0, "błędy obliczeń");
+        }
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: false, cpu_bound: true };
+        let mut o = Outcome::default();
+        for (i, b) in [false, true, true, false].into_iter().enumerate() {
+            apply(&mut g, b);
+            let (m, text) = sampled_run(&mon, opts, &stop);
+            eprintln!("{i} {} {text}", if b { "B" } else { "A" });
+            let m = m.expect("przebieg");
+            eprintln!("  {m:?}");
+            if b { o.changed.push(m) } else { o.base.push(m) }
+        }
+        drop(g);
+        for (name, d, higher, unit) in metrics(&o) {
+            eprintln!("{name}: {d:?} higher_better={higher} {unit}");
+        }
+        eprintln!("verdict {:?}", verdict(&o));
+    }
+
     /// A/B prefetcherów rdzeni E: ustawia bity TC_PF (domyślnie 0x21 - MLC Streamer
     /// i L2 AMP wyłączone) w MSR 0x1A4 na każdym rdzeniu E, kolejność ABBA,
     /// oryginalne wartości przywracane w Drop. TC_PF_READ=1 tylko odczytuje:
@@ -1102,6 +1189,80 @@ mod live {
             eprintln!("{name}: {d:?} higher_better={higher} {unit}");
         }
         eprintln!("verdict {:?}", verdict(&o));
+    }
+
+    /// Offset zegara pamięci karty graficznej: Tune Mark w pełnej rozdzielczości
+    /// (ograniczenie przez kartę) dla każdej wartości z TC_MEM (MHz, po
+    /// przecinku), w kolejności tam i z powrotem - po 2 przebiegi na wartość.
+    /// Offset sprzed testu wraca na końcu (także po błędzie):
+    /// `TC_MEM=3000,2500,2000 cargo test gpu_mem_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn gpu_mem_live() {
+        use crate::gpu::backend::Domain;
+        let list: Vec<i32> = std::env::var("TC_MEM").expect("TC_MEM").split(',').map(|s| s.trim().parse().unwrap()).collect();
+        let mut b = crate::gpu::load_drivers().expect("sterownik karty");
+        let info = b.offsets(0).unwrap().mem.expect("offset pamięci");
+        eprintln!("offset pamięci teraz {} MHz (zakres {}..{} MHz)", info.value_khz / 1000, info.min_khz / 1000, info.max_khz / 1000);
+        struct Restore(Box<dyn crate::gpu::backend::Backend>, i32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let r = self.0.set_offset(0, Domain::Memory, self.1);
+                let now = self.0.offsets(0).ok().and_then(|o| o.mem).map(|m| m.value_khz / 1000);
+                eprintln!("offset pamięci przywrócony: {r:?}, odczyt {now:?} MHz");
+            }
+        }
+        let mut g = Restore(b, info.value_khz);
+        let errors = || {
+            let out = std::process::Command::new("wevtutil.exe")
+                .args(["qe", "System", "/c:5", "/f:text", "/q:*[System[Provider[@Name='nvlddmkm'] and (Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 120000]]]"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).matches("Event[").count())
+                .unwrap_or(0);
+            out
+        };
+        let _cap = CapLift::start();
+        let stop = AtomicBool::new(false);
+        let opts = Options { load: false, cpu_bound: false };
+        let order: Vec<i32> = list.iter().chain(list.iter().rev()).copied().collect();
+        let mut results: Vec<(i32, Measure)> = Vec::new();
+        for mhz in order {
+            if let Err(e) = g.0.set_offset(0, Domain::Memory, mhz * 1000) {
+                eprintln!("+{mhz} MHz: nie ustawiono ({e})");
+                continue;
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            match run_once(opts, &stop) {
+                Ok(m) => {
+                    eprintln!(
+                        "+{mhz} MHz: wynik {:.0}, FPS {:.2}, 1% low {:.2}, płynność {:.3} ms, opóźnienie {:?} ms, karta {:?} W, błędy sterownika {}",
+                        m.score, m.fps, m.low1, m.jitter, m.latency.map(|l| (l * 100.0).round() / 100.0), m.watts.map(|w| w.round()), errors()
+                    );
+                    results.push((mhz, m));
+                }
+                Err(e) => {
+                    eprintln!("+{mhz} MHz: BŁĄD {e}, błędy sterownika {}", errors());
+                    break;
+                }
+            }
+        }
+        drop(g);
+        for mhz in &list {
+            let runs: Vec<&Measure> = results.iter().filter(|r| r.0 == *mhz).map(|r| &r.1).collect();
+            if runs.is_empty() {
+                continue;
+            }
+            let avg = |f: &dyn Fn(&Measure) -> f64| runs.iter().map(|m| f(m)).sum::<f64>() / runs.len() as f64;
+            eprintln!(
+                "ŚREDNIO +{mhz} MHz ({} przebiegi): wynik {:.0}, FPS {:.2}, 1% low {:.2}, płynność {:.3} ms, karta {:.0} W",
+                runs.len(),
+                avg(&|m| m.score),
+                avg(&|m| m.fps as f64),
+                avg(&|m| m.low1 as f64),
+                avg(&|m| m.jitter as f64),
+                avg(&|m| m.watts.unwrap_or(0.0) as f64)
+            );
+        }
     }
 
     /// A/B "programy w tle na rdzeniach E": obciążenie w tle chodzące po dużej

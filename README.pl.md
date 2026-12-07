@@ -549,7 +549,7 @@ Obsługiwane procesory do komputerów stacjonarnych:
 Co można zmieniać:
 
 - **Limity mocy**: Turbo Boost Power Max (PL1), Turbo Boost Short Power Max
-  (PL2) i Turbo Boost Power Time Window.
+  (PL2), Turbo Boost Power Time Window i limit mocy szczytowej (PL4).
 - **Offset napięcia** osobno dla rdzeni P, rdzeni E i cache (Ring),
   w zakresie -250..+50 mV.
 - **Core IccMax** - limit prądu rdzeni (procesory 12., 13. i 14. generacji).

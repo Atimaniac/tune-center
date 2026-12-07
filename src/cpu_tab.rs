@@ -86,6 +86,7 @@ pub struct IntelTab {
     pl1_w: f64,
     pl2_w: f64,
     tau_s: f64,
+    pl4_w: f64,
     /// Offsety w mV, w kolejności `state.voltages`.
     offsets_mv: Vec<i32>,
     iccmax_a: f32,
@@ -146,6 +147,7 @@ impl IntelTab {
             pl1_w: 0.0,
             pl2_w: 0.0,
             tau_s: 0.0,
+            pl4_w: 0.0,
             offsets_mv: Vec::new(),
             iccmax_a: 0.0,
             p_ratios: [0; 8],
@@ -182,6 +184,9 @@ impl IntelTab {
             self.pl2_w = limits.pl2_w;
             self.tau_s = limits.tau_s;
         }
+        if let Ok(pl4) = &state.pl4 {
+            self.pl4_w = pl4.watts;
+        }
         self.offsets_mv = state
             .voltages
             .iter()
@@ -210,6 +215,13 @@ impl IntelTab {
         }
     }
 
+    fn pl4_changed(&self) -> bool {
+        match self.state.as_ref().map(|s| &s.pl4) {
+            Some(Ok(p)) => !p.locked && (p.watts - self.pl4_w).abs() > 0.05,
+            _ => false,
+        }
+    }
+
     fn voltages_changed(&self) -> bool {
         let Some(state) = &self.state else {
             return false;
@@ -228,14 +240,28 @@ impl IntelTab {
         }
     }
 
+    /// Zapisuje PL1/PL2/okno i PL4 - każdą część tylko wtedy, gdy się zmieniła.
+    /// PL1/PL2 idą pierwsze, bo PL4 nie może być niższy niż PL2.
     fn apply_limits(&mut self) {
+        let (limits, pl4) = (self.limits_changed(), self.pl4_changed());
+        let pl4_w = self.pl4_w;
         let Ok(driver) = &mut self.driver else { return };
-        self.status = match intel::set_power_limits(driver, self.pl1_w, self.pl2_w, self.tau_s) {
-            Ok(l) => crate::trf!("Zastosowano limity mocy: PL1 {:.0} W, PL2 {:.0} W, okno {:.1} s (odczyt po zapisie).", "Power limits applied: PL1 {:.0} W, PL2 {:.0} W, window {:.1} s (read back after writing).",
-                l.pl1_w, l.pl2_w, l.tau_s
-            ),
-            Err(e) => crate::trf!("Limity mocy: {e}.", "Power limits: {e}."),
-        };
+        let mut parts = Vec::new();
+        if limits {
+            parts.push(match intel::set_power_limits(driver, self.pl1_w, self.pl2_w, self.tau_s) {
+                Ok(l) => crate::trf!("Zastosowano limity mocy: PL1 {:.0} W, PL2 {:.0} W, okno {:.1} s (odczyt po zapisie).", "Power limits applied: PL1 {:.0} W, PL2 {:.0} W, window {:.1} s (read back after writing).",
+                    l.pl1_w, l.pl2_w, l.tau_s
+                ),
+                Err(e) => crate::trf!("Limity mocy: {e}.", "Power limits: {e}."),
+            });
+        }
+        if pl4 {
+            parts.push(match intel::set_pl4(driver, pl4_w) {
+                Ok(p) => crate::trf!("Zastosowano PL4: {:.0} W (odczyt po zapisie).", "PL4 applied: {:.0} W (read back after writing).", p.watts),
+                Err(e) => format!("PL4: {e}."),
+            });
+        }
+        self.status = parts.join(" ");
         self.reload();
     }
 
@@ -423,19 +449,40 @@ impl IntelTab {
                                     .suffix(" s"),
                             );
                             ui.end_row();
+
+                            if let Ok(pl4) = &state.pl4 {
+                                ui.label(crate::i18n::tr("Limit mocy szczytowej (PL4)", "Peak power limit (PL4)"));
+                                ui.label(if pl4.watts == 0.0 {
+                                    crate::i18n::tr("wyłączony", "off").to_owned()
+                                } else {
+                                    format!("{:.0} W", pl4.watts)
+                                });
+                                ui.add_enabled(
+                                    !pl4.locked,
+                                    egui::DragValue::new(&mut self.pl4_w)
+                                        .range(0.0..=intel::PL4_MAX_W)
+                                        .speed(1.0)
+                                        .max_decimals(0)
+                                        .suffix(" W"),
+                                );
+                                ui.end_row();
+                            }
                         });
 
                         ui.add_space(6.0);
                         if limits.locked {
                             ui.label(RichText::new(crate::i18n::tr("Zablokowane przez BIOS do restartu.", "Locked by the BIOS until restart.")).color(warn()));
                         }
-                        let can = self.armed && !limits.locked && self.limits_changed();
+                        if matches!(&state.pl4, Ok(p) if p.locked) {
+                            ui.label(RichText::new(crate::i18n::tr("PL4 zablokowany przez BIOS do restartu.", "PL4 locked by the BIOS until restart.")).color(warn()));
+                        }
+                        let can = self.armed && ((!limits.locked && self.limits_changed()) || self.pl4_changed());
                         if theme::primary_button(ui, Some(Icon::Check), crate::i18n::tr("Zastosuj limity mocy", "Apply power limits"), can).clicked() {
                             apply = true;
                         }
                         note(
                             ui,
-                            crate::i18n::tr("Okno czasowe jest zaokrąglane do najbliższej wartości, którą przyjmuje procesor. Jeśli płyta ma własny, niższy limit, obowiązuje niższy z nich.", "The time window is rounded to the nearest value the CPU accepts. If the board has its own, lower limit, the lower of the two applies."),
+                            crate::i18n::tr("Okno czasowe jest zaokrąglane do najbliższej wartości, którą przyjmuje procesor. Jeśli płyta ma własny, niższy limit, obowiązuje niższy z nich. PL4 to moc, której procesor nie przekracza nawet na ułamek sekundy; nie może być niższy niż PL2.", "The time window is rounded to the nearest value the CPU accepts. If the board has its own, lower limit, the lower of the two applies. PL4 is the power the CPU never exceeds, even for a fraction of a second; it cannot be lower than PL2."),
                         );
                     }
                 }
@@ -944,6 +991,7 @@ impl IntelTab {
                 pl2_w: self.pl2_w,
                 tau_s: self.tau_s,
             }),
+            pl4_w: matches!(&state.pl4, Ok(p) if !p.locked).then_some(self.pl4_w),
             offsets_mv: state
                 .voltages
                 .iter()
@@ -987,6 +1035,9 @@ impl IntelTab {
             self.pl2_w = l.pl2_w;
             self.tau_s = l.tau_s;
         }
+        if let Some(w) = profile.pl4_w {
+            self.pl4_w = w;
+        }
         self.load_offsets(profile);
         if let Some(a) = profile.iccmax_a {
             self.iccmax_a = a;
@@ -1029,6 +1080,13 @@ impl IntelTab {
                     self.apply_limits();
                     messages.push(std::mem::take(&mut self.status));
                 }
+            }
+        }
+        if let Some(w) = profile.pl4_w {
+            self.pl4_w = w;
+            if self.pl4_changed() {
+                self.apply_limits();
+                messages.push(std::mem::take(&mut self.status));
             }
         }
         self.load_offsets(profile);

@@ -39,6 +39,9 @@ pub struct Profile {
     pub cpu: String,
     #[serde(default)]
     pub limits: Option<Limits>,
+    /// Limit mocy szczytowej PL4 (brak w profilach sprzed tej opcji).
+    #[serde(default)]
+    pub pl4_w: Option<f64>,
     /// Offsety napięcia: (numer domeny skrzynki OC, mV).
     #[serde(default)]
     pub offsets_mv: Vec<(u8, i32)>,
@@ -59,6 +62,9 @@ impl Profile {
                 "PL1 {:.0} W, PL2 {:.0} W, {:.1} s",
                 l.pl1_w, l.pl2_w, l.tau_s
             ));
+        }
+        if let Some(w) = self.pl4_w {
+            parts.push(format!("PL4 {w:.0} W"));
         }
         if !self.offsets_mv.is_empty() {
             let offsets: Vec<String> = self
@@ -243,6 +249,7 @@ mod tests {
                 pl2_w: 181.0,
                 tau_s: 56.0,
             }),
+            pl4_w: Some(300.0),
             offsets_mv: vec![(0, -50), (1, -30), (2, -40)],
             iccmax_a: Some(200.0),
             p_ratios: Some([53, 53, 51, 51, 51, 51, 0, 0]),

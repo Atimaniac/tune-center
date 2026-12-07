@@ -11,6 +11,8 @@ pub const MSR_OC_MAILBOX: u64 = 0x150;
 pub const MSR_TURBO_RATIO_LIMIT: u64 = 0x1AD;
 pub const MSR_RAPL_POWER_UNIT: u64 = 0x606;
 pub const MSR_PKG_POWER_LIMIT: u64 = 0x610;
+/// Limit mocy szczytowej PL4 (bity 12:0 w jednostkach mocy, bit 31 = blokada).
+pub const MSR_PL4: u64 = 0x601;
 pub const MSR_SECONDARY_TURBO_RATIO_LIMIT: u64 = 0x650;
 
 // Polecenia skrzynki OC.
@@ -104,6 +106,30 @@ pub fn encode_power_limits(old: u64, pl1_w: f64, pl2_w: f64, tau_s: f64, units: 
     msr |= power_field(pl2_w, units) << 32;
     msr |= 1 << 47;
     msr
+}
+
+/// Zawartość MSR 0x601: limit mocy szczytowej, którego procesor nie
+/// przekracza nawet na chwilę.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pl4 {
+    /// 0 = limit wyłączony.
+    pub watts: f64,
+    /// Bit 31: rejestr zablokowany przez BIOS do następnego restartu.
+    pub locked: bool,
+}
+
+pub const PL4_FIELD: u64 = 0x1FFF;
+
+pub fn decode_pl4(msr: u64, units: Units) -> Pl4 {
+    Pl4 {
+        watts: (msr & PL4_FIELD) as f64 * units.power_w,
+        locked: msr & (1 << 31) != 0,
+    }
+}
+
+/// Nowa wartość MSR 0x601: podmienia tylko pole mocy.
+pub fn encode_pl4(old: u64, watts: f64, units: Units) -> u64 {
+    (old & !PL4_FIELD) | power_field(watts, units).min(PL4_FIELD)
 }
 
 // ------------------------------------------------------------ skrzynka OC
