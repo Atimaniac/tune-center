@@ -30,6 +30,7 @@ mod autostart;
 mod bench;
 mod bench_tab;
 mod bridge;
+mod companion;
 mod config;
 mod cpu;
 mod cpu_profiles;
@@ -383,6 +384,8 @@ struct App {
     fps: fps::Meter,
     whea: whea::Panel,
     osd: osd::Osd,
+    /// Drugi ekran: serwer odczytów dla tabletu po USB.
+    companion: companion::Companion,
     repair: repair::Panel,
     auto_tune: auto_tune::AutoTune,
     /// TUNE > Test ustawień (Tune Mark, przebiegi ABAB).
@@ -563,6 +566,7 @@ impl App {
                 let ctx = cc.egui_ctx.clone();
                 osd::Osd::start(if demo { None } else { Some(osd_settings) }, move || ctx.request_repaint())
             },
+            companion: companion::Companion::new(demo),
             power_plan: {
                 let ctx = cc.egui_ctx.clone();
                 power_plan::PowerPlan::start(plan_settings, demo, move || ctx.request_repaint())
@@ -1259,9 +1263,36 @@ impl eframe::App for App {
                 gpu_mem_mb: m.details.mem_used_mb,
                 cpu_temp: self.cpu_temp,
             };
+            self.companion.sync(&self.fans.config.companion);
+            self.osd.set_remote(self.companion.active());
             if self.osd.tick(&mut self.fans.config.osd, &mut self.fps, sensors, self.elevated) {
                 self.fans.config.save();
             }
+        }
+        // Drugi ekran: odczyty dwa razy na sekundę, tylko przy włączonym serwerze.
+        if self.companion.due() {
+            let snap = self.bridge.as_ref().ok().and_then(|b| b.state().0);
+            let temps = sensors::tiles(
+                snap.as_ref().map(|s| s.temps.as_slice()).unwrap_or(&[]),
+                self.gpu.reading(),
+                &self.disks.list(),
+            );
+            let (rows, total) = self
+                .meter
+                .lock()
+                .map(|m| (m.rows(), Some(m.total().watts)))
+                .unwrap_or_default();
+            let input = companion::Input {
+                game: self.osd.live().map(|(name, data)| companion::Game { name, data }),
+                gpu: self.gpu.monitor(),
+                gpu_name: self.gpu.reading().map(|(name, _)| name),
+                cpu_temp: self.cpu_temp,
+                temps: &temps,
+                power: &rows,
+                power_total: total,
+                fans: snap.as_ref().map(|s| s.fans.as_slice()).unwrap_or(&[]),
+            };
+            self.companion.publish(&input);
         }
         // Bez procesu czujników licznik energii prowadzi sam interfejs,
         // z samego odczytu karty graficznej.
@@ -1818,6 +1849,10 @@ impl eframe::App for App {
                             let nvidia = !matches!(shaders::vendor(), Some(shaders::Vendor::Amd) | Some(shaders::Vendor::Intel));
                             let c = &mut self.fans.config;
                             if self.osd.ui(ui, &mut c.osd, nvidia, self.elevated) {
+                                c.save();
+                            }
+                            ui.add_space(12.0);
+                            if self.companion.ui(ui, &mut c.companion) {
                                 c.save();
                             }
                         }

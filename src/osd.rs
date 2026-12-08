@@ -334,6 +334,8 @@ const SHOW_ID: i32 = 1;
 /// Działająca gra.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Game {
+    /// Nazwa gry z listy zainstalowanych gier.
+    name: String,
     pids: Vec<u32>,
     /// DLSS używany przez grę (wartości grupy DLSS na nakładce).
     dlss: Vec<String>,
@@ -346,7 +348,8 @@ struct Shared {
     /// Skrót "pokaż / ukryj" naciśnięty od ostatniego odczytu.
     toggled: bool,
     frame: Frame,
-    /// Wątek szukający gry pracuje tylko przy włączonej nakładce.
+    /// Wątek szukający gry pracuje tylko przy włączonej nakładce (albo
+    /// podłączonym drugim ekranie).
     watch: bool,
     game: Option<Game>,
     /// Identyfikator wątku okna (do testów).
@@ -443,7 +446,7 @@ fn dlss_now(
 fn watch(shared: &Mutex<Shared>) {
     // Lista gier: foldery z końcowym "\" małymi literami; odnawiana co 10
     // minut, żeby świeżo zainstalowana gra też była rozpoznana.
-    let mut games: Option<(Instant, Vec<(String, std::path::PathBuf)>)> = None;
+    let mut games: Option<(Instant, Vec<(String, std::path::PathBuf, String)>)> = None;
     // Wykryta gra (klucz folderu), wersje jej bibliotek DLSS i - gdy gra
     // ukrywa listę bibliotek - wersja DLSS z jej folderu.
     let mut seen: Option<String> = None;
@@ -466,7 +469,7 @@ fn watch(shared: &Mutex<Shared>) {
         if games.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(600)) {
             let list = crate::shaders::games::find_all()
                 .into_iter()
-                .map(|g| (format!("{}\\", g.dir.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\')), g.dir))
+                .map(|g| (format!("{}\\", g.dir.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\')), g.dir, g.name))
                 .collect();
             games = Some((Instant::now(), list));
         }
@@ -474,7 +477,7 @@ fn watch(shared: &Mutex<Shared>) {
         let mut found: Option<(usize, Vec<u32>)> = None;
         for (pid, path) in crate::game_watch::process_list() {
             let path = path.to_lowercase().replace('/', "\\");
-            if let Some(i) = list.iter().position(|(dir, _)| path.starts_with(dir.as_str())) {
+            if let Some(i) = list.iter().position(|(dir, _, _)| path.starts_with(dir.as_str())) {
                 match &mut found {
                     Some((game, pids)) if *game == i => pids.push(pid),
                     Some(_) => {}
@@ -483,7 +486,7 @@ fn watch(shared: &Mutex<Shared>) {
             }
         }
         let game = found.map(|(i, pids)| {
-            let (key, dir) = &list[i];
+            let (key, dir, name) = &list[i];
             if seen.as_ref() != Some(key) {
                 seen = Some(key.clone());
                 versions.clear();
@@ -492,7 +495,7 @@ fn watch(shared: &Mutex<Shared>) {
             // DLSS sprawdzany przy każdym obiegu: gra wczytuje go dopiero
             // po włączeniu w ustawieniach.
             let dlss = dlss_now(&pids, dir, &mut versions, &mut folder);
-            Game { pids, dlss }
+            Game { name: name.clone(), pids, dlss }
         });
         if game.is_none() {
             // Po zamknięciu gry wszystko jest czytane od nowa (biblioteka
@@ -527,6 +530,11 @@ pub struct Osd {
     preview: Option<Instant>,
     /// Tryb `--demo`: nic nie trafia do systemu.
     disabled: bool,
+    /// Drugi ekran odbiera odczyty: gra i klatki są śledzone także przy
+    /// wyłączonej nakładce.
+    remote: bool,
+    /// Ostatnie odczyty działającej gry (nazwa i dane), dla drugiego ekranu.
+    live: Option<(String, Data)>,
 }
 
 /// Przykładowe odczyty do podglądu.
@@ -557,7 +565,21 @@ impl Osd {
         crate::spawn("osd-window", move || sys::run(&window, &repaint));
         let watcher = shared.clone();
         crate::spawn("osd-games", move || watch(&watcher));
-        Self { shared, capturing: false, note: None, trace: None, trace_retry: None, ticked: None, ui_seen: None, indicator: None, dirty: false, preview: None, disabled }
+        Self { shared, capturing: false, note: None, trace: None, trace_retry: None, ticked: None, ui_seen: None, indicator: None, dirty: false, preview: None, disabled, remote: false, live: None }
+    }
+
+    /// Drugi ekran odbiera (`true`) albo przestał odbierać odczyty.
+    pub fn set_remote(&mut self, on: bool) {
+        if on != self.remote {
+            self.remote = on;
+            // Zmiana widoczna od razu, bez czekania pół sekundy.
+            self.ticked = None;
+        }
+    }
+
+    /// Działająca gra: nazwa i ostatnie odczyty (FPS, 1% low, zacięcia, DLSS).
+    pub fn live(&self) -> Option<(&str, &Data)> {
+        self.live.as_ref().map(|(n, d)| (n.as_str(), d))
     }
 
     /// Wołane z pętli programu (także przy oknie w zasobniku): odświeża
@@ -579,8 +601,10 @@ impl Osd {
         if !previewing {
             self.preview = None;
         }
-        let game = self.shared.lock().ok().and_then(|sh| sh.game.clone()).filter(|_| s.enabled);
-        let wants_frames = s.items.fps || s.items.low || s.items.hitches;
+        // Grę śledzi nakładka albo drugi ekran.
+        let watching = s.enabled || self.remote;
+        let game = self.shared.lock().ok().and_then(|sh| sh.game.clone()).filter(|_| watching);
+        let wants_frames = (s.enabled && (s.items.fps || s.items.low || s.items.hitches)) || self.remote;
         // Porzucone wybieranie skrótu (strona OSD zamknięta): skróty wracają.
         if self.capturing && self.ui_seen.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             self.capturing = false;
@@ -615,10 +639,12 @@ impl Osd {
                     dlss: g.dlss.clone(),
                 })
             }
-            None if previewing => Some(sample()),
             None => None,
         };
-        let frame = match data {
+        self.live = game.as_ref().zip(data.as_ref()).map(|(g, d)| (g.name.clone(), d.clone()));
+        // Nakładka: odczyty gry przy włączonym OSD, inaczej ewentualna próbka.
+        let shown = data.filter(|_| s.enabled).or_else(|| previewing.then(sample));
+        let frame = match shown {
             Some(d) => Frame {
                 visible: true,
                 layout: s.layout,
@@ -631,8 +657,8 @@ impl Osd {
         };
         if let Ok(mut sh) = self.shared.lock() {
             sh.frame = frame;
-            sh.watch = s.enabled;
-            if !s.enabled {
+            sh.watch = watching;
+            if !watching {
                 sh.game = None;
             }
             if !self.capturing {
