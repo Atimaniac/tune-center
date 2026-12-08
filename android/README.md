@@ -32,6 +32,14 @@ sudo apt install android-sdk-platform-23 aapt dalvik-exchange zipalign apksigner
 ./build.sh            # wynik: build/TuneCenterScreen.apk
 ```
 
+Na Windows – JDK 17 (`winget install Microsoft.OpenJDK.17`) i Android SDK
+(`%LOCALAPPDATA%\Android\Sdk`) z pakietami `platforms\android-23` i
+`build-tools\35.0.0`:
+
+```powershell
+.\build.ps1           # wynik: build\TuneCenterScreen.apk
+```
+
 Przy pierwszym budowaniu powstaje klucz podpisu `keystore/` (poza gitem).
 Zachowaj go: aktualizację da się zainstalować na starą wersję tylko wtedy,
 gdy APK jest podpisany tym samym kluczem (inaczej trzeba najpierw
