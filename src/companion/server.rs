@@ -405,7 +405,7 @@ fn handle(stream: TcpStream, port: u16, board: &Board, info: &Info, stop: &Atomi
 /// Strumień SSE do zamknięcia połączenia (błąd zapisu) albo zatrzymania serwera.
 fn stream_values(mut stream: &TcpStream, board: &Board, ids: Option<Vec<String>>, hz: f32, stop: &AtomicBool) -> std::io::Result<()> {
     stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
     )?;
     // Przy ponownym połączeniu (np. po wyjęciu kabla) EventSource czeka 2 s.
     stream.write_all(b"retry: 2000\n\n")?;

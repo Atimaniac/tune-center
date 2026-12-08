@@ -291,8 +291,8 @@ impl Companion {
             ),
             adb::State::Connected(list) => (
                 crate::trf!(
-                    "USB: połączono ({}). Na tablecie otwórz http://localhost:{port}/ albo aplikację Tune Center.",
-                    "USB: connected ({}). On the tablet open http://localhost:{port}/ or the Tune Center app.",
+                    "USB: połączono ({}). Na tablecie otwórz http://localhost:{port}/ albo aplikację Tune Center Screen.",
+                    "USB: connected ({}). On the tablet open http://localhost:{port}/ or the Tune Center Screen app.",
                     list.join(", ")
                 ),
                 ok(),
