@@ -1,4 +1,5 @@
-# Buduje program (build.ps1), a potem instalator: installer-output\TuneCenter-Setup.exe
+# Buduje program (build.ps1), potem instalator: installer-output\TuneCenter-Setup.exe
+# i wersje przenosna: portable-output\TuneCenter-Portable.zip (build-portable.ps1)
 # Wymaga Inno Setup 6.3+ (albo 7):  winget install JRSoftware.InnoSetup
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -21,5 +22,7 @@ Write-Host "== Instalator (Inno Setup) =="
 & $iscc installer.iss
 if ($LASTEXITCODE -ne 0) { throw "Budowanie instalatora nie powiodlo sie (kod $LASTEXITCODE). Blad jest powyzej." }
 
+& "$PSScriptRoot\build-portable.ps1" -NoBuild
+
 Write-Host ""
-Write-Host "Gotowe: installer-output\TuneCenter-Setup.exe"
+Write-Host "Gotowe: installer-output\TuneCenter-Setup.exe i portable-output\TuneCenter-Portable.zip"

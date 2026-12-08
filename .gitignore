@@ -2,6 +2,7 @@
 /target/
 /dist/
 /installer-output/
+/portable-output/
 
 # Ustawienia użytkownika zapisywane obok programu
 tunecenter-config.json

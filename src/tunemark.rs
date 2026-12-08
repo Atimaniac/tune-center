@@ -353,6 +353,10 @@ impl State {
 }
 
 fn dir() -> Option<PathBuf> {
+    // Wersja przenośna trzyma benchmark w swoim folderze.
+    if crate::portable::is_portable() {
+        return Some(crate::portable::dir()?.join("TuneMark"));
+    }
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("TuneCenter").join("TuneMark"))
 }
 

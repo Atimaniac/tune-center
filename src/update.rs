@@ -9,6 +9,9 @@
 //! są odrzucane (`trusted_installer`) - wtedy zostaje tylko odnośnik do strony
 //! wydania.
 //!
+//! Wersja przenośna (`crate::portable`) zamiast instalatora pobiera
+//! załącznik `*Portable.zip` i podmienia nim pliki w folderze programu.
+//!
 //! Zapytania i pobieranie wykonuje `curl.exe` dołączony do Windows 10 i 11,
 //! w osobnym wątku, żeby nie blokować okna.
 
@@ -32,7 +35,8 @@ pub enum State {
         version: String,
         /// Strona wydania.
         url: String,
-        /// Zaufany adres instalatora; `None`, gdy wydanie go nie ma.
+        /// Zaufany adres paczki aktualizacji: instalatora, a w wersji
+        /// przenośnej archiwum ZIP; `None`, gdy wydanie jej nie ma.
         installer: Option<String>,
     },
     /// Trwa pobieranie instalatora.
@@ -55,6 +59,8 @@ pub struct Release {
     pub tag: String,
     pub url: String,
     pub installer: Option<String>,
+    /// Zaufany adres archiwum wersji przenośnej.
+    pub portable: Option<String>,
 }
 
 pub struct Checker {
@@ -93,7 +99,11 @@ impl Checker {
                         State::Available {
                             version: release.tag.trim_start_matches(['v', 'V']).to_owned(),
                             url: release.url,
-                            installer: release.installer,
+                            installer: if crate::portable::is_portable() {
+                                release.portable
+                            } else {
+                                release.installer
+                            },
                         }
                     } else {
                         State::UpToDate
@@ -122,7 +132,7 @@ impl Checker {
             };
             // Drugie sprawdzenie na wypadek zmiany kodu wyżej: nigdy nie
             // pobieramy pliku spoza wydań tego repozytorium.
-            if !trusted_installer(&installer) {
+            if !trusted_installer(&installer) && !trusted_portable(&installer) {
                 return;
             }
             *state = State::Downloading {
@@ -132,8 +142,16 @@ impl Checker {
         };
         let shared = self.state.clone();
         std::thread::spawn(move || {
-            let path = std::env::temp_dir().join("TuneCenter-Setup-update.exe");
-            let result = download(&installer, &path).and_then(|()| launch(&path, lang));
+            let result = if trusted_portable(&installer) {
+                let path = std::env::temp_dir().join("TuneCenter-Portable-update.zip");
+                let result = download(&installer, &path, check_zip)
+                    .and_then(|()| crate::portable::apply_update(&path));
+                let _ = std::fs::remove_file(&path);
+                result
+            } else {
+                let path = std::env::temp_dir().join("TuneCenter-Setup-update.exe");
+                download(&installer, &path, check_executable).and_then(|()| launch(&path, lang))
+            };
             *shared.lock().unwrap() = match result {
                 Ok(()) => State::Launched,
                 Err(error) => State::InstallFailed {
@@ -172,6 +190,18 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// Czy adres wskazuje instalator z wydań naszego repozytorium:
 /// `https://github.com/<REPO>/releases/download/<znacznik>/<nazwa>Setup.exe`.
 pub fn trusted_installer(url: &str) -> bool {
+    trusted_asset(url, "setup.exe")
+}
+
+/// Czy adres wskazuje archiwum wersji przenośnej z wydań naszego repozytorium:
+/// `https://github.com/<REPO>/releases/download/<znacznik>/<nazwa>Portable.zip`.
+pub fn trusted_portable(url: &str) -> bool {
+    trusted_asset(url, "portable.zip")
+}
+
+/// Załącznik wydania naszego repozytorium o nazwie kończącej się na `suffix`
+/// (małymi literami).
+fn trusted_asset(url: &str, suffix: &str) -> bool {
     let prefix = format!("https://github.com/{REPO}/releases/download/").to_ascii_lowercase();
     let lower = url.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix(&prefix) else {
@@ -188,7 +218,7 @@ pub fn trusted_installer(url: &str) -> bool {
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
     };
-    clean(tag) && clean(name) && name.ends_with("setup.exe")
+    clean(tag) && clean(name) && name.ends_with(suffix)
 }
 
 /// Wyciąga znacznik, adres strony i zaufany adres instalatora z odpowiedzi GitHuba.
@@ -207,23 +237,26 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
                 .and_then(|u| u.as_str())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest"));
-            let installer = value
-                .get("assets")
-                .and_then(|a| a.as_array())
-                .into_iter()
-                .flatten()
-                .filter(|a| {
-                    a.get("name")
-                        .and_then(|n| n.as_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with("setup.exe"))
-                })
-                .filter_map(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
-                .find(|u| trusted_installer(u))
-                .map(str::to_owned);
+            let asset = |suffix: &str, trusted: fn(&str) -> bool| {
+                value
+                    .get("assets")
+                    .and_then(|a| a.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| {
+                        a.get("name")
+                            .and_then(|n| n.as_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(suffix))
+                    })
+                    .filter_map(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
+                    .find(|u| trusted(u))
+                    .map(str::to_owned)
+            };
             Ok(Release {
                 tag: tag.to_owned(),
                 url,
-                installer,
+                installer: asset("setup.exe", trusted_installer),
+                portable: asset("portable.zip", trusted_portable),
             })
         }
         None => {
@@ -290,8 +323,8 @@ fn fetch_latest() -> Result<Release, String> {
     parse_release(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Pobiera instalator do `path` i sprawdza, czy to plik wykonywalny Windows.
-fn download(url: &str, path: &Path) -> Result<(), String> {
+/// Pobiera paczkę aktualizacji do `path` i sprawdza ją funkcją `check`.
+fn download(url: &str, path: &Path, check: fn(&Path) -> Result<(), String>) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     let status = curl()
         .args([
@@ -317,12 +350,12 @@ fn download(url: &str, path: &Path) -> Result<(), String> {
     if !status.success() {
         let _ = std::fs::remove_file(path);
         return Err(crate::i18n::tr(
-            "pobieranie instalatora nie powiodło się",
-            "downloading the installer failed",
+            "pobieranie aktualizacji nie powiodło się",
+            "downloading the update failed",
         )
         .to_owned());
     }
-    if let Err(e) = check_executable(path) {
+    if let Err(e) = check(path) {
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
@@ -330,12 +363,21 @@ fn download(url: &str, path: &Path) -> Result<(), String> {
 }
 
 /// Odrzuca pliki zbyt małe albo bez nagłówka "MZ" pliku .exe.
-fn check_executable(path: &Path) -> Result<(), String> {
+pub fn check_executable(path: &Path) -> Result<(), String> {
+    check_magic(path, b"MZ")
+}
+
+/// Odrzuca pliki zbyt małe albo bez nagłówka "PK" archiwum ZIP.
+fn check_zip(path: &Path) -> Result<(), String> {
+    check_magic(path, b"PK")
+}
+
+fn check_magic(path: &Path, expected: &[u8; 2]) -> Result<(), String> {
     use std::io::Read;
     let bad = || {
         crate::i18n::tr(
-            "pobrany plik nie jest instalatorem",
-            "the downloaded file is not an installer",
+            "pobrany plik nie jest paczką aktualizacji",
+            "the downloaded file is not an update package",
         )
         .to_owned()
     };
@@ -344,7 +386,7 @@ fn check_executable(path: &Path) -> Result<(), String> {
     std::fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut magic))
         .map_err(|_| bad())?;
-    if len < MIN_INSTALLER_BYTES || &magic != b"MZ" {
+    if len < MIN_INSTALLER_BYTES || &magic != expected {
         return Err(bad());
     }
     Ok(())
@@ -410,6 +452,7 @@ mod tests {
                 tag: "v0.13.0".to_owned(),
                 url: "https://example.com/r".to_owned(),
                 installer: None,
+                portable: None,
             })
         );
         assert!(parse_release(r#"{"message":"Not Found"}"#).is_err());
@@ -438,6 +481,27 @@ mod tests {
             {"name":"TuneCenter-Setup.exe","browser_download_url":"https://evil.example.com/TuneCenter-Setup.exe"}
         ]}"#;
         assert_eq!(parse_release(only_untrusted).unwrap().installer, None);
+    }
+
+    #[test]
+    fn picks_trusted_portable_asset() {
+        let json = r#"{"tag_name":"v0.70.0","assets":[
+            {"name":"TuneCenter-Portable.zip","browser_download_url":"https://evil.example.com/TuneCenter-Portable.zip"},
+            {"name":"TuneCenter-Setup.exe","browser_download_url":"https://github.com/Atimaniac/tune-center/releases/download/v0.70.0/TuneCenter-Setup.exe"},
+            {"name":"TuneCenter-Portable.zip","browser_download_url":"https://github.com/Atimaniac/tune-center/releases/download/v0.70.0/TuneCenter-Portable.zip"}
+        ]}"#;
+        let release = parse_release(json).unwrap();
+        assert_eq!(
+            release.portable.as_deref(),
+            Some("https://github.com/Atimaniac/tune-center/releases/download/v0.70.0/TuneCenter-Portable.zip")
+        );
+        assert!(release.installer.is_some());
+        assert!(!trusted_portable(
+            "https://github.com/Atimaniac/tune-center/releases/download/v0.70.0/TuneCenter-Setup.exe"
+        ));
+        assert!(!trusted_installer(
+            "https://github.com/Atimaniac/tune-center/releases/download/v0.70.0/TuneCenter-Portable.zip"
+        ));
     }
 
     #[test]
