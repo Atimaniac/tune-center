@@ -1271,6 +1271,17 @@ pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
   ustawienie wstępne i rozdzielczość renderowania) rysuje sam sterownik. Zmiana wymaga uprawnień
   administratora; gra może odczytywać to ustawienie tylko przy uruchomieniu -
   wtedy zmiana jest widoczna po ponownym uruchomieniu gry.
+- **Drugi ekran - tablet lub telefon po USB** (na dole strony OSD, domyślnie
+  wyłączony): program udostępnia swoje odczyty (FPS, 1% low, zacięcia, DLSS,
+  temperatury, moc, zegary, wentylatory) urządzeniu z Androidem podłączonemu
+  kablem. Serwer słucha tylko na tym komputerze (127.0.0.1); program sam
+  ustawia na podłączonych urządzeniach `adb reverse`, więc nie trzeba Wi-Fi.
+  Potrzebny jest `adb.exe` (Android SDK Platform Tools, folder
+  `platform-tools` obok programu albo w PATH) i debugowanie USB na tablecie.
+  Na tablecie: aplikacja Tune Center Screen (folder `android/`) albo
+  przeglądarka pod adresem `http://localhost:47800/`. Co pokazać, wybiera się
+  na urządzeniu. Klatki są mierzone także bez nakładki, tylko gdy urządzenie
+  jest połączone.
 
 ## TUNE - Power plan
 
