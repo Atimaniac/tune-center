@@ -107,6 +107,9 @@ pub struct Config {
     /// OSD: nakładka w grze i skróty klawiszowe.
     #[serde(default)]
     pub osd: crate::osd::Settings,
+    /// Drugi ekran: odczyty dla tabletu lub telefonu (USB / przeglądarka).
+    #[serde(default)]
+    pub companion: crate::companion::Settings,
     /// Kopie przypisań przerwań sprzed przeniesienia dźwięku na inny rdzeń.
     #[serde(default)]
     pub irq_backup: Vec<crate::irq::Backup>,
@@ -199,6 +202,7 @@ impl Default for Config {
             game_e_prefetch: false,
             sensors_slow_in_game: true,
             osd: Default::default(),
+            companion: Default::default(),
             irq_backup: Vec::new(),
             check_updates: true,
             nv_driver_check: true,
