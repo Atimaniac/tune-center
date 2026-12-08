@@ -566,7 +566,7 @@ impl App {
                 let ctx = cc.egui_ctx.clone();
                 osd::Osd::start(if demo { None } else { Some(osd_settings) }, move || ctx.request_repaint())
             },
-            companion: companion::Companion::new(demo),
+            companion: companion::Companion::new(demo, elevated),
             power_plan: {
                 let ctx = cc.egui_ctx.clone();
                 power_plan::PowerPlan::start(plan_settings, demo, move || ctx.request_repaint())
@@ -1263,7 +1263,9 @@ impl eframe::App for App {
                 gpu_mem_mb: m.details.mem_used_mb,
                 cpu_temp: self.cpu_temp,
             };
-            self.companion.sync(&self.fans.config.companion);
+            if self.companion.sync(&mut self.fans.config.companion) {
+                self.fans.config.save();
+            }
             self.osd.set_remote(self.companion.active());
             if self.osd.tick(&mut self.fans.config.osd, &mut self.fps, sensors, self.elevated) {
                 self.fans.config.save();

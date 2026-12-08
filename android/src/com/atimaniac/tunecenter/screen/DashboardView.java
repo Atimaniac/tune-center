@@ -150,6 +150,9 @@ final class DashboardView extends View {
         if (state == StreamClient.CONNECTED) {
             status = T.t("połączono", "connected");
             dot = LABEL;
+        } else if (state == StreamClient.UNAUTHORIZED) {
+            status = T.t("zły kod", "wrong code");
+            dot = CRIT;
         } else if (state == StreamClient.CONNECTING) {
             status = T.t("łączenie...", "connecting...");
             dot = WARN;

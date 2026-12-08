@@ -21,19 +21,23 @@ use server::{slug, Board, Metric, Server};
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// Ustawienia drugiego ekranu w pliku ustawień programu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Serwer danych działa.
     pub enabled: bool,
     pub port: u16,
+    /// Dostęp z sieci lokalnej (Wi-Fi) z kodem dostępu.
+    pub lan: bool,
+    /// Kod dostępu dla urządzeń z sieci (6 cyfr; tworzony przy pierwszym użyciu).
+    pub key: String,
     /// Przekierowanie portu na tablety podłączone po USB (`adb reverse`).
     pub usb: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: false, port: DEFAULT_PORT, usb: true }
+        Self { enabled: false, port: DEFAULT_PORT, lan: true, key: String::new(), usb: false }
     }
 }
 
@@ -149,6 +153,50 @@ pub fn readings(input: &Input, seen: &mut HashSet<String>) -> Vec<(Metric, Value
     out
 }
 
+/// Nazwa reguły zapory Windows dla serwera.
+const FIREWALL_RULE: &str = "Tune Center Screen";
+
+/// Reguła zapory Windows: ruch przychodzący na port serwera (TCP i UDP
+/// wyszukiwania), tylko z sieci lokalnej. Wymaga uprawnień administratora.
+#[cfg(windows)]
+fn firewall_rule(port: u16) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let netsh = |args: &[String]| {
+        std::process::Command::new("netsh").args(args).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())
+    };
+    let name = format!("name={FIREWALL_RULE}");
+    // Stara reguła (np. dla innego portu) jest usuwana; jej brak to nie błąd.
+    let _ = netsh(&["advfirewall".into(), "firewall".into(), "delete".into(), "rule".into(), name.clone()]);
+    for protocol in ["TCP", "UDP"] {
+        let out = netsh(&[
+            "advfirewall".into(),
+            "firewall".into(),
+            "add".into(),
+            "rule".into(),
+            name.clone(),
+            "dir=in".into(),
+            "action=allow".into(),
+            format!("protocol={protocol}"),
+            format!("localport={port}"),
+            "remoteip=localsubnet".into(),
+            "profile=any".into(),
+        ])?;
+        if !out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Err(if text.is_empty() { format!("netsh: {}", out.status) } else { text });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn firewall_rule(_port: u16) -> Result<(), String> {
+    Err("Windows only".into())
+}
+
+/// Wynik dodawania reguły zapory (w tle).
+type FirewallSlot = std::sync::Arc<std::sync::Mutex<Option<Result<u16, String>>>>;
+
 /// Serwer, połączenie USB i panel ustawień.
 pub struct Companion {
     board: Board,
@@ -160,46 +208,88 @@ pub struct Companion {
     usb: Option<adb::Usb>,
     published: Option<Instant>,
     seen: HashSet<String>,
+    firewall: FirewallSlot,
+    elevated: bool,
     /// Tryb `--demo`: nic nie jest uruchamiane.
     disabled: bool,
 }
 
 impl Companion {
-    pub fn new(demo: bool) -> Self {
-        Self { board: Board::default(), server: None, applied: None, error: None, usb: None, published: None, seen: HashSet::new(), disabled: demo }
+    pub fn new(demo: bool, elevated: bool) -> Self {
+        Self {
+            board: Board::default(),
+            server: None,
+            applied: None,
+            error: None,
+            usb: None,
+            published: None,
+            seen: HashSet::new(),
+            firewall: Default::default(),
+            elevated,
+            disabled: demo,
+        }
     }
 
     /// Uruchamia albo zatrzymuje serwer i USB według ustawień; wołane z
-    /// pętli programu (tanie, gdy nic się nie zmieniło).
-    pub fn sync(&mut self, s: &Settings) {
+    /// pętli programu (tanie, gdy nic się nie zmieniło). `true` - ustawienia
+    /// uzupełnione (nowy kod dostępu) i trzeba je zapisać.
+    pub fn sync(&mut self, s: &mut Settings) -> bool {
         if self.disabled {
-            return;
+            return false;
+        }
+        let mut changed = false;
+        if s.lan && s.key.is_empty() {
+            s.key = server::new_key();
+            changed = true;
         }
         let retry = self.error.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(10));
-        if self.applied != Some(*s) || retry {
-            let port_changed = self.applied.map(|a| (a.enabled, a.port)) != Some((s.enabled, s.port));
-            if port_changed || retry || (s.enabled && self.server.is_none()) {
-                self.server = None;
-                self.error = None;
-                if s.enabled {
-                    let info = server::Info { version: env!("CARGO_PKG_VERSION").to_owned(), lang: crate::i18n::code };
-                    match Server::start(s.port, self.board.clone(), info) {
-                        Ok(server) => self.server = Some(server),
-                        Err(e) => {
-                            self.error = Some((crate::trf!("Nie udało się uruchomić serwera na porcie {}: {e}", "Could not start the server on port {}: {e}", s.port), Instant::now()))
-                        }
+        if self.applied.as_ref() == Some(&*s) && !retry {
+            return changed;
+        }
+        let key = |a: &Settings| (a.enabled, a.port, a.lan, a.key.clone());
+        let server_changed = self.applied.as_ref().map(key) != Some(key(s));
+        if server_changed || retry || (s.enabled && self.server.is_none()) {
+            self.server = None;
+            self.error = None;
+            if s.enabled {
+                let info = server::Info { version: env!("CARGO_PKG_VERSION").to_owned(), lang: crate::i18n::code, name: computer_name() };
+                let access = server::Access { lan: s.lan, key: s.key.clone() };
+                match Server::start(s.port, self.board.clone(), info, access) {
+                    Ok(server) => self.server = Some(server),
+                    Err(e) => {
+                        self.error = Some((crate::trf!("Nie udało się uruchomić serwera na porcie {}: {e}", "Could not start the server on port {}: {e}", s.port), Instant::now()))
                     }
                 }
             }
-            self.applied = Some(*s);
-            let usb_port = (s.enabled && s.usb && self.server.is_some()).then_some(s.port);
-            if usb_port.is_some() && self.usb.is_none() {
-                self.usb = Some(adb::Usb::start());
-            }
-            if let Some(usb) = &self.usb {
-                usb.set(usb_port);
-            }
         }
+        // Zapora: reguła dodawana sama przy włączeniu sieci lokalnej lub
+        // zmianie portu, gdy program ma uprawnienia administratora.
+        let lan_before = self.applied.as_ref().map(|a| (a.enabled && a.lan, a.port));
+        if s.enabled && s.lan && self.elevated && self.server.is_some() && lan_before != Some((true, s.port)) && lan_before.is_some() {
+            self.add_firewall_rule(s.port);
+        }
+        self.applied = Some(s.clone());
+        let usb_port = (s.enabled && s.usb && self.server.is_some()).then_some(s.port);
+        if usb_port.is_some() && self.usb.is_none() {
+            self.usb = Some(adb::Usb::start());
+        }
+        if let Some(usb) = &self.usb {
+            usb.set(usb_port);
+        }
+        changed
+    }
+
+    fn add_firewall_rule(&self, port: u16) {
+        let slot = self.firewall.clone();
+        if let Ok(mut s) = slot.lock() {
+            *s = None;
+        }
+        crate::spawn("companion-firewall", move || {
+            let result = firewall_rule(port).map(|_| port);
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(result);
+            }
+        });
     }
 
     /// Ktoś odbiera odczyty - wtedy OSD mierzy klatki także bez nakładki.
@@ -220,12 +310,12 @@ impl Companion {
 
     /// Panel w zakładce OSD; `true`, gdy ustawienia się zmieniły.
     pub fn ui(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> bool {
-        let before = *s;
-        ui.label(RichText::new(tr("Drugi ekran - tablet lub telefon po USB", "Second screen - a tablet or phone over USB")).strong().color(accent()));
+        let before = s.clone();
+        ui.label(RichText::new(tr("Drugi ekran - tablet lub telefon (Wi-Fi albo USB)", "Second screen - a tablet or phone (Wi-Fi or USB)")).strong().color(accent()));
         ui.label(
             RichText::new(tr(
-                "Program udostępnia swoje odczyty (FPS, 1% low, temperatury, moc, zegary, wentylatory) urządzeniu podłączonemu kablem USB - co pokazać, wybiera się na urządzeniu. Serwer słucha tylko na tym komputerze (127.0.0.1); tablet łączy się z nim przez ADB (adb reverse), więc nie trzeba Wi-Fi. Klatki są mierzone także bez nakładki, tylko gdy urządzenie jest połączone.",
-                "The program shares its readings (FPS, 1% low, temperatures, power, clocks, fans) with a device connected by a USB cable - what to show is chosen on the device. The server listens on this computer only (127.0.0.1); the tablet reaches it through ADB (adb reverse), so no Wi-Fi is needed. Frames are measured even without the overlay, only while a device is connected.",
+                "Program udostępnia swoje odczyty (FPS, 1% low, temperatury, moc, zegary, wentylatory) aplikacji Tune Center Screen na Androidzie albo przeglądarce - co pokazać, wybiera się na urządzeniu. Serwer tylko podaje odczyty, niczego nie zmienia w komputerze. Klatki są mierzone także bez nakładki, tylko gdy urządzenie jest połączone.",
+                "The program shares its readings (FPS, 1% low, temperatures, power, clocks, fans) with the Tune Center Screen app on Android or a browser - what to show is chosen on the device. The server only gives readings and changes nothing in the computer. Frames are measured even without the overlay, only while a device is connected.",
             ))
             .small()
             .color(muted()),
@@ -241,26 +331,83 @@ impl Companion {
                     s.port = DEFAULT_PORT;
                 }
             });
-            ui.checkbox(&mut s.usb, tr("Łącz tablety po USB (ADB)", "Connect tablets over USB (ADB)"));
+            ui.checkbox(&mut s.lan, tr("Przez Wi-Fi (sieć lokalna, z kodem dostępu)", "Over Wi-Fi (local network, with an access code)"));
+            ui.checkbox(&mut s.usb, tr("Przez kabel USB (ADB, wymaga debugowania USB)", "Over a USB cable (ADB, needs USB debugging)"));
         });
 
-        if s.enabled {
-            if let Some((e, _)) = &self.error {
-                ui.label(RichText::new(e).color(warn()));
-            } else if let Some(server) = &self.server {
-                let url = format!("http://127.0.0.1:{}/", server.port());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tr("Serwer działa:", "Server running:")).color(ok()));
-                    ui.hyperlink_to(&url, &url).on_hover_text(tr("Podgląd w przeglądarce na tym komputerze.", "A preview in the browser on this computer."));
-                    let n = self.board.streams();
-                    if n > 0 {
-                        ui.label(RichText::new(crate::trf!("połączone ekrany: {n}", "screens connected: {n}")).color(ok()));
+        if !s.enabled {
+            return *s != before;
+        }
+        if let Some((e, _)) = &self.error {
+            ui.label(RichText::new(e).color(warn()));
+            return *s != before;
+        }
+        let Some(server) = &self.server else { return *s != before };
+        let port = server.port();
+        let n = self.board.streams();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Serwer działa.", "Server running.")).color(ok()));
+            if n > 0 {
+                ui.label(RichText::new(crate::trf!("Połączone ekrany: {n}", "Screens connected: {n}")).color(ok()));
+            }
+        });
+
+        if s.lan {
+            ui.add_space(4.0);
+            egui::Grid::new("companion_lan").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                ui.label(tr("Komputer:", "Computer:"));
+                let address = server::lan_address().map(|ip| format!("{ip}:{port}")).unwrap_or_else(|| tr("brak sieci", "no network").to_owned());
+                ui.label(RichText::new(format!("{}   ({address})", computer_name())).strong());
+                ui.end_row();
+                ui.label(tr("Kod dostępu:", "Access code:"));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&s.key).strong().size(20.0).color(accent()));
+                    if ui
+                        .small_button(tr("Nowy kod", "New code"))
+                        .on_hover_text(tr("Urządzenia ze starym kodem stracą dostęp.", "Devices with the old code lose access."))
+                        .clicked()
+                    {
+                        s.key = server::new_key();
                     }
                 });
-            }
-            if s.usb {
-                self.usb_status(ui, s.port);
-            }
+                ui.end_row();
+            });
+            ui.label(
+                RichText::new(tr(
+                    "Na tablecie: aplikacja Tune Center Screen > Szukaj komputerów > wybierz ten komputer i wpisz kod. Tablet i komputer muszą być w tej samej sieci. Albo w przeglądarce dowolnego urządzenia: adres komputera z dopiskiem /?key=KOD.",
+                    "On the tablet: the Tune Center Screen app > Find computers > pick this computer and enter the code. The tablet and the computer must be on the same network. Or in any device's browser: the computer's address followed by /?key=CODE.",
+                ))
+                .small()
+                .color(muted()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let state = self.firewall.lock().ok().and_then(|f| f.clone());
+                if ui
+                    .add_enabled(self.elevated, egui::Button::new(tr("Zezwól w zaporze Windows", "Allow in Windows Firewall")))
+                    .on_hover_text(tr(
+                        "Dodaje regułę zapory Windows: połączenia na port serwera tylko z sieci lokalnej. Bez niej zapora może blokować tablet.",
+                        "Adds a Windows Firewall rule: connections to the server port from the local network only. Without it the firewall may block the tablet.",
+                    ))
+                    .clicked()
+                {
+                    self.add_firewall_rule(port);
+                }
+                match state {
+                    Some(Ok(p)) if p == port => {
+                        ui.label(RichText::new(tr("reguła zapory dodana", "firewall rule added")).color(ok()));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).color(warn()));
+                    }
+                    _ if !self.elevated => {
+                        ui.label(RichText::new(tr("wymaga uprawnień administratora", "needs administrator rights")).color(muted()));
+                    }
+                    _ => {}
+                }
+            });
+        }
+        if s.usb {
+            self.usb_status(ui, port);
         }
         *s != before
     }
@@ -291,8 +438,8 @@ impl Companion {
             ),
             adb::State::Connected(list) => (
                 crate::trf!(
-                    "USB: połączono ({}). Na tablecie otwórz http://localhost:{port}/ albo aplikację Tune Center Screen.",
-                    "USB: connected ({}). On the tablet open http://localhost:{port}/ or the Tune Center Screen app.",
+                    "USB: połączono ({}). W aplikacji Tune Center Screen wybierz \"USB\" (adres 127.0.0.1, port {port}).",
+                    "USB: connected ({}). In the Tune Center Screen app choose \"USB\" (address 127.0.0.1, port {port}).",
                     list.join(", ")
                 ),
                 ok(),
@@ -301,6 +448,11 @@ impl Companion {
         };
         ui.label(RichText::new(text).color(color));
     }
+}
+
+/// Nazwa komputera (Windows: COMPUTERNAME).
+fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "PC".to_owned())
 }
 
 #[cfg(test)]
