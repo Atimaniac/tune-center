@@ -296,9 +296,9 @@ pub fn set_voltage_offset(
 
 /// Ustawia limit prądu rdzeni (IccMax). Zwraca wartość odczytaną po zapisie.
 /// Najmniejszy i największy mnożnik turbo przyjmowany do zapisu. Górna
-/// granica to zabezpieczenie (6,0 GHz przy zegarze bazowym 100 MHz).
+/// granica to zabezpieczenie (6,2 GHz przy zegarze bazowym 100 MHz - fabryczny mnożnik i9-14900KS).
 pub const RATIO_MIN: u8 = 8;
-pub const RATIO_MAX: u8 = 60;
+pub const RATIO_MAX: u8 = 62;
 
 /// Wartości odczytane z procesora albo z profilu, sprowadzone do granic
 /// zabezpieczeń - do pól edycji. PL4 = 0 (bez limitu) staje się PL4_MAX_W.
@@ -640,8 +640,8 @@ mod tests {
         )
         .is_err());
         assert!(set_turbo_ratios(&mut cpu, CoreKind::Performance, [90; 8]).is_err());
-        // Zabezpieczenie: mnożnik najwyżej 60.
-        assert!(set_turbo_ratios(&mut cpu, CoreKind::Performance, [61, 60, 60, 60, 60, 60, 60, 60]).is_err());
+        // Zabezpieczenie: mnożnik najwyżej 62.
+        assert!(set_turbo_ratios(&mut cpu, CoreKind::Performance, [63, 62, 60, 60, 60, 60, 60, 60]).is_err());
         assert!(set_turbo_ratios(&mut cpu, CoreKind::Performance, [7; 8]).is_err());
         assert!(
             set_turbo_ratios(&mut cpu, CoreKind::Performance, [40, 0, 40, 0, 0, 0, 0, 0]).is_err()
@@ -697,7 +697,7 @@ mod tests {
         assert_eq!(safe_pl4(0.0), 500.0);
         assert_eq!(safe_pl4(1023.0), 500.0);
         assert_eq!(safe_pl4(380.0), 380.0);
-        assert_eq!(safe_ratios([62, 62, 60, 57, 0, 0, 0, 0]), [60, 60, 60, 57, 0, 0, 0, 0]);
+        assert_eq!(safe_ratios([64, 63, 62, 57, 0, 0, 0, 0]), [62, 62, 62, 57, 0, 0, 0, 0]);
     }
 
     #[test]
