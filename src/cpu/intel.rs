@@ -19,9 +19,12 @@ pub const OFFSET_MIN_MV: i32 = -250;
 pub const OFFSET_MAX_MV: i32 = 50;
 
 pub const POWER_MIN_W: f64 = 1.0;
-pub const POWER_MAX_W: f64 = 4095.0;
-/// Największy PL4, jaki mieści pole rejestru przy jednostce 1/8 W.
-pub const PL4_MAX_W: f64 = 1023.0;
+/// Zabezpieczenie: najwyższy PL1 i PL2, jaki program pozwala ustawić (rejestr
+/// przyjąłby do 4095 W). Wyższej wartości nie zapisze ani strona, ani profil.
+pub const POWER_MAX_W: f64 = 300.0;
+/// Zabezpieczenie: najwyższy PL4 (pole rejestru mieści do 1023 W). PL4 = 0
+/// (bez limitu) też nie jest zapisywany.
+pub const PL4_MAX_W: f64 = 500.0;
 pub const TAU_MIN_S: f64 = 0.001;
 pub const TAU_MAX_S: f64 = 448.0;
 pub const ICCMAX_MIN_A: f32 = 1.0;
@@ -151,7 +154,7 @@ pub fn read_pl4(msr: &mut impl Msr) -> Result<Pl4, String> {
 /// taka wartość jest odrzucana.
 pub fn set_pl4(msr: &mut impl Msr, watts: f64) -> Result<Pl4, String> {
     // 0 W wyłącza limit.
-    if watts != 0.0 && !(POWER_MIN_W..=PL4_MAX_W).contains(&watts) {
+    if !(POWER_MIN_W..=PL4_MAX_W).contains(&watts) {
         return Err(crate::trf!(
             "PL4 = {watts} W jest poza zakresem {POWER_MIN_W}-{PL4_MAX_W} W",
             "PL4 = {watts} W is outside the range {POWER_MIN_W}-{PL4_MAX_W} W"
@@ -292,9 +295,32 @@ pub fn set_voltage_offset(
 }
 
 /// Ustawia limit prądu rdzeni (IccMax). Zwraca wartość odczytaną po zapisie.
-/// Najmniejszy i największy mnożnik turbo przyjmowany do zapisu.
+/// Najmniejszy i największy mnożnik turbo przyjmowany do zapisu. Górna
+/// granica to zabezpieczenie (6,0 GHz przy zegarze bazowym 100 MHz).
 pub const RATIO_MIN: u8 = 8;
-pub const RATIO_MAX: u8 = 80;
+pub const RATIO_MAX: u8 = 60;
+
+/// Wartości odczytane z procesora albo z profilu, sprowadzone do granic
+/// zabezpieczeń - do pól edycji. PL4 = 0 (bez limitu) staje się PL4_MAX_W.
+pub fn safe_power(watts: f64) -> f64 {
+    watts.min(POWER_MAX_W)
+}
+
+pub fn safe_pl4(watts: f64) -> f64 {
+    if watts == 0.0 {
+        PL4_MAX_W
+    } else {
+        watts.min(PL4_MAX_W)
+    }
+}
+
+/// Mnożniki powyżej RATIO_MAX obniżone do RATIO_MAX (0 - grupa nieużywana - zostaje).
+pub fn safe_ratios(mut ratios: [u8; 8]) -> [u8; 8] {
+    for r in &mut ratios {
+        *r = (*r).min(RATIO_MAX);
+    }
+    ratios
+}
 
 /// Rdzenie, których mnożniki zmieniamy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,6 +579,9 @@ mod tests {
         let mut cpu = Fake::new();
         assert!(set_power_limits(&mut cpu, 0.0, 180.0, 56.0).is_err());
         assert!(set_power_limits(&mut cpu, 65.0, 5000.0, 56.0).is_err());
+        // Zabezpieczenie: PL1 i PL2 najwyżej 300 W.
+        assert!(set_power_limits(&mut cpu, 301.0, 301.0, 56.0).is_err());
+        assert!(set_power_limits(&mut cpu, 65.0, 301.0, 56.0).is_err());
         assert!(set_power_limits(&mut cpu, 65.0, 180.0, 0.0).is_err());
         let v = cpu.regs[&MSR_PKG_POWER_LIMIT];
         cpu.regs.insert(MSR_PKG_POWER_LIMIT, v | (1 << 63));
@@ -611,6 +640,8 @@ mod tests {
         )
         .is_err());
         assert!(set_turbo_ratios(&mut cpu, CoreKind::Performance, [90; 8]).is_err());
+        // Zabezpieczenie: mnożnik najwyżej 60.
+        assert!(set_turbo_ratios(&mut cpu, CoreKind::Performance, [61, 60, 60, 60, 60, 60, 60, 60]).is_err());
         assert!(set_turbo_ratios(&mut cpu, CoreKind::Performance, [7; 8]).is_err());
         assert!(
             set_turbo_ratios(&mut cpu, CoreKind::Performance, [40, 0, 40, 0, 0, 0, 0, 0]).is_err()
@@ -660,6 +691,16 @@ mod tests {
     }
 
     #[test]
+    fn safety_caps_for_fields() {
+        assert_eq!(safe_power(4095.0), 300.0);
+        assert_eq!(safe_power(125.0), 125.0);
+        assert_eq!(safe_pl4(0.0), 500.0);
+        assert_eq!(safe_pl4(1023.0), 500.0);
+        assert_eq!(safe_pl4(380.0), 380.0);
+        assert_eq!(safe_ratios([62, 62, 60, 57, 0, 0, 0, 0]), [60, 60, 60, 57, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn pl4_read_write_and_guards() {
         let mut cpu = Fake::new();
         assert_eq!(read_pl4(&mut cpu).unwrap(), Pl4 { watts: 450.0, locked: false });
@@ -669,8 +710,10 @@ mod tests {
         assert!(cpu.writes.is_empty());
         assert_eq!(set_pl4(&mut cpu, 300.0).unwrap().watts, 300.0);
         assert_eq!(cpu.regs[&MSR_PL4], 2400);
-        // 0 W wyłącza limit.
-        assert_eq!(set_pl4(&mut cpu, 0.0).unwrap().watts, 0.0);
+        // Zabezpieczenie: najwyżej 500 W, a 0 W (bez limitu) nie jest zapisywane.
+        assert!(set_pl4(&mut cpu, 501.0).is_err());
+        assert!(set_pl4(&mut cpu, 0.0).is_err());
+        assert_eq!(set_pl4(&mut cpu, 500.0).unwrap().watts, 500.0);
         // Blokada BIOS-u (bit 31): zapis odrzucony, pozostałe bity nietknięte.
         cpu.regs.insert(MSR_PL4, 0xE10 | (1 << 31));
         assert!(set_pl4(&mut cpu, 300.0).is_err());
