@@ -179,6 +179,8 @@ Both open from the buttons next to *UPDATE* in the bottom-right corner. Polish /
 2. Run it. The installer offers to install the **PawnIO** driver (through winget) if it is missing. No .NET or other runtime is needed.
 3. Start Tune Center. Later updates install from the app with one click (*UPDATE*, bottom right).
 
+**Portable version:** download **`TuneCenter-Portable.zip`** instead, unpack it anywhere (for example to a USB stick) and run `tunecenter.exe`. Settings and profiles are saved in the same folder, and *UPDATE* replaces the files there from the new ZIP. The optional PawnIO driver is installed separately: `winget install namazso.PawnIO`.
+
 Running as administrator is optional – the GPU, NVIDIA settings, shader compilation, disks and GPU power work without it. CPU tuning, CPU temperature and power, motherboard fans and some TUNE items need administrator rights (a button in the status bar restarts the app elevated).
 
 ### Requirements
@@ -200,8 +202,11 @@ Tune Center changes clocks, voltages, power limits, fan speeds and system settin
 ```powershell
 # Rust (stable, MSVC), Inno Setup 6
 .\build.ps1             # cargo build --release, licence notices, PawnIO modules -> dist\
-.\build-installer.ps1   # installer -> installer-output\TuneCenter-Setup.exe
+.\build-installer.ps1   # installer -> installer-output\TuneCenter-Setup.exe (+ portable ZIP)
+.\build-portable.ps1    # portable version -> portable-output\TuneCenter-Portable.zip
 ```
+
+Attach both `TuneCenter-Setup.exe` and `TuneCenter-Portable.zip` to every release: the portable version updates only from an asset whose name ends in `Portable.zip`.
 
 Run the program from `dist\tunecenter.exe`, not from `target\release`: only `dist\` has the PawnIO modules (`modules\`) and the licence texts (`licenses\`). The first build installs [cargo-about](https://github.com/EmbarkStudios/cargo-about), which writes the licence notices of the Rust libraries.
 

@@ -189,6 +189,29 @@ a przy starszej ostrzega przed zastąpieniem nowszej.
 Przed zbudowaniem nowego instalatora trzeba podnieść numer wersji w dwóch
 miejscach: `version` w `Cargo.toml` i `AppVersion` w `installer.iss`.
 
+## Wersja przenośna (portable)
+
+`.\build-portable.ps1` (uruchamiany też na końcu `build-installer.ps1`)
+tworzy `portable-output\TuneCenter-Portable.zip` z folderem `TuneCenter\`:
+zawartością `dist\` i plikiem `portable.txt`. Archiwum rozpakowuje się
+w dowolnym miejscu (np. na pendrive) i uruchamia `tunecenter.exe`.
+
+Plik `portable.txt` obok programu oznacza wersję przenośną. Wtedy:
+
+- ustawienia i profile są jak zawsze zapisywane w folderze programu,
+- benchmark Tune Mark jest pobierany do `TuneMark\` w folderze programu
+  (a nie do `%LOCALAPPDATA%`),
+- bez `default-language.txt` (pisze go tylko instalator) język programu
+  wynika z języka Windows,
+- przycisk UPDATE pobiera załącznik `*Portable.zip` wydania, rozpakowuje go
+  (`tar.exe` z Windows), podmienia pliki w folderze programu (działający
+  `tunecenter.exe` jest przemianowany na `.old` i usuwany przy następnym
+  starcie), zostawia ustawienia i uruchamia program ponownie,
+- sterownika PawnIO nic nie instaluje: `winget install namazso.PawnIO`.
+
+Do każdego wydania trzeba dołączyć oba pliki: `TuneCenter-Setup.exe`
+i `TuneCenter-Portable.zip`.
+
 ## Karta graficzna (NVIDIA > Overclock)
 
 Podzakładka Overclock jest pierwsza w zakładce NVIDIA i działa także na
