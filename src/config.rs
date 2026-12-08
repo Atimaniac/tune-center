@@ -306,10 +306,12 @@ impl Config {
     }
 
     /// Instalator zapisuje wybrany język w pliku `default-language.txt`.
+    /// Wersja przenośna (bez instalatora) bierze język Windows.
     fn installer_language_is_english() -> bool {
-        Self::dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join("default-language.txt")).ok())
-            .is_some_and(|text| text.trim().eq_ignore_ascii_case("en"))
+        match Self::dir().and_then(|dir| std::fs::read_to_string(dir.join("default-language.txt")).ok()) {
+            Some(text) => text.trim().eq_ignore_ascii_case("en"),
+            None => crate::portable::is_portable() && crate::portable::system_language_is_english(),
+        }
     }
 
     pub fn save(&self) {

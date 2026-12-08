@@ -189,6 +189,29 @@ a przy starszej ostrzega przed zastąpieniem nowszej.
 Przed zbudowaniem nowego instalatora trzeba podnieść numer wersji w dwóch
 miejscach: `version` w `Cargo.toml` i `AppVersion` w `installer.iss`.
 
+## Wersja przenośna (portable)
+
+`.\build-portable.ps1` (uruchamiany też na końcu `build-installer.ps1`)
+tworzy `portable-output\TuneCenter-Portable.zip` z folderem `TuneCenter\`:
+zawartością `dist\` i plikiem `portable.txt`. Archiwum rozpakowuje się
+w dowolnym miejscu (np. na pendrive) i uruchamia `tunecenter.exe`.
+
+Plik `portable.txt` obok programu oznacza wersję przenośną. Wtedy:
+
+- ustawienia i profile są jak zawsze zapisywane w folderze programu,
+- benchmark Tune Mark jest pobierany do `TuneMark\` w folderze programu
+  (a nie do `%LOCALAPPDATA%`),
+- bez `default-language.txt` (pisze go tylko instalator) język programu
+  wynika z języka Windows,
+- przycisk UPDATE pobiera załącznik `*Portable.zip` wydania, rozpakowuje go
+  (`tar.exe` z Windows), podmienia pliki w folderze programu (działający
+  `tunecenter.exe` jest przemianowany na `.old` i usuwany przy następnym
+  starcie), zostawia ustawienia i uruchamia program ponownie,
+- sterownika PawnIO nic nie instaluje: `winget install namazso.PawnIO`.
+
+Do każdego wydania trzeba dołączyć oba pliki: `TuneCenter-Setup.exe`
+i `TuneCenter-Portable.zip`.
+
 ## Karta graficzna (NVIDIA > Overclock)
 
 Podzakładka Overclock jest pierwsza w zakładce NVIDIA i działa także na
@@ -1248,6 +1271,17 @@ pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
   ustawienie wstępne i rozdzielczość renderowania) rysuje sam sterownik. Zmiana wymaga uprawnień
   administratora; gra może odczytywać to ustawienie tylko przy uruchomieniu -
   wtedy zmiana jest widoczna po ponownym uruchomieniu gry.
+- **Drugi ekran - tablet lub telefon po USB** (na dole strony OSD, domyślnie
+  wyłączony): program udostępnia swoje odczyty (FPS, 1% low, zacięcia, DLSS,
+  temperatury, moc, zegary, wentylatory) urządzeniu z Androidem podłączonemu
+  kablem. Serwer słucha tylko na tym komputerze (127.0.0.1); program sam
+  ustawia na podłączonych urządzeniach `adb reverse`, więc nie trzeba Wi-Fi.
+  Potrzebny jest `adb.exe` (Android SDK Platform Tools, folder
+  `platform-tools` obok programu albo w PATH) i debugowanie USB na tablecie.
+  Na tablecie: aplikacja Tune Center Screen (folder `android/`) albo
+  przeglądarka pod adresem `http://localhost:47800/`. Co pokazać, wybiera się
+  na urządzeniu. Klatki są mierzone także bez nakładki, tylko gdy urządzenie
+  jest połączone.
 
 ## TUNE - Power plan
 

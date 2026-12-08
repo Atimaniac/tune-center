@@ -78,6 +78,7 @@ mod power_plan;
 mod present_mode;
 mod latency;
 mod setting_test;
+mod portable;
 mod power_tab;
 mod radeon;
 mod rebar;
@@ -1646,10 +1647,17 @@ impl eframe::App for App {
                                 );
                                 if ui
                                     .add(install)
-                                    .on_hover_text(crate::i18n::tr(
-                                        "Pobiera instalator z GitHuba, zamyka program i aktualizuje go. Ustawienia i profile zostają; program uruchomi się ponownie.",
-                                        "Downloads the installer from GitHub, closes the program and updates it. Settings and profiles are kept; the program restarts.",
-                                    ))
+                                    .on_hover_text(if portable::is_portable() {
+                                        crate::i18n::tr(
+                                            "Wersja przenośna: pobiera archiwum ZIP z GitHuba, podmienia pliki w folderze programu i uruchamia go ponownie. Ustawienia i profile zostają.",
+                                            "Portable version: downloads the ZIP archive from GitHub, replaces the files in the program folder and restarts the program. Settings and profiles are kept.",
+                                        )
+                                    } else {
+                                        crate::i18n::tr(
+                                            "Pobiera instalator z GitHuba, zamyka program i aktualizuje go. Ustawienia i profile zostają; program uruchomi się ponownie.",
+                                            "Downloads the installer from GitHub, closes the program and updates it. Settings and profiles are kept; the program restarts.",
+                                        )
+                                    })
                                     .clicked()
                                 {
                                     let ctx = ctx.clone();
@@ -2123,6 +2131,10 @@ fn main() -> eframe::Result<()> {
         if tray::activate_other_instance(!minimized, restart) {
             return Ok(());
         }
+    }
+    // Wersja przenośna: pliki odłożone przez poprzednią aktualizację.
+    if portable::is_portable() {
+        portable::cleanup_old();
     }
 
     let options = eframe::NativeOptions {
