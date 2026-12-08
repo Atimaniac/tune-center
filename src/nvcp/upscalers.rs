@@ -16,6 +16,8 @@ pub enum Kind {
     Dlss,
     DlssFg,
     DlssRr,
+    /// DLSS 5 Neural Rendering (`nvngx_dlssnr.dll`).
+    DlssNr,
     Fsr,
     Xess,
     XessFg,
@@ -24,13 +26,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Dlss, Kind::DlssFg, Kind::DlssRr, Kind::Fsr, Kind::Xess, Kind::XessFg];
+    pub const ALL: [Kind; 7] = [Kind::Dlss, Kind::DlssFg, Kind::DlssRr, Kind::DlssNr, Kind::Fsr, Kind::Xess, Kind::XessFg];
 
     pub fn title(self) -> &'static str {
         match self {
             Kind::Dlss => "DLSS",
             Kind::DlssFg => "DLSS FG",
             Kind::DlssRr => "DLSS RR",
+            Kind::DlssNr => "DLSS NR",
             Kind::Fsr => "FSR",
             Kind::Xess => "XeSS",
             Kind::XessFg => "XeSS FG",
@@ -43,6 +46,7 @@ impl Kind {
             Kind::Dlss => tr("DLSS Super Resolution (nvngx_dlss.dll)", "DLSS Super Resolution (nvngx_dlss.dll)"),
             Kind::DlssFg => tr("DLSS Frame Generation (nvngx_dlssg.dll)", "DLSS Frame Generation (nvngx_dlssg.dll)"),
             Kind::DlssRr => tr("DLSS Ray Reconstruction (nvngx_dlssd.dll)", "DLSS Ray Reconstruction (nvngx_dlssd.dll)"),
+            Kind::DlssNr => tr("DLSS 5 Neural Rendering (nvngx_dlssnr.dll)", "DLSS 5 Neural Rendering (nvngx_dlssnr.dll)"),
             Kind::Fsr | Kind::FsrLoader => tr(
                 "AMD FSR jako osobna biblioteka. Gry z FSR wbudowanym w plik gry nie mają tu wpisu.",
                 "AMD FSR as a separate library. Games with FSR built into the game file have no entry here.",
@@ -60,6 +64,7 @@ pub fn kind(file: &str) -> Option<Kind> {
         "nvngx_dlss.dll" => Kind::Dlss,
         "nvngx_dlssg.dll" => Kind::DlssFg,
         "nvngx_dlssd.dll" => Kind::DlssRr,
+        "nvngx_dlssnr.dll" => Kind::DlssNr,
         "libxess.dll" | "libxess_dx11.dll" => Kind::Xess,
         "libxess_fg.dll" => Kind::XessFg,
         "amd_fidelityfx_dx12.dll" | "amd_fidelityfx_vk.dll" => Kind::FsrLoader,
@@ -104,6 +109,50 @@ pub fn text(v: [u16; 4]) -> String {
     }
 }
 
+/// Generacja DLSS (numer, jakim nazywa ją NVIDIA: "4", "4.5", "5") z wersji
+/// pliku biblioteki danego rodzaju; `None` - nie DLSS albo wersja nieznana
+/// (np. nowsza niż ta tabela). Według wydań DLSS SDK (github.com/NVIDIA/DLSS):
+/// - Super Resolution (`nvngx_dlss.dll`): 1.x - DLSS 1, 2.x - DLSS 2,
+///   3.0-3.4 - DLSS 3, 3.5-3.x - DLSS 3.5, 310.0-310.4 - DLSS 4 (model
+///   Transformer), od 310.5 - DLSS 4.5 (Transformer 2. generacji, presety L i M,
+///   SDK 310.5.0 ze stycznia 2026).
+/// - Frame Generation (`nvngx_dlssg.dll`): 1.x i 3.x - DLSS 3, 310.0-310.5 -
+///   DLSS 4 (Multi Frame Generation do 4x), od 310.6 - DLSS 4.5 (tryby 5x i 6x,
+///   dynamiczne generowanie klatek; SDK 310.6.0 z kwietnia 2026).
+/// - Ray Reconstruction (`nvngx_dlssd.dll`): 3.x - DLSS 3.5 (pierwsza wersja
+///   RR), 310.x - DLSS 4 (RR z modelem Transformer).
+/// - Neural Rendering (`nvngx_dlssnr.dll`): 310.x - DLSS 5.
+pub fn generation(kind: Kind, v: [u16; 4]) -> Option<&'static str> {
+    let (major, minor) = (v[0], v[1]);
+    Some(match kind {
+        Kind::Dlss => match major {
+            1 => "1",
+            2 => "2",
+            3 if minor < 5 => "3",
+            3 => "3.5",
+            310 if minor < 5 => "4",
+            310 => "4.5",
+            _ => return None,
+        },
+        Kind::DlssFg => match major {
+            1 | 3 => "3",
+            310 if minor < 6 => "4",
+            310 => "4.5",
+            _ => return None,
+        },
+        Kind::DlssRr => match major {
+            3 => "3.5",
+            310 => "4",
+            _ => return None,
+        },
+        Kind::DlssNr => match major {
+            310 => "5",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 /// Zawartość komórki tabeli: wersje bibliotek danego rodzaju, od najnowszej,
 /// bez powtórzeń. Pusty tekst, gdy gra nie ma takiej biblioteki.
 pub fn cell(libs: &[Lib], kind: Kind) -> String {
@@ -119,7 +168,11 @@ pub fn cell(libs: &[Lib], kind: Kind) -> String {
     versions
         .iter()
         .map(|v| match v {
-            Some(v) => text(*v),
+            // Przy DLSS obok wersji pliku jego generacja, np. "310.5.0 (4.5)".
+            Some(v) => match generation(kind, *v) {
+                Some(g) => format!("{} ({g})", text(*v)),
+                None => text(*v),
+            },
             None => tr("jest", "present").to_owned(),
         })
         .collect::<Vec<_>>()
@@ -245,7 +298,7 @@ pub fn backup_path(target: &Path) -> PathBuf {
 /// Wydawca, którego podpis musi mieć plik danego rodzaju.
 pub fn publisher(kind: Kind) -> &'static str {
     match kind {
-        Kind::Dlss | Kind::DlssFg | Kind::DlssRr => "NVIDIA Corporation",
+        Kind::Dlss | Kind::DlssFg | Kind::DlssRr | Kind::DlssNr => "NVIDIA Corporation",
         Kind::Fsr | Kind::FsrLoader => "Advanced Micro Devices",
         Kind::Xess | Kind::XessFg => "Intel Corporation",
     }
@@ -800,8 +853,38 @@ mod tests {
         assert_eq!(kind("amd_fidelityfx_dx12.dll"), Some(Kind::FsrLoader));
         assert_eq!(kind("amd_fidelityfx_upscaler_dx12.dll"), Some(Kind::Fsr));
         assert_eq!(kind("ffx_fsr2_api_x64.dll"), Some(Kind::Fsr));
+        assert_eq!(kind("nvngx_dlssnr.dll"), Some(Kind::DlssNr));
         assert_eq!(kind("nvngx.dll"), None);
         assert_eq!(kind("d3d12.dll"), None);
+    }
+
+    #[test]
+    fn dlss_generations() {
+        let g = |kind, v: [u16; 4]| generation(kind, v);
+        // Super Resolution.
+        assert_eq!(g(Kind::Dlss, [1, 0, 13, 0]), Some("1"));
+        assert_eq!(g(Kind::Dlss, [2, 5, 1, 0]), Some("2"));
+        assert_eq!(g(Kind::Dlss, [3, 1, 30, 0]), Some("3"));
+        assert_eq!(g(Kind::Dlss, [3, 5, 10, 0]), Some("3.5"));
+        assert_eq!(g(Kind::Dlss, [3, 8, 10, 0]), Some("3.5"));
+        assert_eq!(g(Kind::Dlss, [310, 1, 0, 0]), Some("4"));
+        assert_eq!(g(Kind::Dlss, [310, 4, 0, 0]), Some("4"));
+        assert_eq!(g(Kind::Dlss, [310, 5, 0, 0]), Some("4.5"));
+        assert_eq!(g(Kind::Dlss, [310, 9, 16, 0]), Some("4.5"));
+        // Frame Generation: 5x i 6x od 310.6.
+        assert_eq!(g(Kind::DlssFg, [1, 0, 7, 0]), Some("3"));
+        assert_eq!(g(Kind::DlssFg, [3, 8, 10, 0]), Some("3"));
+        assert_eq!(g(Kind::DlssFg, [310, 2, 1, 0]), Some("4"));
+        assert_eq!(g(Kind::DlssFg, [310, 5, 3, 0]), Some("4"));
+        assert_eq!(g(Kind::DlssFg, [310, 6, 0, 0]), Some("4.5"));
+        // Ray Reconstruction i Neural Rendering.
+        assert_eq!(g(Kind::DlssRr, [3, 7, 20, 0]), Some("3.5"));
+        assert_eq!(g(Kind::DlssRr, [310, 9, 1, 0]), Some("4"));
+        assert_eq!(g(Kind::DlssNr, [310, 9, 16, 0]), Some("5"));
+        // Wersje spoza tabeli i inne biblioteki - bez generacji.
+        assert_eq!(g(Kind::Dlss, [320, 1, 0, 0]), None);
+        assert_eq!(g(Kind::DlssRr, [2, 0, 0, 0]), None);
+        assert_eq!(g(Kind::Xess, [2, 0, 0, 0]), None);
     }
 
     #[test]
@@ -821,7 +904,7 @@ mod tests {
             lib(Kind::Xess, Some([1, 3, 1, 0])),
         ];
         // Od najnowszej, powtórzona wersja raz.
-        assert_eq!(cell(&libs, Kind::Dlss), "310.1.0, 3.5.0");
+        assert_eq!(cell(&libs, Kind::Dlss), "310.1.0 (4), 3.5.0 (3.5)");
         assert_eq!(cell(&libs, Kind::Xess), "1.3.1");
         assert_eq!(cell(&libs, Kind::Fsr), "");
         // Biblioteka pośrednia nie podaje wersji FSR; przy pliku skalowania

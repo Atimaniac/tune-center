@@ -181,9 +181,10 @@ pub struct Data {
     pub gpu_temp: Option<f32>,
     pub gpu_mem_mb: Option<u32>,
     pub cpu_temp: Option<f32>,
-    /// DLSS używany przez grę: wersja, generowanie klatek, Ray
-    /// Reconstruction (np. "310.4.0", "FG 310.4.0"); pusto - gra go nie używa.
-    pub dlss: Vec<String>,
+    /// DLSS używany przez grę: generacja i wersja pliku - Super Resolution,
+    /// generowanie klatek, Ray Reconstruction, Neural Rendering (np. "4.5" /
+    /// "310.5.0", "FG 4" / "310.4.0"); pusto - gra go nie używa.
+    pub dlss: Vec<Dlss>,
 }
 
 /// Odczyty czujników przekazywane z programu.
@@ -237,7 +238,7 @@ pub fn groups(items: &Items, d: &Data) -> Vec<Group> {
         add("CPU", vec![d.cpu_temp.map(|v| format!("{v:.0} °C")).unwrap_or_else(dash)]);
     }
     if items.dlss {
-        add("DLSS", d.dlss.clone());
+        add("DLSS", d.dlss.iter().map(|v| v.shown.clone()).collect());
     }
     out
 }
@@ -338,7 +339,7 @@ struct Game {
     name: String,
     pids: Vec<u32>,
     /// DLSS używany przez grę (wartości grupy DLSS na nakładce).
-    dlss: Vec<String>,
+    dlss: Vec<Dlss>,
 }
 
 #[derive(Default)]
@@ -365,7 +366,7 @@ pub fn dlss_kind(path: &str) -> Option<upscalers::Kind> {
     use upscalers::Kind;
     let lower = path.to_ascii_lowercase().replace('/', "\\");
     let file = lower.rsplit('\\').next().unwrap_or(&lower);
-    if let Some(kind) = upscalers::kind(file).filter(|k| matches!(k, Kind::Dlss | Kind::DlssFg | Kind::DlssRr)) {
+    if let Some(kind) = upscalers::kind(file).filter(|k| matches!(k, Kind::Dlss | Kind::DlssFg | Kind::DlssRr | Kind::DlssNr)) {
         return Some(kind);
     }
     let rest = &lower[lower.find("\\ngx\\models\\")? + "\\ngx\\models\\".len()..];
@@ -374,40 +375,72 @@ pub fn dlss_kind(path: &str) -> Option<upscalers::Kind> {
         "dlss" => Some(Kind::Dlss),
         "dlssg" => Some(Kind::DlssFg),
         "dlssd" => Some(Kind::DlssRr),
+        "dlssnr" => Some(Kind::DlssNr),
         _ => None,
     }
 }
 
-/// Wartości grupy DLSS z bibliotek wczytanych przez grę: wersja DLSS
-/// (Super Resolution), potem "FG wersja" (generowanie klatek) i "RR wersja"
-/// (Ray Reconstruction); przy kilku plikach jednego rodzaju - najnowszy.
-/// `version` czyta wersję pliku.
-pub fn dlss_values(modules: &[String], version: &dyn Fn(&str) -> Option<[u16; 4]>) -> Vec<String> {
+/// Jedna wartość grupy DLSS: generacja do pokazania na nakładce ("4.5",
+/// "FG 4", "NR 5"; przy wersji spoza tabeli generacji - wersja pliku) i
+/// wersja pliku biblioteki ("310.5.0", bez przedrostka) jako szczegół.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dlss {
+    pub shown: String,
+    pub file: String,
+}
+
+impl Dlss {
+    /// Wartość dla biblioteki rodzaju `kind` z przedrostkiem (`"FG "`) i
+    /// wersją pliku (`None` - plik jej nie podaje).
+    pub fn new(kind: upscalers::Kind, prefix: &str, version: Option<[u16; 4]>) -> Self {
+        let Some(v) = version else {
+            let file = tr("jest", "on").to_owned();
+            return Self { shown: format!("{prefix}{file}"), file };
+        };
+        let file = upscalers::text(v);
+        let shown = match upscalers::generation(kind, v) {
+            Some(g) => format!("{prefix}{g}"),
+            None => format!("{prefix}{file}"),
+        };
+        Self { shown, file }
+    }
+}
+
+/// Wartości DLSS z wersjami plików, np. "4.5 (310.5.0) · FG 4 (310.4.0)"
+/// - dla drugiego ekranu, który ma miejsce na szczegóły.
+pub fn dlss_text(list: &[Dlss]) -> String {
+    list.iter()
+        .map(|v| if v.shown.ends_with(&v.file) { v.shown.clone() } else { format!("{} ({})", v.shown, v.file) })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Wartości grupy DLSS z bibliotek wczytanych przez grę: generacja DLSS
+/// (Super Resolution), potem "FG" (generowanie klatek), "RR" (Ray
+/// Reconstruction) i "NR" (DLSS 5 Neural Rendering); przy kilku plikach
+/// jednego rodzaju - najnowszy. `version` czyta wersję pliku.
+pub fn dlss_values(modules: &[String], version: &dyn Fn(&str) -> Option<[u16; 4]>) -> Vec<Dlss> {
     use upscalers::Kind;
     let mut out = Vec::new();
-    for (kind, prefix) in [(Kind::Dlss, ""), (Kind::DlssFg, "FG "), (Kind::DlssRr, "RR ")] {
+    for (kind, prefix) in [(Kind::Dlss, ""), (Kind::DlssFg, "FG "), (Kind::DlssRr, "RR "), (Kind::DlssNr, "NR ")] {
         let files: Vec<&String> = modules.iter().filter(|m| dlss_kind(m) == Some(kind)).collect();
         if files.is_empty() {
             continue;
         }
-        let text = match files.iter().filter_map(|m| version(m)).max() {
-            Some(v) => upscalers::text(v),
-            None => tr("jest", "on").to_owned(),
-        };
-        out.push(format!("{prefix}{text}"));
+        out.push(Dlss::new(kind, prefix, files.iter().filter_map(|m| version(m)).max()));
     }
     out
 }
 
 /// Najnowsza wersja DLSS Super Resolution w folderze gry - gdy gra nie
 /// pozwala odczytać listy wczytanych bibliotek (anty-cheat).
-fn dlss_in_folder(dir: &std::path::Path) -> Vec<String> {
+fn dlss_in_folder(dir: &std::path::Path) -> Vec<Dlss> {
     upscalers::scan(dir)
         .iter()
         .filter(|l| l.kind == upscalers::Kind::Dlss)
         .filter_map(|l| l.version)
         .max()
-        .map(upscalers::text)
+        .map(|v| Dlss::new(upscalers::Kind::Dlss, "", Some(v)))
         .into_iter()
         .collect()
 }
@@ -419,8 +452,8 @@ fn dlss_now(
     pids: &[u32],
     dir: &std::path::Path,
     versions: &mut std::collections::HashMap<String, Option<[u16; 4]>>,
-    folder: &mut Option<Vec<String>>,
-) -> Vec<String> {
+    folder: &mut Option<Vec<Dlss>>,
+) -> Vec<Dlss> {
     let mut modules = Vec::new();
     let mut readable = false;
     for pid in pids {
@@ -441,8 +474,56 @@ fn dlss_now(
     dlss_values(&modules, &|m| versions.get(m).copied().flatten())
 }
 
+/// Gra spoza bibliotek sklepów, rozpoznana po oknie na pierwszym planie.
+#[derive(Clone, Debug)]
+struct Other {
+    pid: u32,
+    exe: String,
+    dir: std::path::PathBuf,
+    name: String,
+}
+
+/// Nazwa gry spoza bibliotek: tytuł okna, a bez niego nazwa pliku.
+fn other_name(title: &str, exe: &str) -> String {
+    let title = title.trim();
+    if !title.is_empty() {
+        return title.chars().take(60).collect();
+    }
+    std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.to_owned())
+}
+
+/// Gra spoza bibliotek sklepów: zapamiętana (`other`), dopóki jej proces
+/// działa, a bez niej - proces okna na pierwszym planie, jeśli wygląda na
+/// grę (`game_watch::looks_like_game`). Procesy odrzucone są sprawdzane
+/// ponownie po 20 s (`rejected`) - gra wczytuje grafikę chwilę po starcie.
+fn other_game(processes: &[(u32, String)], other: &mut Option<Other>, rejected: &mut std::collections::HashMap<u32, Instant>) -> Option<Other> {
+    if let Some(o) = other.as_ref() {
+        if processes.iter().any(|(pid, exe)| *pid == o.pid && exe.eq_ignore_ascii_case(&o.exe)) {
+            return other.clone();
+        }
+        *other = None;
+    }
+    rejected.retain(|_, at| at.elapsed() < Duration::from_secs(20));
+    let (pid, title, covers) = crate::game_watch::foreground()?;
+    if pid == std::process::id() || rejected.contains_key(&pid) {
+        return None;
+    }
+    let exe = processes.iter().find(|(p, _)| *p == pid).map(|(_, exe)| exe.clone())?;
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let modules = crate::hitch_apps::sys::modules(pid).unwrap_or_default();
+    if !crate::game_watch::looks_like_game(&exe, &modules, covers, &windows) {
+        rejected.insert(pid, Instant::now());
+        return None;
+    }
+    let dir = std::path::Path::new(&exe).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    *other = Some(Other { pid, name: other_name(&title, &exe), exe, dir });
+    other.clone()
+}
+
 /// Wątek szukający działającej gry: co 3 s porównuje procesy z folderami
-/// zainstalowanych gier. Nic nie robi, gdy nakładka jest wyłączona.
+/// zainstalowanych gier, a gdy żadna nie działa - sprawdza, czy okno na
+/// pierwszym planie to gra spoza sklepów. Nic nie robi, gdy nakładka jest
+/// wyłączona.
 fn watch(shared: &Mutex<Shared>) {
     // Lista gier: foldery z końcowym "\" małymi literami; odnawiana co 10
     // minut, żeby świeżo zainstalowana gra też była rozpoznana.
@@ -451,7 +532,10 @@ fn watch(shared: &Mutex<Shared>) {
     // ukrywa listę bibliotek - wersja DLSS z jej folderu.
     let mut seen: Option<String> = None;
     let mut versions = std::collections::HashMap::new();
-    let mut folder: Option<Vec<String>> = None;
+    let mut folder: Option<Vec<Dlss>> = None;
+    // Gra spoza bibliotek sklepów i procesy sprawdzone niedawno bez skutku.
+    let mut other: Option<Other> = None;
+    let mut rejected: std::collections::HashMap<u32, Instant> = std::collections::HashMap::new();
     let mut was_on = false;
     loop {
         // Włączenie nakładki (np. skrótem) zauważane w pół sekundy.
@@ -474,19 +558,36 @@ fn watch(shared: &Mutex<Shared>) {
             games = Some((Instant::now(), list));
         }
         let list = &games.as_ref().unwrap().1;
+        let processes = crate::game_watch::process_list();
         let mut found: Option<(usize, Vec<u32>)> = None;
-        for (pid, path) in crate::game_watch::process_list() {
+        for (pid, path) in &processes {
             let path = path.to_lowercase().replace('/', "\\");
             if let Some(i) = list.iter().position(|(dir, _, _)| path.starts_with(dir.as_str())) {
                 match &mut found {
-                    Some((game, pids)) if *game == i => pids.push(pid),
+                    Some((game, pids)) if *game == i => pids.push(*pid),
                     Some(_) => {}
-                    None => found = Some((i, vec![pid])),
+                    None => found = Some((i, vec![*pid])),
                 }
             }
         }
-        let game = found.map(|(i, pids)| {
-            let (key, dir, name) = &list[i];
+        // Gra spoza bibliotek sklepów (z płyty, mod z własnym plikiem .exe):
+        // rozpoznana po oknie na pierwszym planie i zapamiętana, dopóki działa.
+        let outside = if found.is_some() {
+            other = None;
+            None
+        } else {
+            other_game(&processes, &mut other, &mut rejected)
+        };
+        let found: Option<(String, std::path::PathBuf, String, Vec<u32>)> = match (found, outside) {
+            (Some((i, pids)), _) => {
+                let (key, dir, name) = &list[i];
+                Some((key.clone(), dir.clone(), name.clone(), pids))
+            }
+            (None, Some(o)) => Some((o.exe.to_lowercase(), o.dir.clone(), o.name.clone(), vec![o.pid])),
+            (None, None) => None,
+        };
+        let game = found.map(|(key, dir, name, pids)| {
+            let (key, dir, name) = (&key, &dir, &name);
             if seen.as_ref() != Some(key) {
                 seen = Some(key.clone());
                 versions.clear();
@@ -547,7 +648,7 @@ fn sample() -> Data {
         gpu_temp: Some(64.0),
         gpu_mem_mb: Some(7372),
         cpu_temp: Some(71.0),
-        dlss: vec!["310.4.0".to_owned(), "FG 310.4.0".to_owned()],
+        dlss: vec![Dlss::new(upscalers::Kind::Dlss, "", Some([310, 5, 0, 0])), Dlss::new(upscalers::Kind::DlssFg, "FG ", Some([310, 6, 0, 0]))],
     }
 }
 
@@ -797,8 +898,8 @@ impl Osd {
             ui.checkbox(&mut s.items.gpu_temp, tr("Temperatura GPU", "GPU temperature"));
             ui.checkbox(&mut s.items.cpu_temp, tr("Temperatura CPU", "CPU temperature"));
             ui.checkbox(&mut s.items.dlss, "DLSS").on_hover_text(tr(
-                "Pokazuje się sam, gdy gra używa DLSS - bez żadnego skrótu: wersja z biblioteki, którą gra faktycznie wczytała (także nowszej, podmienionej przez sterownik NVIDIA), a obok FG (generowanie klatek) i RR (Ray Reconstruction), gdy są włączone. Gra wczytuje DLSS po włączeniu go w swoich ustawieniach. Gry z anti-cheatem ukrywają listę bibliotek - wtedy to wersja z pliku w folderze gry.",
-                "Appears by itself when the game uses DLSS - no shortcut needed: the version of the library the game actually loaded (also a newer one swapped in by the NVIDIA driver), plus FG (frame generation) and RR (Ray Reconstruction) when they are on. A game loads DLSS once it is turned on in its settings. Games with anti-cheat hide their library list - then it is the version of the file in the game folder.",
+                "Pokazuje się sam, gdy gra używa DLSS - bez żadnego skrótu: generacja DLSS (np. 4, 4.5) według wersji biblioteki, którą gra faktycznie wczytała (także nowszej, podmienionej przez sterownik NVIDIA), a obok FG (generowanie klatek), RR (Ray Reconstruction) i NR (DLSS 5 Neural Rendering), gdy są włączone. Dokładne wersje plików są na drugim ekranie i w tabeli bibliotek skalowania. Gra wczytuje DLSS po włączeniu go w swoich ustawieniach. Gry z anti-cheatem ukrywają listę bibliotek - wtedy to wersja z pliku w folderze gry.",
+                "Appears by itself when the game uses DLSS - no shortcut needed: the DLSS generation (e.g. 4, 4.5) from the version of the library the game actually loaded (also a newer one swapped in by the NVIDIA driver), plus FG (frame generation), RR (Ray Reconstruction) and NR (DLSS 5 Neural Rendering) when they are on. The exact file versions are on the second screen and in the upscaler library table. A game loads DLSS once it is turned on in its settings. Games with anti-cheat hide their library list - then it is the version of the file in the game folder.",
             ));
         });
 
@@ -1299,9 +1400,19 @@ mod tests {
             }
         };
         let values = dlss_values(&modules, &version);
-        assert_eq!(values[..2], ["310.4.0", "FG 310.2.1"]);
+        // Na nakładce generacja ("DLSS 4", "FG 4"), wersja pliku jako szczegół.
+        let shown: Vec<&str> = values.iter().map(|v| v.shown.as_str()).collect();
+        let files: Vec<&str> = values.iter().map(|v| v.file.as_str()).collect();
+        assert_eq!(shown[..2], ["4", "FG 4"]);
+        assert_eq!(files[..2], ["310.4.0", "310.2.1"]);
         // Bez wersji w pliku: "RR jest" / "RR on" (zależnie od języka).
-        assert!(values.len() == 3 && values[2].starts_with("RR "));
+        assert!(values.len() == 3 && values[2].shown.starts_with("RR "));
+        // DLSS 4.5 i DLSS 5 Neural Rendering; wersja spoza tabeli - numer pliku.
+        let newer = [r"D:\Adanos\nvngx_dlss.dll".to_owned(), r"D:\Adanos\nvngx_dlssnr.dll".to_owned()];
+        let v = dlss_values(&newer, &|m: &str| Some(if m.ends_with("nr.dll") { [310, 9, 16, 0] } else { [310, 5, 0, 0] }));
+        assert_eq!(v, [Dlss { shown: "4.5".into(), file: "310.5.0".into() }, Dlss { shown: "NR 5".into(), file: "310.9.16".into() }]);
+        assert_eq!(Dlss::new(Kind::Dlss, "", Some([320, 1, 0, 0])).shown, "320.1.0");
+        assert_eq!(dlss_kind(r"C:\ProgramData\NVIDIA\NGX\models\dlssnr\versions\1\files\a.bin"), Some(Kind::DlssNr));
         // Gra bez wczytanego DLSS - pusto, więc nakładka nie ma wiersza DLSS.
         assert!(dlss_values(&modules[..1], &version).is_empty());
     }
@@ -1321,6 +1432,13 @@ mod tests {
             let values = dlss_now(&[pid], &g.dir, &mut versions, &mut folder);
             eprintln!("{pid} {path}: modules readable: {}, DLSS {values:?}", folder.is_none());
         }
+        // Gra spoza sklepów w oknie na pierwszym planie.
+        let processes = crate::game_watch::process_list();
+        if let Some(o) = other_game(&processes, &mut None, &mut std::collections::HashMap::new()) {
+            let (mut versions, mut folder) = (std::collections::HashMap::new(), None);
+            let values = dlss_now(&[o.pid], &o.dir, &mut versions, &mut folder);
+            eprintln!("outside stores: {o:?}, DLSS {values:?} = {}", dlss_text(&values));
+        }
     }
 
     fn data() -> Data {
@@ -1332,7 +1450,7 @@ mod tests {
             gpu_temp: Some(64.2),
             gpu_mem_mb: Some(7372),
             cpu_temp: Some(71.0),
-            dlss: vec!["310.4.0".into(), "FG 310.4.0".into()],
+            dlss: vec![Dlss::new(upscalers::Kind::Dlss, "", Some([310, 4, 0, 0])), Dlss::new(upscalers::Kind::DlssFg, "FG ", Some([310, 4, 0, 0]))],
         }
     }
 
@@ -1345,7 +1463,7 @@ mod tests {
         assert_eq!(flat[2].1, "3");
         assert_eq!(flat[3], ("GPU".into(), "97 %|64 °C|7.2 GB".into()));
         assert_eq!(flat[4], ("CPU".into(), "71 °C".into()));
-        assert_eq!(flat[5], ("DLSS".into(), "310.4.0|FG 310.4.0".into()));
+        assert_eq!(flat[5], ("DLSS".into(), "4|FG 4".into()));
     }
 
     #[test]

@@ -114,6 +114,105 @@ pub fn process_paths() -> Vec<String> {
     process_list().into_iter().map(|(_, path)| path).collect()
 }
 
+/// Biblioteki grafiki 3D: gra wczytuje którąś z nich.
+const GRAPHICS: [&str; 6] = ["d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
+
+/// Biblioteki, których zwykłe programy okienkowe (przeglądarki, Electron,
+/// Office) prawie nie wczytują - wystarczą bez okna na cały monitor.
+const GAME_ONLY: [&str; 3] = ["d3d9.dll", "d3d12.dll", "vulkan-1.dll"];
+
+/// Programy, które rysują przez Direct3D albo Vulkan, ale grami nie są
+/// (przeglądarki, komunikatory, odtwarzacze, nagrywanie obrazu, launchery).
+const NOT_GAMES: &[&str] = &[
+    "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "opera_gx.exe", "brave.exe", "vivaldi.exe", "iexplore.exe",
+    "msedgewebview2.exe", "discord.exe", "slack.exe", "teams.exe", "ms-teams.exe", "zoom.exe", "telegram.exe", "whatsapp.exe",
+    "spotify.exe", "vlc.exe", "mpc-hc64.exe", "mpc-be64.exe", "mpv.exe", "potplayermini64.exe", "obs64.exe", "code.exe",
+    "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "galaxyclient.exe", "battle.net.exe", "eadesktop.exe",
+    "nvidia app.exe", "nvcontainer.exe", "photoshop.exe", "blender.exe",
+];
+
+/// Czy proces z pierwszego planu wygląda na grę spoza bibliotek sklepów
+/// (gra z płyty, mod z własnym plikiem .exe - np. Adanos Engine dla
+/// Gothic 3): plik spoza folderu Windows, nie z listy zwykłych programów,
+/// z wczytaną biblioteką grafiki 3D; dla Direct3D 10/11 i OpenGL, których
+/// używa też wiele zwykłych programów, okno musi zakrywać cały monitor albo
+/// proces musi mieć bibliotekę typową dla gier (`is_game_library`).
+/// `modules` - ścieżki bibliotek procesu, `windows` - folder Windows.
+pub fn looks_like_game(exe: &str, modules: &[String], covers_monitor: bool, windows: &str) -> bool {
+    let exe = exe.to_lowercase().replace('/', "\\");
+    let windows = format!("{}\\", windows.to_lowercase().replace('/', "\\").trim_end_matches('\\'));
+    let file = exe.rsplit('\\').next().unwrap_or(&exe);
+    if exe.starts_with(&windows) || NOT_GAMES.contains(&file) || crate::fps::is_system(file) || exe.contains("\\windowsapps\\microsoft.") {
+        return false;
+    }
+    let loaded = |list: &[&str]| {
+        modules.iter().any(|m| {
+            let m = m.to_lowercase().replace('/', "\\");
+            list.contains(&m.rsplit('\\').next().unwrap_or(&m))
+        })
+    };
+    let hint = modules.iter().any(|m| {
+        let m = m.to_lowercase().replace('/', "\\");
+        is_game_library(m.rsplit('\\').next().unwrap_or(&m))
+    });
+    loaded(&GAME_ONLY) || ((covers_monitor || hint) && loaded(&GRAPHICS))
+}
+
+/// Biblioteka, którą wczytują gry, a zwykłe programy prawie nigdy: obsługa
+/// pada (XInput, DirectInput) i skalowanie obrazu (DLSS/NGX, FSR, XeSS).
+/// `file` - nazwa pliku małymi literami.
+fn is_game_library(file: &str) -> bool {
+    matches!(file, "xinput1_3.dll" | "xinput1_4.dll" | "xinput9_1_0.dll" | "dinput8.dll" | "nvngx.dll" | "_nvngx.dll")
+        || file.starts_with("nvngx_dlss")
+        || file.starts_with("libxess")
+        || file.starts_with("amd_fidelityfx")
+        || file.starts_with("ffx_fsr")
+}
+
+/// Okno na pierwszym planie: proces, tytuł i czy zakrywa cały monitor
+/// bez paska tytułu (pełny ekran albo okno bez ramki).
+#[cfg(windows)]
+pub fn foreground() -> Option<(u32, String, bool)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, GWL_STYLE, WS_CAPTION,
+    };
+    // SAFETY: zwykłe zapytania o okno; bufory należą do tej funkcji.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+        let title = String::from_utf16_lossy(&buf[..len.min(buf.len())]).trim().to_owned();
+        let mut rect = RECT::default();
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // Okno z paskiem tytułu (np. zmaksymalizowany program) nie jest
+        // pełnym ekranem - gry na całym monitorze go nie mają.
+        let caption = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+        let covers = !caption
+            && GetWindowRect(hwnd, &mut rect).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+            && rect.left <= info.rcMonitor.left
+            && rect.top <= info.rcMonitor.top
+            && rect.right >= info.rcMonitor.right
+            && rect.bottom >= info.rcMonitor.bottom;
+        Some((pid, title, covers))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground() -> Option<(u32, String, bool)> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn process_list() -> Vec<(u32, String)> {
     Vec::new()
@@ -171,7 +270,49 @@ impl Watcher {
 
 #[cfg(test)]
 mod tests {
-    use super::{find, matches, Rule};
+    use super::{find, looks_like_game, matches, Rule};
+
+    #[test]
+    fn games_outside_store_libraries() {
+        let win = r"C:\Windows";
+        let dx12 = vec![r"C:\Windows\System32\d3d12.dll".to_owned(), r"C:\Windows\System32\dxgi.dll".to_owned()];
+        let dx11 = vec![r"C:\Windows\System32\D3D11.dll".to_owned()];
+        // Adanos Engine (Gothic 3): własny plik .exe w dowolnym folderze, Direct3D 12.
+        assert!(looks_like_game(r"D:\Mody\Adanos\adanos.exe", &dx12, false, win));
+        assert!(looks_like_game(r"D:\Mody\Adanos\adanos.exe", &dx12, true, win));
+        // Direct3D 11 - tylko w oknie na cały monitor (używa go też wiele programów).
+        assert!(!looks_like_game(r"D:\Gry\Stara\game.exe", &dx11, false, win));
+        assert!(looks_like_game(r"D:\Gry\Stara\game.exe", &dx11, true, win));
+        // Direct3D 11 w oknie z ramką: wystarczy pad albo biblioteka DLSS/FSR/XeSS.
+        let dx11_dlss = vec![dx11[0].clone(), r"D:\Mody\Adanos\nvngx_dlss.dll".to_owned()];
+        let dx11_pad = vec![dx11[0].clone(), r"C:\Windows\System32\XINPUT1_4.dll".to_owned()];
+        assert!(looks_like_game(r"D:\Mody\Adanos\adanos.exe", &dx11_dlss, false, win));
+        assert!(looks_like_game(r"D:\Gry\Stara\game.exe", &dx11_pad, false, win));
+        assert!(!looks_like_game(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe", &dx11_pad, false, win));
+        // Bez grafiki 3D, programy Windows, przeglądarki i sam Tune Center - nie.
+        assert!(!looks_like_game(r"D:\Gry\x.exe", &[], true, win));
+        assert!(!looks_like_game(r"C:\Windows\System32\mspaint.exe", &dx12, true, win));
+        assert!(!looks_like_game(r"C:\Program Files\Google\Chrome\Application\chrome.exe", &dx12, true, win));
+        assert!(!looks_like_game(r"C:\Program Files\Tune Center\tunecenter.exe", &dx12, true, win));
+    }
+
+    /// Działające procesy, które OSD uznałoby za grę spoza sklepów (w oknie i
+    /// na całym monitorze) - do sprawdzenia, czy zwykłe programy się nie łapią:
+    /// `cargo test outside_games_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn outside_games_live() {
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        eprintln!("foreground: {:?}", super::foreground());
+        for (pid, exe) in super::process_list() {
+            let Some(modules) = crate::hitch_apps::sys::modules(pid) else { continue };
+            let (windowed, full) = (looks_like_game(&exe, &modules, false, &windows), looks_like_game(&exe, &modules, true, &windows));
+            if windowed || full {
+                eprintln!("{pid} {exe}: windowed {windowed}, full screen {full}");
+            }
+        }
+    }
 
     #[test]
     fn folder_and_exe_rules() {

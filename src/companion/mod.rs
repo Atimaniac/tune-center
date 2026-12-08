@@ -89,7 +89,7 @@ pub fn readings(input: &Input, seen: &mut HashSet<String>) -> Vec<(Metric, Value
     always(
         &mut out,
         Metric::text("game.dlss", "DLSS", fps),
-        d.filter(|d| !d.dlss.is_empty()).map(|d| json!(d.dlss.join(" · "))).unwrap_or(Value::Null),
+        d.filter(|d| !d.dlss.is_empty()).map(|d| json!(crate::osd::dlss_text(&d.dlss))).unwrap_or(Value::Null),
     );
 
     // Karta graficzna (wprost ze sterownika).
@@ -475,11 +475,11 @@ mod tests {
         assert!(first.iter().find(|(m, _)| m.id == "fps.avg").unwrap().1.is_null());
 
         gpu.hotspot_c = Some(80.0);
-        let data = crate::osd::Data { fps: Some(144.0), dlss: vec!["310.4.0".into(), "FG 310.4.0".into()], ..Default::default() };
+        let data = crate::osd::Data { fps: Some(144.0), dlss: vec![crate::osd::Dlss::new(crate::nvcp::upscalers::Kind::Dlss, "", Some([310, 5, 0, 0])), crate::osd::Dlss::new(crate::nvcp::upscalers::Kind::DlssFg, "FG ", Some([310, 4, 0, 0]))], ..Default::default() };
         let second = readings(&input(&gpu, Some(Game { name: "Test", data: &data }), &temps), &mut seen);
         let value = |list: &[(Metric, Value)], id: &str| list.iter().find(|(m, _)| m.id == id).map(|(_, v)| v.clone());
         assert_eq!(value(&second, "fps.avg"), Some(json!(144.0)));
-        assert_eq!(value(&second, "game.dlss"), Some(json!("310.4.0 · FG 310.4.0")));
+        assert_eq!(value(&second, "game.dlss"), Some(json!("4.5 (310.5.0) · FG 4 (310.4.0)")));
         assert_eq!(value(&second, "gpu.hotspot"), Some(json!(80.0)));
 
         // Hotspot znika na chwilę - zostaje w katalogu z wartością null.
