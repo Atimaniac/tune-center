@@ -286,9 +286,11 @@ pub const CO_MIN: i32 = -50;
 pub const CO_MAX: i32 = 30;
 
 pub const PPT_MIN_W: u32 = 15;
-pub const PPT_MAX_W: u32 = 1000;
+/// Zabezpieczenie: najwyższy PPT, jaki program pozwala ustawić.
+pub const PPT_MAX_W: u32 = 400;
 pub const CURRENT_MIN_A: u32 = 10;
-pub const CURRENT_MAX_A: u32 = 1000;
+/// Zabezpieczenie: najwyższy TDC i EDC, jaki program pozwala ustawić.
+pub const CURRENT_MAX_A: u32 = 300;
 pub const TCTL_MIN_C: u32 = 50;
 /// Ryzen 7000 X3D: fabryczny limit to 89 stopni (pamięć na rdzeniach).
 const TCTL_MAX_ZEN4_X3D_C: u32 = 89;
@@ -1156,6 +1158,10 @@ mod tests {
         assert_eq!(cpu.log, [(0x56, 142_000), (0x57, 110_000), (0x58, 170_000)]);
         assert!(set_ppt(&mut cpu, cmds, 5).is_err());
         assert!(set_edc(&mut cpu, cmds, 5000).is_err());
+        // Zabezpieczenie: PPT najwyżej 400 W, TDC i EDC najwyżej 300 A.
+        assert!(set_ppt(&mut cpu, cmds, 401).is_err());
+        assert!(set_tdc(&mut cpu, cmds, 301).is_err());
+        assert!(set_edc(&mut cpu, cmds, 301).is_err());
         assert_eq!(cpu.log.len(), 3);
     }
 

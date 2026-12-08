@@ -300,15 +300,16 @@ impl AmdTab {
 
         let state = amd::read_state(driver, cmds, layout, self.info.physical_cores);
         if let (Ok(limits), false) = (&state.limits, self.limits_loaded) {
-            // Pola startują od bieżących ustawień procesora.
+            // Pola startują od bieżących ustawień procesora, w granicach
+            // zabezpieczeń (płyty z "Motherboard limits" podają np. 1000 W).
             if let Some(v) = limits.ppt_w {
-                self.ppt_w = v.round() as u32;
+                self.ppt_w = (v.round() as u32).clamp(amd::PPT_MIN_W, amd::PPT_MAX_W);
             }
             if let Some(v) = limits.tdc_a {
-                self.tdc_a = v.round() as u32;
+                self.tdc_a = (v.round() as u32).clamp(amd::CURRENT_MIN_A, amd::CURRENT_MAX_A);
             }
             if let Some(v) = limits.edc_a {
-                self.edc_a = v.round() as u32;
+                self.edc_a = (v.round() as u32).clamp(amd::CURRENT_MIN_A, amd::CURRENT_MAX_A);
             }
             if let Some(v) = limits.tctl_c {
                 let max = amd::tctl_max(generation, &self.info.name);
@@ -878,6 +879,23 @@ impl AmdTab {
                 });
             });
             ui.add_space(8.0);
+            let above = limits.is_some_and(|l| {
+                l.ppt_w.is_some_and(|v| v > amd::PPT_MAX_W as f32 + 0.5)
+                    || l.tdc_a.is_some_and(|v| v > amd::CURRENT_MAX_A as f32 + 0.5)
+                    || l.edc_a.is_some_and(|v| v > amd::CURRENT_MAX_A as f32 + 0.5)
+            });
+            if above {
+                ui.label(
+                    RichText::new(crate::trf!(
+                        "Obecne limity są wyższe niż pozwala zabezpieczenie programu (PPT do {} W, TDC i EDC do {} A). Pola pokazują najwyższe dozwolone wartości.",
+                        "The current limits are higher than the program's safety cap allows (PPT up to {} W, TDC and EDC up to {} A). The fields show the highest allowed values.",
+                        amd::PPT_MAX_W,
+                        amd::CURRENT_MAX_A
+                    ))
+                    .color(warn()),
+                );
+                ui.add_space(4.0);
+            }
             let note = match &state.limits {
                 Ok(limits) => crate::trf!("Bieżące limity pochodzą z tabeli procesora (wersja 0x{:06X}). Po każdym ustawieniu program sprawdza, czy tabela pokazuje zadaną wartość. Znak zapytania oznacza odczyt jeszcze niepotwierdzony zapisem.", "Current limits come from the CPU table (version 0x{:06X}). After each change the program checks that the table shows the requested value. A question mark means the readout has not yet been confirmed by a write.",
                     limits.version

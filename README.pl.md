@@ -498,6 +498,13 @@ do `dist\modules\`; przy nowszym wydaniu PawnIO.Modules moduły są pobierane
 ponownie). Pola ustawień są od razu wypełnione wartościami odczytanymi z
 procesora i można je zmieniać bez dodatkowego odblokowania.
 
+**Zabezpieczenia.** Program nigdy nie zapisze więcej niż: Intel PL1 i PL2
+300 W, PL4 500 W (PL4 "wyłączony", czyli bez limitu, też nie jest
+zapisywany), mnożnik turbo 60x; AMD PPT 400 W, TDC i EDC 300 A. Dotyczy to
+strony CPU, profili i stosowania ustawień przy starcie. Gdy BIOS ustawił
+więcej (np. 4095 W albo "Motherboard limits"), pola pokazują najwyższą
+dozwoloną wartość, a ostrzeżenie mówi, że zastosowanie obniży limit.
+
 ### Monitor (jak w Intel XTU)
 
 Na górze zakładki CPU (procesory Intel) są odczyty co sekundę - te same, które

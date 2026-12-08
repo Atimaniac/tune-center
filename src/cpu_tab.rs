@@ -179,13 +179,14 @@ impl IntelTab {
     fn reload(&mut self) {
         let Ok(driver) = &mut self.driver else { return };
         let state = intel::read_state(driver, self.info.hybrid);
+        // Pola edycji w granicach zabezpieczeń, także gdy BIOS ustawił więcej.
         if let Ok(limits) = &state.limits {
-            self.pl1_w = limits.pl1_w;
-            self.pl2_w = limits.pl2_w;
+            self.pl1_w = intel::safe_power(limits.pl1_w);
+            self.pl2_w = intel::safe_power(limits.pl2_w);
             self.tau_s = limits.tau_s;
         }
         if let Ok(pl4) = &state.pl4 {
-            self.pl4_w = pl4.watts;
+            self.pl4_w = intel::safe_pl4(pl4.watts);
         }
         self.offsets_mv = state
             .voltages
@@ -196,10 +197,10 @@ impl IntelTab {
             self.iccmax_a = *amps;
         }
         if let Ok(r) = &state.p_turbo {
-            self.p_ratios = *r;
+            self.p_ratios = intel::safe_ratios(*r);
         }
         if let Some(Ok(r)) = &state.e_turbo {
-            self.e_ratios = *r;
+            self.e_ratios = intel::safe_ratios(*r);
         }
         self.state = Some(state);
     }
@@ -460,7 +461,7 @@ impl IntelTab {
                                 ui.add_enabled(
                                     !pl4.locked,
                                     egui::DragValue::new(&mut self.pl4_w)
-                                        .range(0.0..=intel::PL4_MAX_W)
+                                        .range(intel::POWER_MIN_W..=intel::PL4_MAX_W)
                                         .speed(1.0)
                                         .max_decimals(0)
                                         .suffix(" W"),
@@ -476,13 +477,28 @@ impl IntelTab {
                         if matches!(&state.pl4, Ok(p) if p.locked) {
                             ui.label(RichText::new(crate::i18n::tr("PL4 zablokowany przez BIOS do restartu.", "PL4 locked by the BIOS until restart.")).color(warn()));
                         }
+                        let above = limits.pl1_w > intel::POWER_MAX_W
+                            || limits.pl2_w > intel::POWER_MAX_W
+                            || matches!(&state.pl4, Ok(p) if !p.locked && (p.watts == 0.0 || p.watts > intel::PL4_MAX_W));
+                        if above {
+                            ui.label(
+                                RichText::new(crate::trf!(
+                                    "Obecne limity są wyższe niż pozwala zabezpieczenie programu (PL1 i PL2 do {:.0} W, PL4 do {:.0} W). Pola pokazują najwyższe dozwolone wartości - po zastosowaniu limity zostaną obniżone.",
+                                    "The current limits are higher than the program's safety cap allows (PL1 and PL2 up to {:.0} W, PL4 up to {:.0} W). The fields show the highest allowed values - applying lowers the limits.",
+                                    intel::POWER_MAX_W,
+                                    intel::PL4_MAX_W
+                                ))
+                                .color(warn()),
+                            );
+                        }
                         let can = self.armed && ((!limits.locked && self.limits_changed()) || self.pl4_changed());
                         if theme::primary_button(ui, Some(Icon::Check), crate::i18n::tr("Zastosuj limity mocy", "Apply power limits"), can).clicked() {
                             apply = true;
                         }
                         note(
                             ui,
-                            crate::i18n::tr("Okno czasowe jest zaokrąglane do najbliższej wartości, którą przyjmuje procesor. Jeśli płyta ma własny, niższy limit, obowiązuje niższy z nich. PL4 to moc, której procesor nie przekracza nawet na ułamek sekundy; nie może być niższy niż PL2.", "The time window is rounded to the nearest value the CPU accepts. If the board has its own, lower limit, the lower of the two applies. PL4 is the power the CPU never exceeds, even for a fraction of a second; it cannot be lower than PL2."),
+                            &crate::trf!("Okno czasowe jest zaokrąglane do najbliższej wartości, którą przyjmuje procesor. Jeśli płyta ma własny, niższy limit, obowiązuje niższy z nich. PL4 to moc, której procesor nie przekracza nawet na ułamek sekundy; nie może być niższy niż PL2. Zabezpieczenie: PL1 i PL2 najwyżej {:.0} W, PL4 najwyżej {:.0} W.", "The time window is rounded to the nearest value the CPU accepts. If the board has its own, lower limit, the lower of the two applies. PL4 is the power the CPU never exceeds, even for a fraction of a second; it cannot be lower than PL2. Safety cap: PL1 and PL2 at most {:.0} W, PL4 at most {:.0} W.",
+                                intel::POWER_MAX_W, intel::PL4_MAX_W),
                         );
                     }
                 }
@@ -879,6 +895,20 @@ impl IntelTab {
                 Err(e) => unavailable(ui, tr("Rdzenie E", "E-cores"), e),
             }
         }
+        let above = matches!(&state.p_turbo, Ok(r) if r.iter().any(|v| *v > intel::RATIO_MAX))
+            || matches!(&state.e_turbo, Some(Ok(r)) if r.iter().any(|v| *v > intel::RATIO_MAX));
+        if above {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(crate::trf!(
+                    "Procesor ma mnożnik wyższy niż pozwala zabezpieczenie programu ({}x). Pola pokazują najwyżej {}x - po zastosowaniu mnożnik zostanie obniżony.",
+                    "The CPU has a ratio higher than the program's safety cap allows ({}x). The fields show at most {}x - applying lowers the ratio.",
+                    intel::RATIO_MAX,
+                    intel::RATIO_MAX
+                ))
+                .color(warn()),
+            );
+        }
         ui.add_space(8.0);
         let changed = self.ratios_changed(state);
         ui.horizontal(|ui| {
@@ -1030,23 +1060,24 @@ impl IntelTab {
 
     /// Wpisuje profil do pól edycji bez zapisu do procesora.
     fn load_into_fields(&mut self, profile: &Profile) {
+        // Profile z dawnych wersji mogą mieć wartości ponad zabezpieczenia.
         if let Some(l) = profile.limits {
-            self.pl1_w = l.pl1_w;
-            self.pl2_w = l.pl2_w;
+            self.pl1_w = intel::safe_power(l.pl1_w);
+            self.pl2_w = intel::safe_power(l.pl2_w);
             self.tau_s = l.tau_s;
         }
         if let Some(w) = profile.pl4_w {
-            self.pl4_w = w;
+            self.pl4_w = intel::safe_pl4(w);
         }
         self.load_offsets(profile);
         if let Some(a) = profile.iccmax_a {
             self.iccmax_a = a;
         }
         if let Some(r) = profile.p_ratios {
-            self.p_ratios = r;
+            self.p_ratios = intel::safe_ratios(r);
         }
         if let Some(r) = profile.e_ratios {
-            self.e_ratios = r;
+            self.e_ratios = intel::safe_ratios(r);
         }
     }
 
