@@ -21,6 +21,7 @@ public final class MainActivity extends Activity implements StreamClient.Listene
     private List<Metric> catalog = new ArrayList<Metric>();
     private int state = StreamClient.CONNECTING;
     private boolean gotValues;
+    private boolean askedForComputer;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -45,9 +46,20 @@ public final class MainActivity extends Activity implements StreamClient.Listene
             }
         }
         gotValues = false;
+        state = StreamClient.CONNECTING;
+        view.setState(state);
+        if (prefs.host().isEmpty()) {
+            // Pierwsze uruchomienie: wybór komputera w ustawieniach.
+            rebuild();
+            if (!askedForComputer) {
+                askedForComputer = true;
+                onSettings();
+            }
+            return;
+        }
         rebuild();
         List<String> sel = prefs.selected();
-        client = new StreamClient("127.0.0.1", prefs.port(), sel == null ? new ArrayList<String>() : sel, prefs.hz(), this);
+        client = new StreamClient(prefs.host(), prefs.port(), prefs.key(), sel == null ? new ArrayList<String>() : sel, prefs.hz(), this);
         client.start();
     }
 
@@ -101,17 +113,24 @@ public final class MainActivity extends Activity implements StreamClient.Listene
     }
 
     private void updateHint(boolean noTiles) {
-        if (state != StreamClient.CONNECTED && !gotValues) {
+        String where = prefs.computer().isEmpty() ? prefs.host() : prefs.computer() + " (" + prefs.host() + ")";
+        if (prefs.host().isEmpty()) {
             view.setHint(T.t(
-                    "Brak połączenia z Tune Center (port " + prefs.port() + ").\n"
-                            + "1. Na komputerze: Tune Center > TUNE > OSD > Drugi ekran - włącz \"Udostępniaj odczyty\" i \"Łącz tablety po USB\".\n"
-                            + "2. Na tablecie włącz debugowanie USB i podłącz kabel.\n"
-                            + "3. Zezwól na debugowanie w okienku na tablecie.\n"
+                    "Nie wybrano komputera. Przytrzymaj palec na ekranie, aby otworzyć ustawienia i wyszukać komputer z Tune Center.",
+                    "No computer chosen. Press and hold the screen to open the settings and find the computer with Tune Center."));
+        } else if (state == StreamClient.UNAUTHORIZED) {
+            view.setHint(T.t(
+                    "Tune Center odrzucił kod dostępu. Przytrzymaj palec na ekranie i wpisz kod z Tune Center (TUNE > OSD > Drugi ekran).",
+                    "Tune Center rejected the access code. Press and hold the screen and enter the code from Tune Center (TUNE > OSD > Second screen)."));
+        } else if (state != StreamClient.CONNECTED && !gotValues) {
+            view.setHint(T.t(
+                    "Łączenie z Tune Center: " + where + ", port " + prefs.port() + ".\n"
+                            + "Na komputerze: Tune Center > TUNE > OSD > Drugi ekran - włącz \"Udostępniaj odczyty\" i \"Przez Wi-Fi\" (albo \"Przez kabel USB\"). "
+                            + "Tablet i komputer muszą być w tej samej sieci; zapora Windows musi zezwalać (przycisk w Tune Center).\n"
                             + "Przytrzymaj palec na ekranie, aby otworzyć ustawienia.",
-                    "No connection to Tune Center (port " + prefs.port() + ").\n"
-                            + "1. On the computer: Tune Center > TUNE > OSD > Second screen - turn on \"Share readings\" and \"Connect tablets over USB\".\n"
-                            + "2. On the tablet turn on USB debugging and plug in the cable.\n"
-                            + "3. Allow debugging in the prompt on the tablet.\n"
+                    "Connecting to Tune Center: " + where + ", port " + prefs.port() + ".\n"
+                            + "On the computer: Tune Center > TUNE > OSD > Second screen - turn on \"Share readings\" and \"Over Wi-Fi\" (or \"Over a USB cable\"). "
+                            + "The tablet and the computer must be on the same network; Windows Firewall must allow it (button in Tune Center).\n"
                             + "Press and hold the screen to open the settings."));
         } else if (noTiles) {
             view.setHint(T.t(
@@ -175,7 +194,7 @@ public final class MainActivity extends Activity implements StreamClient.Listene
             public void run() {
                 state = s;
                 view.setState(s);
-                if (s == StreamClient.OFFLINE) {
+                if (s == StreamClient.OFFLINE || s == StreamClient.UNAUTHORIZED) {
                     // Stare wartości znikają - nie udają bieżących.
                     gotValues = false;
                     view.setValues(new HashMap<String, Object>());

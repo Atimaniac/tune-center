@@ -1,12 +1,18 @@
 //! Serwer danych dla drugiego ekranu (tablet, telefon, przeglądarka): mały
-//! serwer HTTP tylko na 127.0.0.1. Udostępnia katalog odczytów, które program
-//! ma w tej chwili, ich wartości i strumień wartości na żywo (Server-Sent
-//! Events). Tablet łączy się z nim po kablu USB przez `adb reverse` - z jego
-//! strony to też jest `localhost`. Serwer tylko podaje odczyty; niczego nie
-//! zmienia w komputerze.
+//! serwer HTTP. Udostępnia katalog odczytów, które program ma w tej chwili,
+//! ich wartości i strumień wartości na żywo (Server-Sent Events). Serwer
+//! tylko podaje odczyty; niczego nie zmienia w komputerze.
+//!
+//! Dostęp: zawsze z tego komputera (127.0.0.1, także tablet po USB przez
+//! `adb reverse`). W trybie sieci lokalnej (Wi-Fi) serwer słucha na
+//! wszystkich adresach, a urządzenia z sieci muszą podać kod dostępu:
+//! parametr `key=` albo nagłówek `X-Tune-Key`. Tablet znajduje komputer
+//! rozgłoszeniem UDP: datagram `TUNECENTER_DISCOVER` na port serwera,
+//! odpowiedź JSON `{"app","name","port","version","api"}`.
 //!
 //! API (wersja 1, wszystko w JSON, UTF-8):
-//! - `GET /api/v1/info` - program, wersja, wersja API, język;
+//! - `GET /api/v1/info` - program, wersja, wersja API, język, nazwa
+//!   komputera i `auth` (czy zapytanie ma dostęp do odczytów); bez kodu;
 //! - `GET /api/v1/metrics` - katalog: `{"metrics":[{id,label,group,unit,kind,decimals}]}`;
 //! - `GET /api/v1/values?ids=a,b` - jedna próbka: `{"t":ms,"v":{"a":1.5,"b":null}}`
 //!   (bez `ids` - wszystkie odczyty);
@@ -19,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -188,11 +194,44 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Dane stałe przekazywane do `/api/v1/info`.
+/// Datagram wyszukiwania serwerów w sieci lokalnej.
+pub const DISCOVER: &[u8] = b"TUNECENTER_DISCOVER";
+
+/// Dane stałe przekazywane do `/api/v1/info` i odpowiedzi na wyszukiwanie.
 #[derive(Clone, Debug)]
 pub struct Info {
     pub version: String,
     pub lang: fn() -> &'static str,
+    /// Nazwa komputera (pokazywana na liście w aplikacji).
+    pub name: String,
+}
+
+/// Kto ma dostęp.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    /// Serwer słucha w sieci lokalnej (nie tylko na 127.0.0.1).
+    pub lan: bool,
+    /// Kod dostępu dla urządzeń z sieci.
+    pub key: String,
+}
+
+/// Nowy kod dostępu: 6 cyfr z losowego ziarna systemu.
+pub fn new_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    format!("{:06}", h.finish() % 1_000_000)
+}
+
+/// Adres tego komputera w sieci lokalnej (ten, przez który idzie ruch na
+/// zewnątrz); nic nie jest wysyłane.
+pub fn lan_address() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
 }
 
 /// Działający serwer; zatrzymuje się przy `drop`.
@@ -202,11 +241,21 @@ pub struct Server {
 }
 
 impl Server {
-    /// Uruchamia serwer na 127.0.0.1:`port`. Błąd - np. port zajęty.
-    pub fn start(port: u16, board: Board, info: Info) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+    /// Uruchamia serwer na `port` (0 - dowolny wolny): tylko na 127.0.0.1
+    /// albo, w trybie sieci lokalnej, na wszystkich adresach, razem z
+    /// odpowiadaniem na wyszukiwanie. Błąd - np. port zajęty.
+    pub fn start(port: u16, board: Board, info: Info, access: Access) -> std::io::Result<Self> {
+        let ip = if access.lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+        let listener = TcpListener::bind(SocketAddr::from((ip, port)))?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
+        if access.lan {
+            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
+            socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+            let (info, flag) = (info.clone(), stop.clone());
+            std::thread::Builder::new().name("companion-discovery".into()).spawn(move || answer_discovery(&socket, port, &info, &flag))?;
+        }
+        let access = Arc::new(access);
         let flag = stop.clone();
         let open = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new().name("companion-server".into()).spawn(move || {
@@ -220,9 +269,9 @@ impl Server {
                     continue;
                 }
                 open.fetch_add(1, Ordering::Relaxed);
-                let (board, info, flag, done) = (board.clone(), info.clone(), flag.clone(), open.clone());
+                let (board, info, flag, done, access) = (board.clone(), info.clone(), flag.clone(), open.clone(), access.clone());
                 let spawned = std::thread::Builder::new().name("companion-conn".into()).spawn(move || {
-                    let _ = handle(conn, port, &board, &info, &flag);
+                    let _ = handle(conn, port, &board, &info, &access, &flag);
                     done.fetch_sub(1, Ordering::Relaxed);
                 });
                 if spawned.is_err() {
@@ -236,6 +285,19 @@ impl Server {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+}
+
+/// Odpowiada na datagramy wyszukiwania, aż serwer się zatrzyma.
+fn answer_discovery(socket: &UdpSocket, port: u16, info: &Info, stop: &AtomicBool) {
+    let reply = json!({ "app": "Tune Center", "name": info.name, "port": port, "version": info.version, "api": API_VERSION }).to_string();
+    let mut buf = [0u8; 64];
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok((n, from)) = socket.recv_from(&mut buf) {
+            if buf[..n].trim_ascii() == DISCOVER {
+                let _ = socket.send_to(reply.as_bytes(), from);
+            }
+        }
     }
 }
 
@@ -254,6 +316,8 @@ struct Request {
     path: String,
     query: HashMap<String, String>,
     host: Option<String>,
+    /// Kod dostępu z nagłówka `X-Tune-Key`.
+    key: Option<String>,
 }
 
 /// Czyta nagłówek zapytania (najwyżej 8 KB).
@@ -265,6 +329,7 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
     let method = parts.next()?.to_owned();
     let target = parts.next()?.to_owned();
     let mut host = None;
+    let mut key = None;
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h).ok()? == 0 {
@@ -277,11 +342,13 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
         if let Some((name, value)) = h.split_once(':') {
             if name.trim().eq_ignore_ascii_case("host") {
                 host = Some(value.trim().to_ascii_lowercase());
+            } else if name.trim().eq_ignore_ascii_case("x-tune-key") {
+                key = Some(value.trim().to_owned());
             }
         }
     }
     let (path, query) = parse_target(&target);
-    Some(Request { method, path, query, host })
+    Some(Request { method, path, query, host, key })
 }
 
 /// Ścieżka i parametry z adresu, np. "/api/v1/stream?ids=a,b&hz=4".
@@ -339,9 +406,26 @@ fn host_ok(host: Option<&str>, port: u16) -> bool {
     }
 }
 
+/// Porównanie kodów w stałym czasie.
+fn same_key(given: &str, key: &str) -> bool {
+    let (a, b) = (given.as_bytes(), key.as_bytes());
+    !b.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Czy zapytanie ma dostęp do odczytów. Z tego komputera - gdy nagłówek
+/// Host jest lokalny (ochrona przed podmianą DNS w przeglądarce); z sieci -
+/// tylko w trybie sieci lokalnej i z właściwym kodem.
+fn allowed(local: bool, host_ok: bool, given: Option<&str>, access: &Access) -> bool {
+    if local && host_ok {
+        return true;
+    }
+    access.lan && given.is_some_and(|g| same_key(g, &access.key))
+}
+
 fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -365,23 +449,38 @@ fn respond_json(stream: &TcpStream, value: &Value) -> std::io::Result<()> {
     respond(stream, 200, "application/json; charset=utf-8", value.to_string().as_bytes())
 }
 
-fn handle(stream: TcpStream, port: u16, board: &Board, info: &Info, stop: &AtomicBool) -> std::io::Result<()> {
+fn handle(stream: TcpStream, port: u16, board: &Board, info: &Info, access: &Access, stop: &AtomicBool) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let _ = stream.set_nodelay(true);
+    let local = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     let Some(req) = read_request(&stream) else { return Ok(()) };
-    if !host_ok(req.host.as_deref(), port) {
+    let host_ok = host_ok(req.host.as_deref(), port);
+    if local && !host_ok && !access.lan {
         return respond(&stream, 403, "text/plain", b"forbidden");
     }
     if req.method != "GET" {
         return respond(&stream, 405, "text/plain", b"method not allowed");
     }
+    let given = req.key.as_deref().or(req.query.get("key").map(String::as_str));
+    let auth = allowed(local, host_ok, given, access);
     match req.path.as_str() {
-        "/" | "/index.html" => respond(&stream, 200, "text/html; charset=utf-8", PAGE.as_bytes()),
-        "/api/v1/info" => respond_json(
-            &stream,
-            &json!({ "app": "Tune Center", "version": info.version, "api": API_VERSION, "lang": (info.lang)() }),
-        ),
+        // Strona i opis serwera są dostępne bez kodu (nie ma w nich odczytów).
+        "/" | "/index.html" => return respond(&stream, 200, "text/html; charset=utf-8", PAGE.as_bytes()),
+        "/api/v1/info" => {
+            return respond_json(
+                &stream,
+                &json!({ "app": "Tune Center", "version": info.version, "api": API_VERSION, "lang": (info.lang)(), "name": info.name, "auth": auth }),
+            )
+        }
+        _ => {}
+    }
+    if !auth {
+        // Zwłoka utrudnia zgadywanie kodu.
+        std::thread::sleep(Duration::from_secs(1));
+        return respond(&stream, 401, "text/plain", b"access code required");
+    }
+    match req.path.as_str() {
         "/api/v1/metrics" => {
             board.touch();
             respond_json(&stream, &board.catalog().1)
@@ -454,7 +553,8 @@ function pick(){var h='',g='';cat.forEach(function(m){if(m.group!=g){g=m.group;h
 h+='<label><input type="checkbox" value="'+m.id+'"'+(chosen().indexOf(m.id)>=0?' checked':'')+'> '+m.label+(m.unit?' ('+m.unit+')':'')+'</label>'});q('pick').innerHTML=h}
 q('b').onclick=function(){var p=q('pick');if(p.style.display=='block'){sel=[].slice.call(p.querySelectorAll('input:checked')).map(function(i){return i.value});
 localStorage.setItem('tc.sel',JSON.stringify(sel));p.style.display='none';draw()}else{pick();p.style.display='block'}};
-function connect(){es=new EventSource('/api/v1/stream?hz=2');
+var key=(location.search.match(/[?&]key=([^&]*)/)||[])[1]||'';
+function connect(){es=new EventSource('/api/v1/stream?hz=2'+(key?'&key='+key:''));
 es.addEventListener('metrics',function(e){cat=JSON.parse(e.data).metrics;draw()});
 es.addEventListener('values',function(e){var d=JSON.parse(e.data);q('st').textContent=new Date(d.t).toLocaleTimeString();
 cat.forEach(function(m){var el=q('v_'+m.id.replace(/\W/g,'_'));if(el)el.textContent=fmt(m,d.v[m.id])})});
@@ -527,6 +627,76 @@ mod tests {
         assert_ne!(b.catalog().0, v1);
     }
 
+    fn info() -> Info {
+        Info { version: "0.0.0".into(), lang: || "pl", name: "PC-TEST".into() }
+    }
+
+    #[test]
+    fn keys_and_access() {
+        let k = new_key();
+        assert_eq!(k.len(), 6);
+        assert!(k.chars().all(|c| c.is_ascii_digit()));
+        assert!(same_key("123456", "123456"));
+        assert!(!same_key("123457", "123456"));
+        assert!(!same_key("12345", "123456"));
+        assert!(!same_key("", ""));
+        let off = Access { lan: false, key: "123456".into() };
+        let on = Access { lan: true, key: "123456".into() };
+        // Z tego komputera bez kodu; z sieci tylko w trybie LAN i z kodem.
+        assert!(allowed(true, true, None, &off));
+        assert!(!allowed(true, false, None, &off));
+        assert!(!allowed(false, true, Some("123456"), &off));
+        assert!(allowed(false, false, Some("123456"), &on));
+        assert!(!allowed(false, false, Some("000000"), &on));
+        assert!(!allowed(false, false, None, &on));
+        // Przeglądarka na tym PC z obcym Host (podmiana DNS) potrzebuje kodu.
+        assert!(!allowed(true, false, None, &on));
+    }
+
+    #[test]
+    fn lan_mode_discovery_and_key() {
+        let board = Board::default();
+        board.publish(vec![(Metric::number("cpu.temp", "Temperatura", "CPU", "°C", 0), json!(70))]);
+        let server = Server::start(0, board, info(), Access { lan: true, key: "424242".into() }).unwrap();
+        let port = server.port();
+
+        // Wyszukiwanie: odpowiedź z nazwą komputera i portem.
+        let udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        udp.send_to(DISCOVER, ("127.0.0.1", port)).unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = udp.recv_from(&mut buf).unwrap();
+        let reply: Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(reply["name"], "PC-TEST");
+        assert_eq!(reply["port"], port);
+        udp.send_to(b"something else", ("127.0.0.1", port)).unwrap();
+        assert!(udp.recv_from(&mut buf).is_err());
+
+        // Z tego komputera nadal bez kodu.
+        let host = format!("127.0.0.1:{port}");
+        assert!(get(port, "/api/v1/values", &host).contains("\"cpu.temp\":70"));
+        // Obcy Host: bez kodu 401, z kodem (parametr albo nagłówek) dostęp.
+        let other = format!("192.168.1.20:{port}");
+        assert!(get(port, "/api/v1/values", &other).starts_with("HTTP/1.1 401"));
+        assert!(get(port, "/api/v1/info", &other).contains("\"auth\":false"));
+        assert!(get(port, "/api/v1/values?key=424242", &other).contains("\"cpu.temp\":70"));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(s, "GET /api/v1/info HTTP/1.1\r\nHost: {other}\r\nX-Tune-Key: 424242\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.contains("\"auth\":true"), "{out}");
+
+        // Prawdziwe połączenie z sieci, gdy komputer ma adres w sieci.
+        if let Some(ip) = lan_address() {
+            let lan = format!("{ip}:{port}");
+            let mut s = TcpStream::connect((ip, port)).unwrap();
+            write!(s, "GET /api/v1/values HTTP/1.1\r\nHost: {lan}\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        }
+    }
+
     fn get(port: u16, path: &str, host: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
@@ -539,7 +709,7 @@ mod tests {
     fn server_end_to_end() {
         let board = Board::default();
         board.publish(vec![(Metric::number("gpu.temp", "Temperatura", "GPU", "°C", 0), json!(64.5))]);
-        let server = Server::start(0, board.clone(), Info { version: "0.0.0".into(), lang: || "pl" }).unwrap();
+        let server = Server::start(0, board.clone(), info(), Access::default()).unwrap();
         let port = server.port();
         let host = format!("127.0.0.1:{port}");
 

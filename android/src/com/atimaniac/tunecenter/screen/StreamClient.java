@@ -16,6 +16,8 @@ final class StreamClient {
     static final int CONNECTING = 0;
     static final int CONNECTED = 1;
     static final int OFFLINE = 2;
+    /** Tune Center odrzucił kod dostępu. */
+    static final int UNAUTHORIZED = 3;
 
     interface Listener {
         void onCatalog(String json);
@@ -31,9 +33,12 @@ final class StreamClient {
     private volatile HttpURLConnection conn;
     private Thread thread;
 
-    /** `ids` puste - wszystkie odczyty. */
-    StreamClient(String host, int port, List<String> ids, int hz, Listener listener) {
+    /** `ids` puste - wszystkie odczyty; `key` pusty - bez kodu (USB). */
+    StreamClient(String host, int port, String key, List<String> ids, int hz, Listener listener) {
         StringBuilder u = new StringBuilder("http://").append(host).append(':').append(port).append("/api/v1/stream?hz=").append(hz);
+        if (!key.isEmpty()) {
+            u.append("&key=").append(key.replaceAll("[^0-9A-Za-z]", ""));
+        }
         if (!ids.isEmpty()) {
             StringBuilder joined = new StringBuilder();
             for (String id : ids) {
@@ -81,15 +86,18 @@ final class StreamClient {
     private void loop() {
         while (running) {
             listener.onState(CONNECTING);
+            boolean refused = false;
             try {
                 read();
+            } catch (Unauthorized e) {
+                refused = true;
             } catch (Exception e) {
-                // Brak serwera, kabel wyjęty, przekroczony czas - ponowna próba.
+                // Brak serwera, Wi-Fi albo kabla, przekroczony czas - ponowna próba.
             }
             if (!running) {
                 break;
             }
-            listener.onState(OFFLINE);
+            listener.onState(refused ? UNAUTHORIZED : OFFLINE);
             try {
                 Thread.sleep(2000);
             } catch (InterruptedException e) {
@@ -108,6 +116,9 @@ final class StreamClient {
         c.setRequestProperty("Accept", "text/event-stream");
         c.setUseCaches(false);
         try {
+            if (c.getResponseCode() == 401) {
+                throw new Unauthorized();
+            }
             if (c.getResponseCode() != 200) {
                 throw new java.io.IOException("HTTP " + c.getResponseCode());
             }
@@ -141,6 +152,8 @@ final class StreamClient {
             conn = null;
         }
     }
+
+    private static final class Unauthorized extends Exception {}
 
     private void dispatch(String event, String data) {
         if ("metrics".equals(event)) {

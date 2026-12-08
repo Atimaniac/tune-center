@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.atimaniac.tunecenter.screen"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="1.1.0">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="23" />
 
-    <!-- Połączenie z Tune Center (127.0.0.1 przez adb reverse). -->
+    <!-- Połączenie z Tune Center: Wi-Fi albo 127.0.0.1 przez adb reverse. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Adres rozgłoszeniowy sieci Wi-Fi do wyszukiwania komputerów. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <application
         android:label="@string/app_name"

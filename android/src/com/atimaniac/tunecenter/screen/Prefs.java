@@ -24,6 +24,33 @@ final class Prefs {
         p = c.getSharedPreferences("tunecenter", Context.MODE_PRIVATE);
     }
 
+    /** Adres komputera z Tune Center; pusto - jeszcze nie wybrano. */
+    String host() {
+        return p.getString("host", "");
+    }
+
+    void setHost(String host) {
+        p.edit().putString("host", host.trim()).apply();
+    }
+
+    /** Kod dostępu z Tune Center (połączenie przez Wi-Fi). */
+    String key() {
+        return p.getString("key", "");
+    }
+
+    void setKey(String key) {
+        p.edit().putString("key", key.trim()).apply();
+    }
+
+    /** Nazwa wybranego komputera (do pokazania). */
+    String computer() {
+        return p.getString("computer", "");
+    }
+
+    void setComputer(String name) {
+        p.edit().putString("computer", name).apply();
+    }
+
     int port() {
         return p.getInt("port", DEFAULT_PORT);
     }

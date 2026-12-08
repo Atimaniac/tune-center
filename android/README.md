@@ -1,22 +1,23 @@
 # Tune Center Screen (Android)
 
-Aplikacja na tablet lub telefon z Androidem 5.0+ (testowana logika na
-Androida 7): pokazuje na pełnym ekranie wybrane odczyty z Tune Center
-(FPS, 1% low, temperatury, moc, zegary, wentylatory). Łączy się z
-komputerem kablem USB przez `adb reverse`, bez Wi-Fi.
+Aplikacja na tablet lub telefon z Androidem 5.0+: pokazuje na pełnym
+ekranie wybrane odczyty z Tune Center (FPS, 1% low, temperatury, moc,
+zegary, wentylatory). Łączy się z komputerem przez **Wi-Fi** (sieć
+lokalna, kod dostępu) albo kablem USB przez `adb reverse`.
 
-## Pierwsze uruchomienie
+## Pierwsze uruchomienie (Wi-Fi)
 
 1. **Tune Center** (komputer): TUNE > OSD > *Drugi ekran* – włącz
-   „Udostępniaj odczyty” i „Łącz tablety po USB (ADB)”. Potrzebny jest
-   `adb.exe` (Android SDK Platform Tools) – folder `platform-tools` obok
-   programu albo w PATH.
-2. **Tablet**: Ustawienia > Informacje o tablecie > 7 razy „Numer
-   kompilacji”, potem Opcje programisty > **Debugowanie USB**.
-3. Podłącz kabel i zezwól na debugowanie w okienku na tablecie
-   („Zawsze zezwalaj z tego komputera”).
-4. Zainstaluj `TuneCenterScreen.apk` (zezwól na instalację z nieznanych
-   źródeł) albo z komputera: `adb install TuneCenterScreen.apk`.
+   „Udostępniaj odczyty” i „Przez Wi-Fi”. Kliknij „Zezwól w zaporze
+   Windows” (program uruchomiony jako administrator). Program pokazuje
+   nazwę i adres komputera oraz 6-cyfrowy **kod dostępu**.
+2. Zainstaluj `TuneCenterScreen.apk` na tablecie (zezwól na instalację
+   z nieznanych źródeł).
+3. Uruchom aplikację: sama szuka komputerów w sieci. Wybierz komputer
+   i wpisz kod. Tablet i komputer muszą być w tej samej sieci.
+
+Przez USB: w Tune Center „Przez kabel USB (ADB)” (potrzebny `adb.exe`
+i debugowanie USB na tablecie), w aplikacji przycisk „Kabel USB”.
 
 **Przytrzymaj palec na ekranie** (albo dotknij ikony w prawym górnym rogu),
 aby otworzyć ustawienia: wybór odczytów, kolejność kafelków, progi kolorów

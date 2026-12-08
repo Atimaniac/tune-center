@@ -45,6 +45,12 @@ public final class SettingsActivity extends Activity {
     private LinearLayout root;
     private List<Metric> catalog = new ArrayList<Metric>();
     private List<String> selected;
+    private EditText hostEdit;
+    private EditText portEdit;
+    private EditText keyEdit;
+    /** Lista znalezionych komputerów. */
+    private LinearLayout found;
+    private boolean searched;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -100,25 +106,78 @@ public final class SettingsActivity extends Activity {
     /** Buduje cały ekran od nowa (po każdej zmianie listy). */
     private void build() {
         root.removeAllViews();
-        heading(T.t("Połączenie", "Connection"));
+        heading(T.t("Komputer z Tune Center", "Computer with Tune Center"));
+        String host = prefs.host();
+        TextView current = label(host.isEmpty()
+                ? T.t("Nie wybrano komputera.", "No computer chosen.")
+                : T.t("Wybrany: ", "Chosen: ") + (prefs.computer().isEmpty() ? host : prefs.computer() + " (" + host + ")"));
+        current.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(current);
+        root.addView(note(T.t(
+                "W Tune Center: TUNE > OSD > Drugi ekran - włącz \"Udostępniaj odczyty\" i \"Przez Wi-Fi\". Tablet i komputer muszą być w tej samej sieci.",
+                "In Tune Center: TUNE > OSD > Second screen - turn on \"Share readings\" and \"Over Wi-Fi\". The tablet and the computer must be on the same network.")));
 
-        LinearLayout row = line();
-        row.addView(label(T.t("Port Tune Center:", "Tune Center port:")));
-        final EditText port = new EditText(this);
-        port.setInputType(InputType.TYPE_CLASS_NUMBER);
-        port.setText(String.valueOf(prefs.port()));
-        port.setMinEms(4);
-        port.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+        LinearLayout buttons = line();
+        Button find = new Button(this);
+        find.setText(T.t("Szukaj komputerów", "Find computers"));
+        find.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onFocusChange(View v, boolean focus) {
-                if (!focus) {
-                    savePort(port);
-                }
+            public void onClick(View v) {
+                saveFields();
+                discover();
             }
         });
-        row.addView(port);
+        buttons.addView(find);
+        Button usb = new Button(this);
+        usb.setText(T.t("Kabel USB", "USB cable"));
+        usb.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // USB: adb reverse przekierowuje 127.0.0.1 na komputer; bez kodu.
+                prefs.setHost("127.0.0.1");
+                prefs.setKey("");
+                prefs.setComputer(T.t("USB", "USB"));
+                build();
+            }
+        });
+        buttons.addView(usb);
+        root.addView(buttons);
+        found = new LinearLayout(this);
+        found.setOrientation(LinearLayout.VERTICAL);
+        root.addView(found);
+
+        LinearLayout row = line();
+        row.addView(label(T.t("Adres:", "Address:")));
+        hostEdit = new EditText(this);
+        hostEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        hostEdit.setHint("192.168.1.20");
+        hostEdit.setText(host);
+        hostEdit.setMinEms(8);
+        row.addView(hostEdit);
+        row.addView(label("  " + T.t("Port:", "Port:")));
+        portEdit = new EditText(this);
+        portEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portEdit.setText(String.valueOf(prefs.port()));
+        portEdit.setMinEms(4);
+        row.addView(portEdit);
         root.addView(row);
 
+        row = line();
+        row.addView(label(T.t("Kod dostępu:", "Access code:")));
+        keyEdit = new EditText(this);
+        keyEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        keyEdit.setHint(T.t("6 cyfr z Tune Center", "6 digits from Tune Center"));
+        keyEdit.setText(prefs.key());
+        keyEdit.setMinEms(6);
+        row.addView(keyEdit);
+        root.addView(row);
+        if (!searched && host.isEmpty()) {
+            // Pierwsze otwarcie: od razu szukamy komputerów.
+            searched = true;
+            discover();
+        }
+
+        heading(T.t("Wyświetlanie", "Display"));
         row = line();
         row.addView(label(T.t("Odświeżanie:", "Refresh:")));
         String[] hzNames = new String[HZ.length];
@@ -168,7 +227,7 @@ public final class SettingsActivity extends Activity {
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                savePort(port);
+                saveFields();
                 fetch();
             }
         });
@@ -310,9 +369,25 @@ public final class SettingsActivity extends Activity {
                 .show();
     }
 
-    private void savePort(EditText port) {
+    @Override
+    protected void onPause() {
+        super.onPause();
+        saveFields();
+    }
+
+    /** Zapisuje adres, port i kod z pól (po wyjściu z ekranu też). */
+    private void saveFields() {
+        if (hostEdit == null) {
+            return;
+        }
+        String host = hostEdit.getText().toString().trim();
+        if (!host.equals(prefs.host())) {
+            prefs.setComputer("");
+        }
+        prefs.setHost(host);
+        prefs.setKey(keyEdit.getText().toString());
         try {
-            int p = Integer.parseInt(port.getText().toString().trim());
+            int p = Integer.parseInt(portEdit.getText().toString().trim());
             if (p >= 1024 && p <= 65535) {
                 prefs.setPort(p);
                 return;
@@ -320,21 +395,144 @@ public final class SettingsActivity extends Activity {
         } catch (NumberFormatException e) {
             // niżej
         }
-        port.setText(String.valueOf(prefs.port()));
+        portEdit.setText(String.valueOf(prefs.port()));
+    }
+
+    /** Adres rozgłoszeniowy bieżącej sieci Wi-Fi (z DHCP); `null` - nieznany. */
+    private java.net.InetAddress wifiBroadcast() {
+        try {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            android.net.DhcpInfo d = wm == null ? null : wm.getDhcpInfo();
+            if (d == null || d.ipAddress == 0) {
+                return null;
+            }
+            // Niektóre urządzenia podają maskę 0 - wtedy zakładamy /24.
+            int mask = d.netmask != 0 ? d.netmask : 0x00FFFFFF;
+            int bc = (d.ipAddress & mask) | ~mask;
+            byte[] b = new byte[4];
+            for (int k = 0; k < 4; k++) {
+                b[k] = (byte) ((bc >> (k * 8)) & 0xFF);
+            }
+            return java.net.InetAddress.getByAddress(b);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Szuka komputerów z Tune Center w sieci i pokazuje je do wyboru. */
+    private void discover() {
+        found.removeAllViews();
+        found.addView(note(T.t("Szukanie komputerów w sieci...", "Looking for computers on the network...")));
+        final int port = prefs.port();
+        final List<java.net.InetAddress> broadcasts = new ArrayList<java.net.InetAddress>();
+        java.net.InetAddress bc = wifiBroadcast();
+        if (bc != null) {
+            broadcasts.add(bc);
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                List<Discovery.Found> list;
+                try {
+                    list = Discovery.find(broadcasts, port, 2500);
+                } catch (Exception e) {
+                    list = new ArrayList<Discovery.Found>();
+                }
+                final List<Discovery.Found> result = list;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        showFound(result);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showFound(List<Discovery.Found> list) {
+        if (found == null) {
+            return;
+        }
+        found.removeAllViews();
+        if (list.isEmpty()) {
+            found.addView(note(T.t(
+                    "Nie znaleziono komputera. Sprawdź, czy w Tune Center włączono \"Przez Wi-Fi\", czy tablet jest w tej samej sieci i czy zapora Windows zezwala (przycisk \"Zezwól w zaporze Windows\" w Tune Center). Adres możesz też wpisać ręcznie - Tune Center go pokazuje.",
+                    "No computer found. Check that \"Over Wi-Fi\" is on in Tune Center, that the tablet is on the same network and that Windows Firewall allows it (the \"Allow in Windows Firewall\" button in Tune Center). You can also type the address - Tune Center shows it.")));
+            return;
+        }
+        for (final Discovery.Found f : list) {
+            Button b = new Button(this);
+            b.setText(f.name + "  (" + f.host + ")");
+            b.setAllCaps(false);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    boolean other = !f.host.equals(prefs.host());
+                    prefs.setHost(f.host);
+                    prefs.setPort(f.port);
+                    prefs.setComputer(f.name);
+                    if (other) {
+                        prefs.setKey("");
+                    }
+                    build();
+                    askKey(f.name);
+                }
+            });
+            found.addView(b);
+        }
+    }
+
+    /** Okienko z kodem dostępu z Tune Center. */
+    private void askKey(String computer) {
+        final EditText code = new EditText(this);
+        code.setInputType(InputType.TYPE_CLASS_NUMBER);
+        code.setHint(T.t("6 cyfr", "6 digits"));
+        code.setText(prefs.key());
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = px(20);
+        box.setPadding(pad, px(8), pad, 0);
+        box.addView(note(T.t(
+                "Kod pokazuje Tune Center: TUNE > OSD > Drugi ekran > Kod dostępu.",
+                "Tune Center shows the code: TUNE > OSD > Second screen > Access code.")));
+        box.addView(code);
+        new AlertDialog.Builder(this)
+                .setTitle(computer)
+                .setView(box)
+                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        prefs.setKey(code.getText().toString());
+                        build();
+                        fetch();
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     /** Pobiera katalog z Tune Center (GET /api/v1/metrics). */
     private void fetch() {
         final int port = prefs.port();
+        final String host = prefs.host();
+        final String key = prefs.key();
+        if (host.isEmpty()) {
+            return;
+        }
         new Thread(new Runnable() {
             @Override
             public void run() {
                 String json = null;
+                int code = 0;
                 try {
-                    HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api/v1/metrics").openConnection();
+                    HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/api/v1/metrics").openConnection();
                     c.setConnectTimeout(3000);
-                    c.setReadTimeout(3000);
+                    c.setReadTimeout(4000);
+                    if (!key.isEmpty()) {
+                        c.setRequestProperty("X-Tune-Key", key);
+                    }
                     try {
+                        code = c.getResponseCode();
                         BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
                         StringBuilder sb = new StringBuilder();
                         String line;
@@ -350,11 +548,14 @@ public final class SettingsActivity extends Activity {
                     json = null;
                 }
                 final String result = json;
+                final boolean refused = code == 401;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         if (result == null) {
-                            Toast.makeText(SettingsActivity.this, T.t("Brak połączenia z Tune Center", "No connection to Tune Center"), Toast.LENGTH_LONG).show();
+                            Toast.makeText(SettingsActivity.this, refused
+                                    ? T.t("Zły kod dostępu", "Wrong access code")
+                                    : T.t("Brak połączenia z Tune Center", "No connection to Tune Center"), Toast.LENGTH_LONG).show();
                             return;
                         }
                         boolean first = catalog.isEmpty();
