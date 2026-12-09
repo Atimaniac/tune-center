@@ -962,7 +962,24 @@ impl ShaderTab {
                         engine::human(e.info.shader_bytes())
                     });
                     let (text, possible) = plan(&e.info);
-                    ui.label(RichText::new(text).color(if possible { accent() } else { muted() }));
+                    if !possible && !e.info.anti_cheat.is_empty() {
+                        // Gra z anty-cheatem, której nie da się skompilować z samych
+                        // plików: bez ingerencji w grę (nic nie jest wstrzykiwane).
+                        ui.label(
+                            RichText::new(crate::trf!(
+                                "Odmowa - anty-cheat: {}",
+                                "Refused - anti-cheat: {}",
+                                e.info.anti_cheat.join(", ")
+                            ))
+                            .color(warn()),
+                        )
+                        .on_hover_text(crate::trf!(
+                            "{text}. Shadery tej gry dałoby się zebrać tylko w trakcie gry, czymś wstrzykniętym do jej procesu - a gra jest chroniona przez anty-cheat. Tune Center tylko czyta pliki gier i niczego do nich nie wstrzykuje, więc tej gry nie kompiluje.",
+                            "{text}. This game's shaders could only be collected during play, by something injected into its process - and the game is protected by anti-cheat. Tune Center only reads game files and injects nothing into them, so it does not compile this game."
+                        ));
+                    } else {
+                        ui.label(RichText::new(text).color(if possible { accent() } else { muted() }));
+                    }
                     // Stan: kompilacja w toku, kolejka albo wynik ostatniej kompilacji.
                     let id = &e.game.id;
                     let (text, color) = if self.tracking.contains_key(id) {

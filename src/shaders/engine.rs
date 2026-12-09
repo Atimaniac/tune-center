@@ -12,6 +12,8 @@ pub enum Engine {
     RedEngine3,
     /// Silnik obsługiwany przez czytnik z `readers` (nazwa do wyświetlenia).
     Known(&'static str),
+    /// Silnik rozpoznany tylko z nazwy - bez czytnika shaderów.
+    Named(&'static str),
     Unknown,
 }
 
@@ -24,6 +26,7 @@ impl Engine {
             Engine::Source2 => "Source 2",
             Engine::RedEngine3 => "REDengine 3",
             Engine::Known(name) => name,
+            Engine::Named(name) => name,
             Engine::Unknown => crate::i18n::tr("nieznany", "unknown"),
         }
     }
@@ -211,6 +214,17 @@ pub fn inspect(dir: &Path) -> Info {
                 info.anti_cheat.push(ac);
             }
         }
+    }
+
+    // Path of Exile 1 i 2: własny silnik Grinding Gear Games (paczki Bundles2
+    // albo Content.ggpk). Shaderów z plików nie da się skompilować (DirectX 12
+    // bez root signature, pamięć potoków gry pusta), a gra ma własny anty-cheat
+    // GGG - Tune Center tylko nazywa silnik i niczego w grze nie zmienia.
+    if let Some(poe2) = path_of_exile(dir, &entries) {
+        info.engine = Engine::Named(crate::i18n::tr("silnik GGG (Path of Exile)", "GGG engine (Path of Exile)"));
+        info.anti_cheat.push(crate::i18n::tr("GGG (własny)", "GGG (own)"));
+        info.api = poe_api(poe2).map(str::to_owned);
+        return info;
     }
 
     // REDengine 3: content\content0\shaderdx12_0.cache.
@@ -564,9 +578,59 @@ pub fn human(bytes: u64) -> String {
     }
 }
 
+/// Path of Exile: paczki gry (`Bundles2` albo `Content.ggpk`) i plik
+/// `PathOfExile*.exe`; `Some(true)` - Path of Exile 2 (po nazwie folderu).
+fn path_of_exile(dir: &Path, entries: &[(PathBuf, bool, u64)]) -> Option<bool> {
+    let packs = dir.join("Bundles2").is_dir() || dir.join("Content.ggpk").is_file();
+    let exe = entries.iter().any(|(p, is_dir, _)| {
+        let n = name_of(p);
+        !is_dir && n.starts_with("pathofexile") && n.ends_with(".exe") && p.parent() == Some(dir)
+    });
+    (packs && exe).then(|| name_of(dir).contains("exile 2"))
+}
+
+/// API z ustawień gry: `Documents\My Games\Path of Exile [2]\<plik>_Config.ini`,
+/// wiersz `renderer_type=DirectX11|DirectX12|Vulkan`.
+fn poe_api(poe2: bool) -> Option<&'static str> {
+    let (folder, file) = if poe2 { ("Path of Exile 2", "poe2_production_Config.ini") } else { ("Path of Exile", "production_Config.ini") };
+    let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    let text = [home.join("Documents"), home.join("OneDrive").join("Documents")]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(d.join("My Games").join(folder).join(file)).ok())?;
+    poe_renderer(&text)
+}
+
+/// Wartość `renderer_type` z ustawień Path of Exile.
+pub fn poe_renderer(config: &str) -> Option<&'static str> {
+    let line = config.lines().map(str::trim).find(|l| l.to_ascii_lowercase().starts_with("renderer_type="))?;
+    match line.split('=').nth(1)?.trim().to_ascii_lowercase().as_str() {
+        "directx11" => Some("DirectX 11"),
+        "directx12" => Some("DirectX 12"),
+        "vulkan" => Some("Vulkan"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_of_exile_engine() {
+        assert_eq!(poe_renderer("[DISPLAY]\r\nrenderer_type=DirectX12\r\n"), Some("DirectX 12"));
+        assert_eq!(poe_renderer("renderer_type=Vulkan"), Some("Vulkan"));
+        assert_eq!(poe_renderer("renderer_type=DirectX11"), Some("DirectX 11"));
+        assert_eq!(poe_renderer("vsync=true"), None);
+        // Folder gry: paczki Bundles2 i PathOfExile*.exe - silnik GGG z anty-cheatem.
+        let dir = std::env::temp_dir().join(format!("tc-poe-{}", std::process::id())).join("Path of Exile 2");
+        std::fs::create_dir_all(dir.join("Bundles2")).unwrap();
+        std::fs::write(dir.join("PathOfExile_x64Steam.exe"), b"x").unwrap();
+        let info = inspect(&dir);
+        assert!(matches!(info.engine, Engine::Named(_)));
+        assert_eq!(info.anti_cheat.len(), 1);
+        assert_eq!(super::super::plan(&info).1, false);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
 
     #[test]
     fn quick_engine_from_folder() {
