@@ -1,0 +1,540 @@
+//! Dodatkowa diagnostyka zacięć z pomiaru FPS (metody opisane w Windows
+//! Performance Toolkit i dokumentacji DXGI):
+//!
+//! - **Czekanie wątków gry na procesor („ready time”)**: zdarzenia jądra
+//!   ReadyThread (wątek gotowy do pracy) i CSwitch (wątek dostał procesor).
+//!   Długie czekanie oznacza, że procesor był zajęty przez inny wątek - z
+//!   CSwitch wiadomo który (poprzedni wątek na tym rdzeniu) - albo rdzeń
+//!   budził się z głębokiego stanu uśpienia (poprzedni wątek to wątek
+//!   bezczynności, z numerem stanu C).
+//! - **Powtórzone i pominięte odświeżenia ekranu**: odstępy między klatkami
+//!   pokazanymi na ekranie w wielokrotnościach okresu odświeżania; gdy gra
+//!   zwykle nadąża za ekranem, klatka trzymana 2+ odświeżenia to pominięte
+//!   odświeżenie (algorytm wykrywania „glitch” z dokumentacji DXGI).
+//! - **DPC/ISR w 100 ms przed zacięciem**: procedury sterowników od 1 ms tuż
+//!   przed długą klatką (zalecenie analizy DPC/ISR w WPA).
+//!
+//! Wszystko to sama obserwacja zdarzeń Windows - nic nie trafia do gry.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Najkrótsze czekanie zapisywane do analizy (ms) - krótsze to zwykła praca systemu.
+pub const WAIT_MS: f32 = 1.0;
+/// Wątek bezczynności (rdzeń nic nie robił).
+pub const IDLE: u32 = 0;
+/// Najkrótsze czekanie wątku na zdarzenie (I/O, inny wątek) zapisywane do analizy (ms).
+pub const BLOCK_MS: f32 = 4.0;
+/// Limit zapisanych zdarzeń jednego rodzaju (pomiar może trwać godzinami).
+const CAP: usize = 500_000;
+
+/// Jedno długie czekanie wątku na procesor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wait {
+    /// Chwila, w której wątek dostał procesor (tiki licznika).
+    pub at: i64,
+    pub ms: f32,
+    pub tid: u32,
+    /// Wątek, który zajmował rdzeń tuż przed nim (0 - rdzeń był bezczynny).
+    pub taker: u32,
+    /// Stan uśpienia rdzenia przed przełączeniem (C0, C1...), gdy był bezczynny.
+    pub cstate: u8,
+    /// Procesy (0 - jeszcze nieustalone).
+    pub pid: u32,
+    pub taker_pid: u32,
+}
+
+/// Wątek czekał na zdarzenie (oddał procesor) i został wybudzony.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Block {
+    /// Chwila wybudzenia (tiki) i czas czekania.
+    pub at: i64,
+    pub ms: f32,
+    pub tid: u32,
+    /// Powód czekania (KWAIT_REASON) z przełączenia kontekstu.
+    pub reason: u8,
+    /// Proces, w którym wykonywał się kod wybudzający (4 i 0 - jądro systemu).
+    pub readier: u32,
+    /// Proces czekającego wątku (0 - jeszcze nieustalony).
+    pub pid: u32,
+}
+
+/// Odcinek pomiaru: najbardziej zajęte wątki procesów.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sample {
+    pub from: i64,
+    pub to: i64,
+    /// Procesy z wątkiem zajmującym co najmniej pół rdzenia: (proces, udział rdzenia).
+    pub busy: Vec<(u32, f32)>,
+}
+
+/// Długie procedury DPC/ISR z rodzajem i rdzeniem (od 1 ms).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dpc {
+    pub end: i64,
+    pub ms: f32,
+    pub routine: u64,
+    /// 0 - DPC wątkowe, 1 - ISR, 2 - DPC, 3 - DPC zegara.
+    pub kind: u8,
+    pub cpu: u16,
+}
+
+/// Zdarzenia harmonogramu i ekranu zebrane w trakcie pomiaru.
+#[derive(Default)]
+pub struct Sched {
+    pub waits: Vec<Wait>,
+    /// Ile wpisów `waits` ma już ustalone procesy.
+    resolved: usize,
+    /// Nazwy procesów (z migawek systemu w trakcie pomiaru).
+    pub names: HashMap<u32, String>,
+    pub dpcs: Vec<Dpc>,
+    /// Czasy pokazania klatek na ekranie, po procesie.
+    shown: HashMap<u32, Vec<i64>>,
+    pub blocks: Vec<Block>,
+    blocks_resolved: usize,
+    pub samples: Vec<Sample>,
+}
+
+impl Sched {
+    pub fn wait(&mut self, w: Wait) {
+        if self.waits.len() < CAP {
+            self.waits.push(w);
+        }
+    }
+
+    pub fn block(&mut self, b: Block) {
+        if self.blocks.len() < CAP {
+            self.blocks.push(b);
+        }
+    }
+
+    pub fn sample(&mut self, s: Sample) {
+        if self.samples.len() < CAP {
+            self.samples.push(s);
+        }
+    }
+
+    pub fn dpc(&mut self, d: Dpc) {
+        if d.ms >= 1.0 && self.dpcs.len() < CAP {
+            self.dpcs.push(d);
+        }
+    }
+
+    /// Klatka procesu `pid` pokazana na ekranie w chwili `at`.
+    pub fn shown(&mut self, pid: u32, at: i64) {
+        let v = self.shown.entry(pid).or_default();
+        if v.len() < CAP {
+            v.push(at);
+        }
+    }
+
+    /// Przypisuje nowe czekania do procesów (`threads`: wątek -> proces) i
+    /// zapamiętuje nazwy procesów.
+    pub fn resolve(&mut self, threads: &HashMap<u32, u32>, names: impl Iterator<Item = (u32, String)>) {
+        for (pid, name) in names {
+            self.names.insert(pid, name);
+        }
+        for w in &mut self.waits[self.resolved..] {
+            w.pid = threads.get(&w.tid).copied().unwrap_or(0);
+            w.taker_pid = if w.taker == IDLE { 0 } else { threads.get(&w.taker).copied().unwrap_or(0) };
+        }
+        self.resolved = self.waits.len();
+        for b in &mut self.blocks[self.blocks_resolved..] {
+            b.pid = threads.get(&b.tid).copied().unwrap_or(0);
+        }
+        self.blocks_resolved = self.blocks.len();
+    }
+
+    fn name(&self, pid: u32) -> String {
+        self.names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}"))
+    }
+}
+
+/// Kto zabrał procesor wątkom gry w oknie `[from, to]` i na jak długo:
+/// najdłuższe czekanie, suma i proces z największym udziałem (`None` - rdzeń
+/// był bezczynny i budził się). Własne wątki gry nie są liczone jako winne.
+pub fn starved(s: &Sched, pid: u32, from: i64, to: i64) -> Option<(f32, f32, Option<String>, u8)> {
+    let mut longest = 0.0f32;
+    let mut total = 0.0f32;
+    let mut by: HashMap<u32, f32> = HashMap::new();
+    let mut deepest = 0u8;
+    for w in s.waits.iter().filter(|w| w.pid == pid && w.at >= from && w.at <= to && w.taker_pid != pid) {
+        longest = longest.max(w.ms);
+        total += w.ms;
+        *by.entry(w.taker_pid).or_default() += w.ms;
+        if w.taker == IDLE {
+            deepest = deepest.max(w.cstate);
+        }
+    }
+    if total <= 0.0 {
+        return None;
+    }
+    let (who, _) = by.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))?;
+    Some((longest, total, (who != 0).then(|| s.name(who)), deepest))
+}
+
+/// Procedury DPC/ISR od 1 ms w ciągu `lookback` tików przed oknem `[from, to]`
+/// i w nim: (najdłuższa w ms, adres jej procedury, suma ms).
+pub fn dpcs_before(s: &Sched, from: i64, to: i64, lookback: i64) -> Option<(f32, u64, f32)> {
+    let near: Vec<&Dpc> = s.dpcs.iter().filter(|d| d.end >= from - lookback && d.end <= to).collect();
+    let longest = near.iter().max_by(|a, b| a.ms.total_cmp(&b.ms))?;
+    Some((longest.ms, longest.routine, near.iter().map(|d| d.ms).sum()))
+}
+
+/// Klatki gry na ekranie w okresach odświeżania.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Refresh {
+    /// Okres odświeżania ekranu (ms).
+    pub period_ms: f32,
+    /// Liczba odstępów między pokazanymi klatkami.
+    pub frames: u32,
+    /// Ile odświeżeń zwykle trwa jedna klatka gry (mediana; 1 - gra nadąża).
+    pub typical: u32,
+    /// Klatki trzymane na ekranie dłużej niż zwykle (powtórzone).
+    pub repeated: u32,
+    /// Odświeżenia ekranu bez nowej klatki ponad zwykły rytm gry.
+    pub missed: u32,
+}
+
+/// Rytm klatek pokazanych na ekranie: `shown` - czasy pokazania (tiki),
+/// `period` - okres odświeżania w tikach. Każdy odstęp to k = zaokrąglona
+/// liczba okresów; zwykły rytm to mediana k, a pominięte odświeżenia to
+/// suma (k - zwykłe) dla odstępów dłuższych od zwykłego.
+pub fn refresh(shown: &[i64], period: f64, period_ms: f32) -> Option<Refresh> {
+    if shown.len() < 30 || period <= 0.0 {
+        return None;
+    }
+    let ks: Vec<u32> = shown
+        .windows(2)
+        .map(|w| (w[1] - w[0]) as f64 / period)
+        .filter(|k| *k > 0.25 && *k < 120.0)
+        .map(|k| k.round().max(1.0) as u32)
+        .collect();
+    if ks.len() < 30 {
+        return None;
+    }
+    let mut sorted = ks.clone();
+    sorted.sort_unstable();
+    let typical = sorted[sorted.len() / 2];
+    let (mut repeated, mut missed) = (0u32, 0u32);
+    for k in ks.iter().filter(|k| **k > typical) {
+        repeated += 1;
+        missed += k - typical;
+    }
+    Some(Refresh { period_ms, frames: ks.len() as u32, typical, repeated, missed })
+}
+
+/// Podsumowanie diagnostyki pomiaru (zapisywane w historii).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// Czekanie wątków gry na procesor: łącznie (ms), najdłuższe (ms).
+    pub wait_total_ms: f32,
+    pub wait_longest_ms: f32,
+    /// Procesy, które najdłużej zajmowały procesor gotowym wątkom gry
+    /// (nazwa, ms); "" - rdzeń budził się z uśpienia.
+    pub takers: Vec<(String, f32)>,
+    /// Najgłębszy stan uśpienia rdzenia, z którego budził się wątek gry.
+    pub deepest_cstate: u8,
+    /// Zacięcia z DPC/ISR od 1 ms w 100 ms przed nimi, najdłuższa (ms) i sterownik.
+    pub dpc_hitches: u32,
+    pub dpc_longest_ms: f32,
+    pub dpc_driver: String,
+    pub refresh: Option<Refresh>,
+    /// Najdłuższe czekanie wątku gry na zdarzenie w zacięciach: ms, powód
+    /// (KWAIT_REASON) i kto wybudził ("" - jądro systemu, "*" - sama gra).
+    #[serde(default)]
+    pub block_ms: f32,
+    #[serde(default)]
+    pub block_reason: u8,
+    #[serde(default)]
+    pub block_by: String,
+    /// Najbardziej zajęty wątek gry: szczyt (udział rdzenia) i udział odcinków
+    /// pomiaru z wątkiem zajętym w co najmniej 90 % (gra ograniczona jednym wątkiem).
+    #[serde(default)]
+    pub thread_peak: f32,
+    #[serde(default)]
+    pub thread_bound_pct: f32,
+}
+
+/// Podsumowanie całego pomiaru gry `pid`; `hitches` - (koniec, ms) długich
+/// klatek, `ticks_per_ms` - przelicznik, `period` - okres odświeżania (tiki),
+/// `driver` - nazwa sterownika z adresu procedury.
+pub fn report(s: &Sched, pid: u32, hitches: &[(i64, f32)], ticks_per_ms: f64, period: f64, period_ms: f32, driver: &dyn Fn(u64) -> String) -> Report {
+    let mut r = Report::default();
+    let mut takers: HashMap<u32, f32> = HashMap::new();
+    for w in s.waits.iter().filter(|w| w.pid == pid && w.taker_pid != pid) {
+        r.wait_total_ms += w.ms;
+        r.wait_longest_ms = r.wait_longest_ms.max(w.ms);
+        *takers.entry(w.taker_pid).or_default() += w.ms;
+        if w.taker == IDLE {
+            r.deepest_cstate = r.deepest_cstate.max(w.cstate);
+        }
+    }
+    let mut list: Vec<(String, f32)> = takers.into_iter().map(|(p, ms)| (if p == 0 { String::new() } else { s.name(p) }, ms)).collect();
+    list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    list.truncate(5);
+    r.takers = list;
+    let lookback = (100.0 * ticks_per_ms) as i64;
+    let mut longest_routine = 0u64;
+    for (end, ms) in hitches {
+        let from = end - ((*ms as f64 + 2.0) * ticks_per_ms) as i64;
+        if let Some((longest, routine, _)) = dpcs_before(s, from, *end, lookback) {
+            r.dpc_hitches += 1;
+            if longest > r.dpc_longest_ms {
+                r.dpc_longest_ms = longest;
+                longest_routine = routine;
+            }
+        }
+    }
+    if r.dpc_hitches > 0 {
+        r.dpc_driver = driver(longest_routine);
+    }
+    r.refresh = s.shown.get(&pid).and_then(|v| refresh(v, period, period_ms));
+    // Na co czekały wątki gry w oknach zacięć (bez zwykłego uśpienia).
+    let window = |end: i64, ms: f32| (end - ((ms as f64 + 2.0) * ticks_per_ms) as i64, end);
+    let mut best: Option<&Block> = None;
+    for (end, ms) in hitches {
+        let (from, to) = window(*end, *ms);
+        for b in s.blocks.iter().filter(|b| b.pid == pid && b.at >= from && b.at <= to && b.reason != SLEEP) {
+            if best.is_none_or(|x| b.ms > x.ms) {
+                best = Some(b);
+            }
+        }
+    }
+    if let Some(b) = best {
+        r.block_ms = b.ms;
+        r.block_reason = b.reason;
+        r.block_by = if b.readier == pid { "*".into() } else if b.readier <= 4 { String::new() } else { s.name(b.readier) };
+    }
+    // Wątek gry zajmujący cały rdzeń.
+    let loads: Vec<f32> = s.samples.iter().filter_map(|x| x.busy.iter().find(|(p, _)| *p == pid).map(|(_, l)| *l)).collect();
+    if !s.samples.is_empty() {
+        r.thread_peak = loads.iter().copied().fold(0.0, f32::max);
+        r.thread_bound_pct = loads.iter().filter(|l| **l >= 0.9).count() as f32 * 100.0 / s.samples.len() as f32;
+    }
+    r
+}
+
+/// Powód czekania „uśpienie” (DelayExecution, np. ogranicznik klatek) - zwykły, pomijany.
+pub const SLEEP: u8 = 4;
+
+/// Powód czekania wątku po ludzku (KWAIT_REASON).
+pub fn reason_text(reason: u8) -> &'static str {
+    use crate::i18n::tr;
+    match reason {
+        2 | 9 => tr("doczytywanie pamięci z dysku", "paging memory in from disk"),
+        3 | 10 => tr("przydział pamięci jądra", "kernel memory allocation"),
+        4 | 11 => tr("uśpienie (Sleep)", "sleep"),
+        6 | 13 => tr("obiekt synchronizacji (zdarzenie, inny wątek, karta graficzna)", "a synchronization object (event, another thread, the GPU)"),
+        15 => tr("kolejka zadań (wejście/wyjście, pula wątków)", "a work queue (I/O, thread pool)"),
+        5 | 12 => tr("wstrzymanie wątku", "thread suspension"),
+        _ => tr("inne zdarzenie systemowe", "another system event"),
+    }
+}
+
+/// Okres odświeżania głównego ekranu w ms (`None` - brak odczytu).
+#[cfg(windows)]
+pub fn refresh_period_ms() -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: odczyt bieżącego trybu głównego ekranu do własnej struktury.
+    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
+    (ok && mode.dmDisplayFrequency > 1).then(|| 1000.0 / mode.dmDisplayFrequency as f32)
+}
+
+#[cfg(not(windows))]
+pub fn refresh_period_ms() -> Option<f32> {
+    None
+}
+
+/// Opis do jednego wiersza pod wynikami pomiaru; puste - nic do pokazania.
+pub fn line(r: &Report) -> String {
+    let mut parts = Vec::new();
+    if r.wait_longest_ms >= 2.0 {
+        let who = r.takers.first().map(|(n, _)| if n.is_empty() { crate::i18n::tr("wybudzanie rdzenia", "core wake-up").to_owned() } else { n.clone() });
+        parts.push(crate::trf!(
+            "czekanie gry na procesor: najdłużej {:.1} ms{}",
+            "game waiting for the CPU: longest {:.1} ms{}",
+            r.wait_longest_ms,
+            who.map(|w| crate::trf!(" (najczęściej: {w})", " (mostly: {w})")).unwrap_or_default()
+        ));
+    }
+    if let Some(f) = r.refresh.filter(|f| f.missed > 0) {
+        parts.push(crate::trf!("pominięte odświeżenia ekranu: {}", "missed display refreshes: {}", f.missed));
+    }
+    if r.block_ms >= 8.0 {
+        parts.push(crate::trf!("w zacięciach gra czekała {:.0} ms na: {}", "in hitches the game waited {:.0} ms for: {}", r.block_ms, reason_text(r.block_reason)));
+    }
+    if r.thread_bound_pct >= 20.0 {
+        parts.push(crate::trf!("gra ograniczona jednym wątkiem ({:.0}% czasu)", "game limited by one thread ({:.0}% of the time)", r.thread_bound_pct));
+    }
+    if r.dpc_hitches > 0 {
+        parts.push(crate::trf!(
+            "DPC/ISR przed zacięciami: {} (najdłuższa {:.1} ms, {})",
+            "DPC/ISR before hitches: {} (longest {:.1} ms, {})",
+            r.dpc_hitches,
+            r.dpc_longest_ms,
+            r.dpc_driver
+        ));
+    }
+    parts.join("  ·  ")
+}
+
+/// Wyjaśnienie do podpowiedzi.
+pub fn hint(r: &Report) -> String {
+    use crate::i18n::tr;
+    let mut lines = Vec::new();
+    lines.push(crate::trf!(
+        "Czekanie wątków gry na procesor (gotowe do pracy, a rdzeń zajęty): łącznie {:.0} ms, najdłużej {:.1} ms.",
+        "Game threads waiting for the CPU (ready to run while the core was busy): {:.0} ms in total, longest {:.1} ms.",
+        r.wait_total_ms,
+        r.wait_longest_ms
+    ));
+    for (name, ms) in &r.takers {
+        if name.is_empty() {
+            lines.push(crate::trf!(
+                "  rdzeń budził się z uśpienia (najgłębiej C{}): {:.0} ms",
+                "  the core was waking from sleep (deepest C{}): {:.0} ms",
+                r.deepest_cstate,
+                ms
+            ));
+        } else {
+            lines.push(format!("  {name}: {ms:.0} ms"));
+        }
+    }
+    if let Some(f) = r.refresh {
+        lines.push(if f.typical <= 1 {
+            crate::trf!(
+                "Ekran ({:.1} ms na odświeżenie): gra zwykle nadąża; klatki trzymane dłużej: {}, pominięte odświeżenia: {} z {} klatek.",
+                "Display ({:.1} ms per refresh): the game usually keeps up; frames held longer: {}, missed refreshes: {} of {} frames.",
+                f.period_ms,
+                f.repeated,
+                f.missed,
+                f.frames
+            )
+        } else {
+            crate::trf!(
+                "Ekran ({:.1} ms na odświeżenie): gra zwykle pokazuje nową klatkę co {} odświeżenia; klatki trzymane dłużej: {}, pominięte odświeżenia ponad ten rytm: {}.",
+                "Display ({:.1} ms per refresh): the game usually shows a new frame every {} refreshes; frames held longer: {}, refreshes missed beyond that rhythm: {}.",
+                f.period_ms,
+                f.typical,
+                f.repeated,
+                f.missed
+            )
+        });
+    }
+    if r.dpc_hitches > 0 {
+        lines.push(crate::trf!(
+            "Zacięcia, przed którymi (do 100 ms) sterownik pracował w DPC/ISR co najmniej 1 ms: {}; najdłużej {:.1} ms - {}.",
+            "Hitches preceded (within 100 ms) by a driver running a DPC/ISR for 1 ms or more: {}; longest {:.1} ms - {}.",
+            r.dpc_hitches,
+            r.dpc_longest_ms,
+            r.dpc_driver
+        ));
+    }
+    if r.block_ms > 0.0 {
+        let by = match r.block_by.as_str() {
+            "" => tr("jądro systemu (zakończone wejście/wyjście, zegar, sterownik)", "the system kernel (completed I/O, a timer, a driver)").to_owned(),
+            "*" => tr("inny wątek gry", "another game thread").to_owned(),
+            name => name.to_owned(),
+        };
+        lines.push(crate::trf!(
+            "Najdłuższe czekanie wątku gry na zdarzenie w trakcie zacięć: {:.1} ms - powód: {}; wybudził: {by}.",
+            "The longest game thread wait for an event during hitches: {:.1} ms - reason: {}; woken by: {by}.",
+            r.block_ms,
+            reason_text(r.block_reason)
+        ));
+    }
+    if r.thread_peak > 0.0 {
+        lines.push(crate::trf!(
+            "Najbardziej zajęty wątek gry: do {:.0}% rdzenia; w {:.0}% pomiaru co najmniej 90 % - wtedy gra czeka na jeden rdzeń i więcej rdzeni nie pomoże, pomaga szybszy rdzeń (taktowanie, pamięć podręczna).",
+            "The busiest game thread: up to {:.0}% of a core; at least 90% for {:.0}% of the run - then the game waits for one core and more cores will not help, a faster core does (clock, cache).",
+            r.thread_peak * 100.0,
+            r.thread_bound_pct
+        ));
+    }
+    lines.push(
+        tr(
+            "Dane z Windows (przełączenia wątków, klatki na ekranie, DPC) - metody z Windows Performance Toolkit. Nic nie jest dodawane do gry. Przy G-SYNC/FreeSync odstępy klatek nie są wielokrotnościami odświeżania, więc „pominięte odświeżenia” liczą się tylko przy stałym odświeżaniu.",
+            "Data from Windows (thread switches, frames on screen, DPCs) - methods from the Windows Performance Toolkit. Nothing is added to the game. With G-SYNC/FreeSync frame gaps are not multiples of the refresh, so \"missed refreshes\" count only with a fixed refresh rate.",
+        )
+        .to_owned(),
+    );
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_and_takers() {
+        let mut s = Sched::default();
+        // Gra (pid 10, wątki 1-2), inny program (pid 20, wątek 5), bezczynność.
+        s.wait(Wait { at: 100, ms: 6.0, tid: 1, taker: 5, cstate: 0, pid: 0, taker_pid: 0 });
+        s.wait(Wait { at: 110, ms: 2.0, tid: 2, taker: IDLE, cstate: 3, pid: 0, taker_pid: 0 });
+        s.wait(Wait { at: 120, ms: 9.0, tid: 1, taker: 2, cstate: 0, pid: 0, taker_pid: 0 });
+        let threads: HashMap<u32, u32> = [(1, 10), (2, 10), (5, 20)].into();
+        s.resolve(&threads, [(20, "obs64.exe".to_owned())].into_iter());
+        // Czekanie na własny wątek gry się nie liczy.
+        let (longest, total, who, deepest) = starved(&s, 10, 0, 200).unwrap();
+        assert_eq!((longest, total, who.as_deref(), deepest), (6.0, 8.0, Some("obs64.exe"), 3));
+        let r = report(&s, 10, &[], 1.0, 0.0, 0.0, &|_| String::new());
+        assert_eq!(r.takers[0], ("obs64.exe".to_owned(), 6.0));
+        assert_eq!(r.takers[1], (String::new(), 2.0));
+        assert!(starved(&s, 10, 130, 200).is_none());
+    }
+
+    #[test]
+    fn blocks_clock_and_threads() {
+        let mut s = Sched::default();
+        // Gra (pid 10, wątek 1): zacięcie 50 ms kończące się w 1000 (1 tik = 1 ms).
+        s.block(Block { at: 990, ms: 30.0, tid: 1, reason: 13, readier: 4, pid: 0 });
+        s.block(Block { at: 995, ms: 40.0, tid: 1, reason: SLEEP, readier: 10, pid: 0 });
+        s.block(Block { at: 100, ms: 90.0, tid: 1, reason: 13, readier: 4, pid: 0 });
+        s.resolve(&[(1, 10)].into(), std::iter::empty());
+        s.sample(Sample { from: 900, to: 1000, busy: vec![(10, 0.97)] });
+        s.sample(Sample { from: 0, to: 500, busy: vec![(10, 0.6)] });
+        let r = report(&s, 10, &[(1000, 50.0)], 1.0, 0.0, 0.0, &|_| String::new());
+        // Uśpienie się nie liczy; czekanie poza zacięciem też nie.
+        assert_eq!((r.block_ms, r.block_reason, r.block_by.as_str()), (30.0, 13, ""));
+        assert_eq!((r.thread_peak, r.thread_bound_pct), (0.97, 50.0));
+        assert!(line(&r).contains("50"));
+    }
+
+    #[test]
+    fn missed_refreshes() {
+        // 144 Hz (okres 1000 tików): 50 klatek co okres, dwie trzymane 2 i 3 okresy.
+        let mut t = Vec::new();
+        let mut at = 0i64;
+        for i in 0..52 {
+            at += match i {
+                10 => 2000,
+                30 => 3000,
+                _ => 1000,
+            };
+            t.push(at);
+        }
+        let r = refresh(&t, 1000.0, 6.94).unwrap();
+        assert_eq!((r.typical, r.repeated, r.missed), (1, 2, 3));
+        // Gra w 72 FPS na 144 Hz: zwykły rytm 2, bez pominięć.
+        let half: Vec<i64> = (1..60).map(|i| i * 2000).collect();
+        let r = refresh(&half, 1000.0, 6.94).unwrap();
+        assert_eq!((r.typical, r.missed), (2, 0));
+        assert!(refresh(&t[..10], 1000.0, 6.94).is_none());
+    }
+
+    #[test]
+    fn dpcs_in_lookback() {
+        let mut s = Sched::default();
+        s.dpc(Dpc { end: 850, ms: 1.5, routine: 0xA, kind: 2, cpu: 0 });
+        s.dpc(Dpc { end: 960, ms: 3.0, routine: 0xB, kind: 1, cpu: 2 });
+        s.dpc(Dpc { end: 100, ms: 9.0, routine: 0xC, kind: 2, cpu: 0 });
+        s.dpc(Dpc { end: 950, ms: 0.5, routine: 0xD, kind: 2, cpu: 0 });
+        // Okno 900-1000, 100 tików wstecz: 850 i 960 (0.5 ms nie jest zapisywane).
+        assert_eq!(dpcs_before(&s, 900, 1000, 100), Some((3.0, 0xB, 4.5)));
+        assert_eq!(dpcs_before(&s, 900, 1000, 10), Some((3.0, 0xB, 3.0)));
+        assert!(dpcs_before(&s, 500, 600, 100).is_none());
+    }
+}

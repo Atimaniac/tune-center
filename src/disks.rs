@@ -95,6 +95,77 @@ pub fn parse_name(buf: &[u8]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Stan zasilania dysku NVMe z jego opisu (Identify Controller).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerState {
+    /// Największy pobór (W).
+    pub max_w: f32,
+    /// Stan bez pracy (dysk nie wykonuje w nim poleceń).
+    pub idle: bool,
+    /// Czas wejścia i wyjścia ze stanu (µs).
+    pub entry_us: u32,
+    pub exit_us: u32,
+}
+
+/// Zasilanie dysku NVMe: stany z opisu, bieżący stan i autonomiczne
+/// przejścia (APST).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NvmePower {
+    pub name: String,
+    pub states: Vec<PowerState>,
+    pub current: Option<u8>,
+    pub apst_supported: bool,
+    pub apst_enabled: Option<bool>,
+}
+
+/// Stany zasilania z 4096 B odpowiedzi Identify Controller: NPSS (bajt 263,
+/// liczba stanów - 1), APSTA (bajt 265, bit 0), opisy stanów od bajtu 2048 po
+/// 32 B: MP (u16, setne W; bit MXPS bajtu 3 - dziesięciotysięczne), NOPS
+/// (bit 1 bajtu 3), ENLAT (u32 od 4) i EXLAT (u32 od 8) w µs.
+pub fn parse_identify(data: &[u8]) -> Option<(Vec<PowerState>, bool)> {
+    if data.len() < 2048 + 32 {
+        return None;
+    }
+    let count = data[263] as usize + 1;
+    let apst = data[265] & 1 != 0;
+    let mut states = Vec::new();
+    for i in 0..count.min(32) {
+        let at = 2048 + i * 32;
+        let Some(d) = data.get(at..at + 32) else { break };
+        let mp = u16_at(d, 0)? as f32;
+        let flags = d[3];
+        let max_w = if flags & 1 != 0 { mp / 10_000.0 } else { mp / 100.0 };
+        states.push(PowerState { max_w, idle: flags & 2 != 0, entry_us: u32_at(d, 4)?, exit_us: u32_at(d, 8)? });
+    }
+    Some((states, apst))
+}
+
+/// Opis zasilania dysku do jednego wiersza.
+pub fn nvme_text(p: &NvmePower) -> String {
+    let current = p.current.map(|c| format!("PS{c}")).unwrap_or_else(|| "?".into());
+    let deepest = p.states.iter().enumerate().filter(|(_, s)| s.idle).max_by_key(|(_, s)| s.exit_us);
+    let deep = match deepest {
+        Some((i, s)) => crate::trf!(
+            "najgłębszy stan PS{i}: wyjście do {:.1} ms",
+            "deepest state PS{i}: exit up to {:.1} ms",
+            s.exit_us as f32 / 1000.0
+        ),
+        None => crate::i18n::tr("bez stanów uśpienia", "no sleep states").to_owned(),
+    };
+    let apst = match (p.apst_supported, p.apst_enabled) {
+        (false, _) => String::new(),
+        (true, Some(true)) => crate::i18n::tr(", APST włączone", ", APST on").to_owned(),
+        (true, Some(false)) => crate::i18n::tr(", APST wyłączone (zarządza Windows)", ", APST off (managed by Windows)").to_owned(),
+        (true, None) => String::new(),
+    };
+    crate::trf!("{}: teraz {current}, {deep}{apst}", "{}: now {current}, {deep}{apst}", p.name)
+}
+
+/// Zasilanie dysków NVMe (tylko odczyt, przez sterownik Windows).
+pub fn nvme_power() -> Vec<NvmePower> {
+    imp::nvme_power()
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{parse_name, parse_temperature, Disk};
@@ -170,6 +241,70 @@ mod imp {
         Some(buf)
     }
 
+    /// Zapytanie NVMe przez sterownik (STORAGE_PROTOCOL_SPECIFIC_DATA):
+    /// `property` 49 - kontroler, 50 - urządzenie; `data_type` 1 - Identify,
+    /// 3 - funkcja (Get Features); `value` - CNS albo numer funkcji; `len` -
+    /// rozmiar danych zwrotnych. Zwraca (dane, wartość zwrotna polecenia).
+    fn nvme(handle: isize, property: u32, data_type: u32, value: u32, len: u32) -> Option<(Vec<u8>, u32)> {
+        const SPECIFIC: usize = 40;
+        let mut buf = vec![0u8; 8 + SPECIFIC + len as usize];
+        let put = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut buf, 0, property);
+        put(&mut buf, 4, 0);
+        put(&mut buf, 8, 3); // ProtocolTypeNvme
+        put(&mut buf, 12, data_type);
+        put(&mut buf, 16, value);
+        put(&mut buf, 20, 0);
+        put(&mut buf, 24, if len > 0 { SPECIFIC as u32 } else { 0 });
+        put(&mut buf, 28, len);
+        let mut returned = 0u32;
+        // SAFETY: jeden bufor wejścia i wyjścia o podanym rozmiarze, żyje przez wywołanie.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                buf.as_ptr().cast(),
+                buf.len() as u32,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // STORAGE_PROTOCOL_DATA_DESCRIPTOR: Version, Size, potem dane protokołu
+        // (FixedProtocolReturnData od 24), dane od przesunięcia z nagłówka.
+        let fixed = u32::from_le_bytes(buf[8 + 24..8 + 28].try_into().ok()?);
+        let offset = u32::from_le_bytes(buf[8 + 16..8 + 20].try_into().ok()?) as usize;
+        let data = buf.get(8 + offset..8 + offset + len as usize).map(|d| d.to_vec()).unwrap_or_default();
+        Some((data, fixed))
+    }
+
+    pub fn nvme_power() -> Vec<super::NvmePower> {
+        let mut out = Vec::new();
+        for n in 0..MAX_DRIVES {
+            let path: Vec<u16> = format!(r"\\.\PhysicalDrive{n}").encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `path` jest zakończone zerem; dostęp 0 - same zapytania.
+            let handle = unsafe { CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ_WRITE, std::ptr::null(), OPEN_EXISTING, 0, 0) };
+            if handle == INVALID_HANDLE || handle == 0 {
+                continue;
+            }
+            if let Some((states, apst_supported)) = nvme(handle, 49, 1, 1, 4096).and_then(|(d, _)| super::parse_identify(&d)) {
+                let name = query(handle, STORAGE_DEVICE_PROPERTY).and_then(|buf| parse_name(&buf)).unwrap_or_else(|| format!("Disk {n}"));
+                // Get Features: 0x02 - zarządzanie zasilaniem (bity 0-4: stan),
+                // 0x0C - APST (bit 0: włączone).
+                let current = nvme(handle, 50, 3, 0x02, 0).map(|(_, v)| (v & 0x1F) as u8);
+                let apst_enabled = if apst_supported { nvme(handle, 50, 3, 0x0C, 0).map(|(_, v)| v & 1 != 0) } else { None };
+                out.push(super::NvmePower { name, states, current, apst_supported, apst_enabled });
+            }
+            // SAFETY: uchwyt jest poprawny i zamykany dokładnie raz.
+            unsafe { CloseHandle(handle) };
+        }
+        out
+    }
+
     pub fn read_all() -> Vec<Disk> {
         let mut out = Vec::new();
         for n in 0..MAX_DRIVES {
@@ -212,6 +347,10 @@ mod imp {
 mod imp {
     use super::Disk;
 
+    pub fn nvme_power() -> Vec<super::NvmePower> {
+        Vec::new()
+    }
+
     pub fn read_all() -> Vec<Disk> {
         Vec::new()
     }
@@ -244,6 +383,40 @@ mod tests {
         let mut cut = descriptor(&[45, 50]);
         cut.truncate(24 + 16);
         assert_eq!(parse_temperature(&cut), Some(45.0));
+    }
+
+    #[test]
+    fn nvme_power_states() {
+        let mut d = vec![0u8; 4096];
+        d[263] = 2; // trzy stany
+        d[265] = 1; // APST obsługiwane
+        let mut ps = |i: usize, mp: u16, flags: u8, enlat: u32, exlat: u32| {
+            let at = 2048 + i * 32;
+            d[at..at + 2].copy_from_slice(&mp.to_le_bytes());
+            d[at + 3] = flags;
+            d[at + 4..at + 8].copy_from_slice(&enlat.to_le_bytes());
+            d[at + 8..at + 12].copy_from_slice(&exlat.to_le_bytes());
+        };
+        ps(0, 800, 0, 0, 0);
+        ps(1, 300, 0, 0, 0);
+        ps(2, 50, 2, 2000, 8000);
+        let (states, apst) = parse_identify(&d).unwrap();
+        assert!(apst);
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[0].max_w, 8.0);
+        assert!(states[2].idle && states[2].exit_us == 8000);
+        let p = NvmePower { name: "SSD".into(), states, current: Some(0), apst_supported: true, apst_enabled: Some(false) };
+        assert!(nvme_text(&p).contains("PS2") && nvme_text(&p).contains("8.0"));
+        assert!(parse_identify(&[0u8; 100]).is_none());
+    }
+
+    /// Zasilanie dysków NVMe na tym komputerze: `cargo test nvme_power_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn nvme_power_live() {
+        for p in nvme_power() {
+            eprintln!("{} | {:?}", nvme_text(&p), p.states);
+        }
     }
 
     #[test]

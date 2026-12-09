@@ -106,6 +106,8 @@ pub struct ProcTimes {
     /// Czas procesora (jądro + użytkownik) w jednostkach 100 ns.
     pub cpu: u64,
     pub threads: Vec<u32>,
+    /// Czas procesora każdego wątku (jądro + użytkownik, 100 ns), jak `threads`.
+    pub thread_cpu: Vec<u64>,
 }
 
 /// Rozmiar nagłówka procesu i opisu wątku w migawce (Windows 64-bit).
@@ -130,19 +132,47 @@ pub fn parse_processes(buf: &[u8], base: usize) -> Vec<ProcTimes> {
             .map(|bytes| String::from_utf16_lossy(&bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()))
             .unwrap_or_default();
         let mut threads = Vec::new();
+        let mut thread_cpu = Vec::new();
         for i in 0..(count as usize).min(100_000) {
-            // CLIENT_ID wątku: proces (0x28), wątek (0x30).
-            match u64_at(at + PROCESS_HEADER + i * THREAD_ENTRY + 0x30) {
-                Some(tid) => threads.push(tid as u32),
+            // Czas jądra (0x0) i użytkownika (0x8); CLIENT_ID wątku: proces (0x28), wątek (0x30).
+            let t = at + PROCESS_HEADER + i * THREAD_ENTRY;
+            match u64_at(t + 0x30) {
+                Some(tid) => {
+                    threads.push(tid as u32);
+                    thread_cpu.push(u64_at(t).unwrap_or(0).wrapping_add(u64_at(t + 8).unwrap_or(0)));
+                }
                 None => break,
             }
         }
-        out.push(ProcTimes { pid: pid as u32, name, cpu: user.wrapping_add(kernel), threads });
+        out.push(ProcTimes { pid: pid as u32, name, cpu: user.wrapping_add(kernel), threads, thread_cpu });
         if next == 0 {
             break;
         }
         at += next as usize;
     }
+    out
+}
+
+/// Najbardziej zajęty wątek każdego procesu w odcinku: (proces, udział
+/// rdzenia) dla wątków od pół rdzenia. `prev` - czasy wątków z poprzedniej
+/// migawki (aktualizowane), `secs` - długość odcinka.
+pub fn busy_threads(procs: &[ProcTimes], prev: &mut HashMap<u32, u64>, secs: f64) -> Vec<(u32, f32)> {
+    let mut now = HashMap::with_capacity(prev.len());
+    let mut out = Vec::new();
+    for p in procs.iter().filter(|p| p.pid != 0) {
+        let mut best = 0.0f32;
+        for (tid, cpu) in p.threads.iter().zip(&p.thread_cpu) {
+            if let Some(before) = prev.get(tid) {
+                let share = (cpu.saturating_sub(*before) as f64 / (secs * 1e7)) as f32;
+                best = best.max(share.min(1.0));
+            }
+            now.insert(*tid, *cpu);
+        }
+        if best >= 0.5 {
+            out.push((p.pid, best));
+        }
+    }
+    *prev = now;
     out
 }
 
@@ -478,6 +508,7 @@ mod sys {
             let thread = crate::spawn("fps-watch", move || {
                 let mut probe = Probe::open();
                 let mut tracker = CpuTracker::default();
+                let mut thread_prev: HashMap<u32, u64> = HashMap::new();
                 let mut buf = Vec::new();
                 let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
                 let mut last = qpc();
@@ -499,6 +530,7 @@ mod sys {
                     let procs = processes(&mut buf);
                     let (load, top, known) = tracker.sample(&procs, secs, cpus);
                     let threads: HashMap<u32, u32> = procs.iter().flat_map(|p| p.threads.iter().map(|t| (*t, p.pid))).collect();
+                    let busy = busy_threads(&procs, &mut thread_prev, secs);
                     if let Ok(mut c) = c.lock() {
                         let ctx = &mut c.context;
                         if let Some(limit) = limit {
@@ -516,6 +548,8 @@ mod sys {
                         ctx.cpu_sample(CpuSample { from: last, to: now, load, cpus: cpus as f32, top, known });
                         ctx.background_running(procs.iter().filter_map(|p| crate::hitch_apps::background(&p.name)));
                         ctx.resolve_reads(&threads);
+                        ctx.sched.resolve(&threads, procs.iter().map(|p| (p.pid, p.name.clone())));
+                        ctx.sched.sample(crate::stutter::Sample { from: last, to: now, busy });
                     }
                     if round % LOG_EVERY == 0 {
                         if let Ok(mut log) = l.lock() {
@@ -648,16 +682,30 @@ mod tests {
         put(at + 80, &1234u64.to_le_bytes());
         put(at + 0x100 + 0x30, &77u64.to_le_bytes());
         put(at + 0x100 + 0x50 + 0x30, &78u64.to_le_bytes());
+        // Czas wątku 78: jądro 40, użytkownik 2.
+        put(at + 0x100 + 0x50, &40u64.to_le_bytes());
+        put(at + 0x100 + 0x50 + 8, &2u64.to_le_bytes());
         put(0x300, &name);
         buf
+    }
+
+    #[test]
+    fn busiest_thread() {
+        let p = |cpu: [u64; 2]| ProcTimes { pid: 7, name: "game.exe".into(), cpu: 0, threads: vec![1, 2], thread_cpu: cpu.to_vec() };
+        let mut prev = HashMap::new();
+        // Pierwsza migawka nic nie mierzy; potem wątek 2 zużył 0,45 s w 0,5 s (90 % rdzenia).
+        assert!(busy_threads(&[p([0, 0])], &mut prev, 0.5).is_empty());
+        assert_eq!(busy_threads(&[p([1_000_000, 4_500_000])], &mut prev, 0.5), vec![(7, 0.9)]);
+        // Poniżej pół rdzenia - pomijane.
+        assert!(busy_threads(&[p([1_100_000, 4_600_000])], &mut prev, 0.5).is_empty());
     }
 
     #[test]
     fn process_snapshot() {
         let procs = parse_processes(&snapshot(0x7000_0000), 0x7000_0000);
         assert_eq!(procs.len(), 2);
-        assert_eq!(procs[0], ProcTimes { pid: 0, name: String::new(), cpu: 900, threads: vec![8] });
-        assert_eq!(procs[1], ProcTimes { pid: 1234, name: "game.exe".into(), cpu: 500, threads: vec![77, 78] });
+        assert_eq!(procs[0], ProcTimes { pid: 0, name: String::new(), cpu: 900, threads: vec![8], thread_cpu: vec![0] });
+        assert_eq!(procs[1], ProcTimes { pid: 1234, name: "game.exe".into(), cpu: 500, threads: vec![77, 78], thread_cpu: vec![0, 42] });
         // Ucięty bufor nie powoduje błędu.
         assert_eq!(parse_processes(&snapshot(0)[..0x160], 0).len(), 1);
         assert!(parse_processes(&[], 0).is_empty());
@@ -665,7 +713,7 @@ mod tests {
 
     #[test]
     fn cpu_usage() {
-        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new() };
+        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new(), thread_cpu: Vec::new() };
         let mut t = CpuTracker::default();
         // Pierwszy odczyt tylko zapamiętuje liczniki.
         assert_eq!(t.sample(&[p(0, "", 0), p(10, "a.exe", 0), p(11, "b.exe", 0), p(4, "", 0)], 0.5, 8), (0.0, Vec::new(), Vec::new()));
@@ -688,7 +736,7 @@ mod tests {
 
     #[test]
     fn known_background_programs() {
-        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new() };
+        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new(), thread_cpu: Vec::new() };
         let mut t = CpuTracker::default();
         let start = [p(20, "iCUE.exe", 0), p(21, "msedgewebview2.exe", 0), p(22, "msedgewebview2.exe", 0), p(23, "HWiNFO64.EXE", 0), p(24, "game.exe", 0)];
         t.sample(&start, 0.5, 8);

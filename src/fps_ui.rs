@@ -178,6 +178,8 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         Cause::App(name) => crate::trf!("program {name}", "program {name}"),
         Cause::Log(label) => crate::trf!("dziennik Windows: {label}", "Windows log: {label}"),
         Cause::Background(name) => crate::trf!("program w tle {name}", "background program {name}"),
+        Cause::Starved(name) if name.is_empty() => tr("budzenie rdzenia procesora", "processor core waking up").to_owned(),
+        Cause::Starved(name) => crate::trf!("procesor zajęty przez {name}", "processor taken by {name}"),
     }
 }
 
@@ -246,6 +248,14 @@ fn cause_hint(cause: &Cause) -> &'static str {
         Cause::DiskWrite => tr(
             "W trakcie długiej klatki gra zapisała na dysk co najmniej 256 KB - np. automatyczny zapis gry albo własna pamięć podręczna shaderów gry.",
             "During the long frame the game wrote at least 256 KB to disk - for example an autosave or the game's own shader cache.",
+        ),
+        Cause::Starved(name) if name.is_empty() => tr(
+            "W trakcie długiej klatki wątek gry był gotowy do pracy, ale czekał co najmniej 4 ms, aż rdzeń procesora obudzi się z głębokiego stanu uśpienia (stan C). Pomaga plan zasilania bez głębokiego uśpienia rdzeni w czasie gry (TUNE > plan zasilania Tune Center).",
+            "During the long frame a game thread was ready to run but waited at least 4 ms for a processor core to wake from a deep sleep state (C-state). A power plan without deep core sleep while playing helps (TUNE > Tune Center power plan).",
+        ),
+        Cause::Starved(_) => tr(
+            "W trakcie długiej klatki wątek gry był gotowy do pracy, ale czekał co najmniej 4 ms (i 20 % klatki) na procesor, bo rdzeń zajmował ten program. Windows pokazuje to w przełączeniach wątków (metoda „ready time” z Windows Performance Toolkit). Zamknij program albo obniż jego priorytet na czas gry.",
+            "During the long frame a game thread was ready to run but waited at least 4 ms (and 20 % of the frame) for the processor, because this program held the core. Windows shows this in thread switches (the \"ready time\" method of the Windows Performance Toolkit). Close the program or lower its priority while playing.",
         ),
         Cause::Unknown => tr(
             "W trakcie długiej klatki program nie zobaczył żadnego z powyższych zdarzeń. Przyczyną jest wtedy zwykle sama gra (silnik, wczytywanie zasobów z pamięci) albo zajęty procesor.",
@@ -615,6 +625,13 @@ impl Meter {
                 ui.add_space(4.0);
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
                     .on_hover_text(causes_hint(&live.causes, &live.engine));
+            }
+            if let Some(d) = live.diag.as_ref() {
+                let text = crate::stutter::line(d);
+                if !text.is_empty() {
+                    ui.label(RichText::new(crate::trf!("Diagnostyka: {text}", "Diagnostics: {text}")).size(12.5).color(theme::muted()))
+                        .on_hover_text(crate::stutter::hint(d));
+                }
             }
             if let Some(m) = live.display.filter(|m| m.total() > 0) {
                 let color = if display_warn(&m) { theme::warn() } else { theme::muted() };

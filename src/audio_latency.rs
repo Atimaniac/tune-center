@@ -118,25 +118,75 @@ fn stop() {
     }
 }
 
+/// Urządzenie dźwięku z okresami silnika.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    pub name: String,
+    /// Mikrofon (nagrywanie) albo wyjście.
+    pub capture: bool,
+    /// Domyślne urządzenie (zwykłe albo do komunikacji).
+    pub default: bool,
+    pub periods: Periods,
+}
+
+/// Czy którekolwiek z urządzeń blokowanych przez program (domyślne wyjście,
+/// wyjście do komunikacji, domyślny mikrofon) pozwala na krótszy okres.
+pub fn any_shortens(list: &[Endpoint]) -> bool {
+    list.iter().any(|e| e.default && e.periods.shortens())
+}
+
+/// Jeden wiersz o urządzeniu: „aune USB DAC: 10 ms (krótszy niemożliwy)”.
+pub fn endpoint_text(e: &Endpoint) -> String {
+    let p = &e.periods;
+    let kind = if e.capture { crate::i18n::tr("mikrofon", "microphone") } else { crate::i18n::tr("wyjście", "output") };
+    let tail = if p.shortens() {
+        crate::trf!("{} ms (możliwe {} ms)", "{} ms (possible {} ms)", ms_text(p.current_ms), ms_text(p.min_ms))
+    } else {
+        crate::trf!("{} ms (krótszy niemożliwy)", "{} ms (no shorter period)", ms_text(p.current_ms))
+    };
+    format!("{} ({kind}): {tail}", e.name)
+}
+
+/// Czy komputer pracuje teraz na baterii.
+#[cfg(windows)]
+pub fn on_battery() -> bool {
+    // SYSTEM_POWER_STATUS: ACLineStatus (0 - bateria), BatteryFlag, ... (12 B).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut [u8; 12]) -> i32;
+    }
+    let mut s = [0u8; 12];
+    // SAFETY: odczyt stanu zasilania do własnego bufora o rozmiarze struktury.
+    let ok = unsafe { GetSystemPowerStatus(&mut s) } != 0;
+    ok && s[0] == 0
+}
+
+#[cfg(not(windows))]
+pub fn on_battery() -> bool {
+    false
+}
+
 /// Włącza (`on`) albo wyłącza krótszy okres i sprawdza odczytem okresu
 /// silnika. Zapamiętuje wybór na kolejne uruchomienia.
 pub fn set(on: bool) -> Result<(), String> {
     use crate::i18n::tr;
     if on {
-        let p = periods()?;
-        if !p.shortens() {
+        let list = endpoints();
+        if !any_shortens(&list) {
             return Err(tr(
-                "sterownik dźwięku nie obsługuje krótszego okresu",
-                "the audio driver does not support a shorter period",
+                "sterowniki domyślnych urządzeń dźwięku nie obsługują krótszego okresu",
+                "the default audio devices' drivers do not support a shorter period",
             )
             .to_owned());
         }
         save(true)?;
         start();
-        // Strumień otwiera się w ułamku sekundy - czekamy na potwierdzenie.
+        // Strumienie otwierają się w ułamku sekundy - czekamy na potwierdzenie
+        // na urządzeniach, które pozwalają na krótszy okres.
         let until = Instant::now() + Duration::from_secs(3);
         loop {
-            if periods().is_ok_and(|p| p.at_min()) {
+            let now = endpoints();
+            if now.iter().filter(|e| e.default && e.periods.shortens()).all(|e| e.periods.at_min()) {
                 return Ok(());
             }
             if Instant::now() >= until {
@@ -155,22 +205,46 @@ pub fn set(on: bool) -> Result<(), String> {
 }
 
 /// Okresy silnika domyślnego wyjścia dźwięku.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn periods() -> Result<Periods, String> {
     sys::periods()
 }
 
+/// Pomiar opóźnienia głośnik → mikrofon w ms (impuls i nagranie).
+pub fn round_trip() -> Result<f32, String> {
+    sys::round_trip()
+}
+
+/// Aktywne urządzenia dźwięku (wyjścia i mikrofony) z okresami silnika.
+pub fn endpoints() -> Vec<Endpoint> {
+    sys::endpoints()
+}
+
 #[cfg(windows)]
 mod sys {
-    use super::{frames_to_ms, Periods};
+    use super::{frames_to_ms, Endpoint, Periods};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-    use windows::Win32::Media::Audio::{eConsole, eRender, IAudioClient3, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
 
-    /// Klient dźwięku domyślnego wyjścia i jego identyfikator.
+    /// Nazwa urządzenia w Ustawieniach (PKEY_Device_FriendlyName).
+    const FRIENDLY_NAME: PROPERTYKEY =
+        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+
+    /// Urządzenia, na których program trzyma krótszy okres: domyślne wyjście,
+    /// wyjście do komunikacji (słuchawki do rozmów) i domyślny mikrofon.
+    const TARGETS: [(EDataFlow, ERole); 3] = [(eRender, eConsole), (eRender, eCommunications), (eCapture, eConsole)];
+
+    /// Klient dźwięku urządzenia i jego identyfikator.
     struct Device {
+        dev: IMMDevice,
         client: IAudioClient3,
         id: String,
+        /// Okres trzymanego strumienia w ms (0 - jeszcze nie otwarty).
+        period_ms: f32,
     }
 
     fn com() {
@@ -181,17 +255,43 @@ mod sys {
         }
     }
 
-    fn device() -> Result<Device, String> {
+    fn enumerator() -> Result<IMMDeviceEnumerator, String> {
         com();
-        // SAFETY: zwykłe wywołania COM; wskaźnik identyfikatora zwalniany niżej.
+        // SAFETY: utworzenie obiektu COM.
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message()) }
+    }
+
+    /// Identyfikator urządzenia (zwalnia bufor COM).
+    unsafe fn id_of(dev: &IMMDevice) -> Result<String, String> {
         unsafe {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message())?;
-            let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|e| e.message())?;
             let raw = dev.GetId().map_err(|e| e.message())?;
             let id = raw.to_string().unwrap_or_default();
             CoTaskMemFree(Some(raw.0 as _));
-            let client: IAudioClient3 = dev.Activate(CLSCTX_ALL, None).map_err(|e| e.message())?;
-            Ok(Device { client, id })
+            Ok(id)
+        }
+    }
+
+    unsafe fn name_of(dev: &IMMDevice) -> String {
+        unsafe {
+            let Ok(store) = dev.OpenPropertyStore(STGM_READ) else { return String::new() };
+            let Ok(value) = store.GetValue(&FRIENDLY_NAME) else { return String::new() };
+            let Ok(text) = PropVariantToStringAlloc(&value) else { return String::new() };
+            let name = text.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(text.0 as _));
+            name
+        }
+    }
+
+    unsafe fn client_of(dev: &IMMDevice) -> Result<IAudioClient3, String> {
+        unsafe { dev.Activate(CLSCTX_ALL, None).map_err(|e| e.message()) }
+    }
+
+    fn default_device(flow: EDataFlow, role: ERole) -> Result<Device, String> {
+        let e = enumerator()?;
+        // SAFETY: zwykłe wywołania COM.
+        unsafe {
+            let dev = e.GetDefaultAudioEndpoint(flow, role).map_err(|e| e.message())?;
+            Ok(Device { id: id_of(&dev)?, client: client_of(&dev)?, dev, period_ms: 0.0 })
         }
     }
 
@@ -223,89 +323,259 @@ mod sys {
         }
     }
 
-    pub fn periods() -> Result<Periods, String> {
-        let d = device()?;
-        // SAFETY: format zwalniany od razu po odczycie.
+    unsafe fn periods_of(client: &IAudioClient3) -> Result<Periods, String> {
         unsafe {
-            let (format, rate, default, min) = engine(&d.client)?;
+            let (format, rate, default, min) = engine(client)?;
             CoTaskMemFree(Some(format as _));
-            let current_ms = current_ms(&d.client).unwrap_or(frames_to_ms(default, rate));
+            let current_ms = current_ms(client).unwrap_or(frames_to_ms(default, rate));
             Ok(Periods { default_ms: frames_to_ms(default, rate), min_ms: frames_to_ms(min, rate), current_ms })
         }
     }
 
-    /// Otwiera i uruchamia cichy strumień z najkrótszym okresem.
-    fn open() -> Result<Device, String> {
-        let d = device()?;
-        // SAFETY: format żyje do końca inicjalizacji strumienia.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn periods() -> Result<Periods, String> {
+        let d = default_device(eRender, eConsole)?;
+        // SAFETY: odczyt okresów własnego klienta.
+        unsafe { periods_of(&d.client) }
+    }
+
+    pub fn endpoints() -> Vec<Endpoint> {
+        let Ok(e) = enumerator() else { return Vec::new() };
+        let defaults: Vec<String> = TARGETS.iter().filter_map(|(f, r)| default_device(*f, *r).ok().map(|d| d.id)).collect();
+        let mut out = Vec::new();
+        for (flow, capture) in [(eRender, false), (eCapture, true)] {
+            // SAFETY: wyliczenie aktywnych urządzeń i odczyt ich właściwości.
+            unsafe {
+                let Ok(list) = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
+                let n = list.GetCount().unwrap_or(0);
+                for i in 0..n {
+                    let Ok(dev) = list.Item(i) else { continue };
+                    let (Ok(id), Ok(client)) = (id_of(&dev), client_of(&dev)) else { continue };
+                    let Ok(periods) = periods_of(&client) else { continue };
+                    out.push(Endpoint { name: name_of(&dev), capture, default: defaults.contains(&id), periods });
+                }
+            }
+        }
+        out
+    }
+
+    /// Otwiera i uruchamia cichy strumień z najkrótszym okresem na `d`.
+    /// Najkrótszy okres, który silnik przyjmuje bez przeciążenia: najpierw
+    /// najkrótszy, a gdy inicjalizacja się nie uda (np. AUDCLNT_E_CPUUSAGE_EXCEEDED -
+    /// przetwarzanie nie mieści się w okresie), kolejne dozwolone wielokrotności
+    /// kroku sterownika (dokumentacja IAudioClient3), aż do domyślnego.
+    fn open(d: &mut Device) -> Result<(), String> {
+        // SAFETY: format żyje do końca prób inicjalizacji; nowy klient na każdą próbę.
         unsafe {
-            let (format, _, default, min) = engine(&d.client)?;
-            if min >= default {
+            let format = d.client.GetMixFormat().map_err(|e| e.message())?;
+            let rate = (*format).nSamplesPerSec;
+            let (mut default, mut fundamental, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+            let periods = d.client.GetSharedModeEnginePeriod(format, &mut default, &mut fundamental, &mut min, &mut max);
+            if periods.is_err() || min >= default || fundamental == 0 {
                 CoTaskMemFree(Some(format as _));
                 return Err("no shorter period".into());
             }
-            let result = d.client.InitializeSharedAudioStream(0, min, format, None);
+            let mut period = min;
+            let mut last = String::new();
+            while period < default {
+                let client = if period == min { d.client.clone() } else { client_of(&d.dev)? };
+                match client.InitializeSharedAudioStream(0, period, format, None) {
+                    Ok(()) => {
+                        CoTaskMemFree(Some(format as _));
+                        // Strumień nie dostaje żadnych próbek - silnik odtwarza (nagrywa) ciszę.
+                        client.Start().map_err(|e| e.message())?;
+                        d.client = client;
+                        d.period_ms = frames_to_ms(period, rate);
+                        return Ok(());
+                    }
+                    Err(e) => last = e.message(),
+                }
+                period += fundamental;
+            }
             CoTaskMemFree(Some(format as _));
-            result.map_err(|e| e.message())?;
-            // Strumień nie dostaje żadnych próbek - silnik odtwarza ciszę.
-            d.client.Start().map_err(|e| e.message())?;
+            Err(last)
         }
-        Ok(d)
     }
 
-    /// Pętla wątku: trzyma strumień, dopóki `stop` nie jest ustawione.
-    /// Co sekundę sprawdza, czy domyślne wyjście się nie zmieniło i czy
-    /// silnik pracuje w najkrótszym okresie; w razie potrzeby otwiera
-    /// strumień od nowa (po błędzie najwyżej co 5 s).
+    /// Pomiar opóźnienia „w obie strony” (metoda z dokumentacji Microsoftu):
+    /// krótki impuls na domyślnym wyjściu, nagrywanie domyślnym mikrofonem i czas
+    /// od chwili, w której impuls trafił do kolejki odtwarzania, do jego
+    /// usłyszenia. Obejmuje silnik dźwięku, bufory obu urządzeń i drogę
+    /// głośnik → mikrofon. Wymaga formatu float (typowy format miksera).
+    pub fn round_trip() -> Result<f32, String> {
+        use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+        const SHARED: AUDCLNT_SHAREMODE = AUDCLNT_SHAREMODE_SHARED;
+        let qpc = || {
+            let mut v = 0i64;
+            // SAFETY: odczyt licznika do własnej zmiennej.
+            let _ = unsafe { QueryPerformanceCounter(&mut v) };
+            v
+        };
+        let mut freq = 0i64;
+        // SAFETY: jw.
+        let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
+        let out = default_device(eRender, eConsole)?;
+        let mic = default_device(eCapture, eConsole)?;
+        // SAFETY: wywołania WASAPI na własnych klientach; bufory urządzeń
+        // używane tylko między GetBuffer i ReleaseBuffer w podanych rozmiarach.
+        unsafe {
+            let rf = out.client.GetMixFormat().map_err(|e| e.message())?;
+            let cf = mic.client.GetMixFormat().map_err(|e| e.message())?;
+            let (r_rate, r_ch, r_bits) = ((*rf).nSamplesPerSec, (*rf).nChannels as usize, (*rf).wBitsPerSample);
+            let (c_rate, c_ch, c_bits) = ((*cf).nSamplesPerSec, (*cf).nChannels as usize, (*cf).wBitsPerSample);
+            let init = |c: &IAudioClient3, f: *mut WAVEFORMATEX| c.Initialize(SHARED, 0, 1_000_000, 0, f, None);
+            let r = init(&out.client, rf).and_then(|_| init(&mic.client, cf));
+            CoTaskMemFree(Some(rf as _));
+            CoTaskMemFree(Some(cf as _));
+            r.map_err(|e| e.message())?;
+            if r_bits != 32 || c_bits != 32 {
+                return Err(crate::i18n::tr("format dźwięku inny niż 32-bit float", "audio format other than 32-bit float").to_owned());
+            }
+            let render: IAudioRenderClient = out.client.GetService().map_err(|e| e.message())?;
+            let capture: IAudioCaptureClient = mic.client.GetService().map_err(|e| e.message())?;
+            let r_buf = out.client.GetBufferSize().map_err(|e| e.message())?;
+            mic.client.Start().map_err(|e| e.message())?;
+            out.client.Start().map_err(|e| e.message())?;
+            let start = qpc();
+            let secs = |t: i64| (t - start) as f64 / freq as f64;
+            // Impuls po 0,5 s ciszy: 2 ms o połowie pełnej amplitudy.
+            let burst_at = r_rate as u64 / 2;
+            let burst_len = (r_rate / 500) as u64;
+            let mut written = 0u64;
+            let mut sent_at: Option<f64> = None;
+            let mut heard_at: Option<f64> = None;
+            let mut noise = 0.0f32;
+            let mut seen = 0u64;
+            while secs(qpc()) < 2.0 && heard_at.is_none() {
+                // Odtwarzanie: dopisujemy, ile się mieści.
+                let padding = out.client.GetCurrentPadding().map_err(|e| e.message())?;
+                let free = r_buf - padding;
+                if free > 0 && written < burst_at + r_rate as u64 {
+                    let p = render.GetBuffer(free).map_err(|e| e.message())? as *mut f32;
+                    let samples = std::slice::from_raw_parts_mut(p, free as usize * r_ch);
+                    for f in 0..free as u64 {
+                        let i = written + f;
+                        let v = if i >= burst_at && i < burst_at + burst_len { 0.5 } else { 0.0 };
+                        for c in 0..r_ch {
+                            samples[f as usize * r_ch + c] = v;
+                        }
+                    }
+                    if written <= burst_at && burst_at < written + free as u64 {
+                        // Impuls wchodzi do kolejki za `padding` ramkami już w niej.
+                        sent_at = Some(secs(qpc()) + (padding as u64 + burst_at - written) as f64 / r_rate as f64);
+                    }
+                    render.ReleaseBuffer(free, 0).map_err(|e| e.message())?;
+                    written += free as u64;
+                }
+                // Nagrywanie: pakiety z czasem pierwszej ramki (100 ns, licznik QPC).
+                loop {
+                    let mut data: *mut u8 = std::ptr::null_mut();
+                    let (mut frames, mut flags, mut pos, mut qpos) = (0u32, 0u32, 0u64, 0u64);
+                    if capture.GetBuffer(&mut data, &mut frames, &mut flags, Some(&mut pos), Some(&mut qpos)).is_err() || frames == 0 {
+                        break;
+                    }
+                    let samples = std::slice::from_raw_parts(data as *const f32, frames as usize * c_ch);
+                    let packet = (qpos as f64 / 1e7) - (start as f64 / freq as f64);
+                    for f in 0..frames as usize {
+                        let v = (0..c_ch).map(|c| samples[f * c_ch + c].abs()).fold(0.0f32, f32::max);
+                        let t = packet + f as f64 / c_rate as f64;
+                        // Tło przed impulsem, potem pierwsza próbka wyraźnie ponad nim.
+                        if sent_at.is_none_or(|s| t < s) {
+                            noise = noise.max(v);
+                            seen += 1;
+                        } else if heard_at.is_none() && seen > 0 && v > (noise * 4.0).max(0.02) {
+                            heard_at = Some(t);
+                        }
+                    }
+                    let _ = capture.ReleaseBuffer(frames);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = out.client.Stop();
+            let _ = mic.client.Stop();
+            match (sent_at, heard_at) {
+                (Some(s), Some(h)) if h > s => Ok(((h - s) * 1000.0) as f32),
+                _ => Err(crate::i18n::tr(
+                    "mikrofon nie usłyszał impulsu - domyślne wyjście musi grać przez głośnik, który mikrofon słyszy (przy słuchawkach albo wyjściu, do którego nic nie jest podłączone, pomiar nie działa); sprawdź domyślne wyjście w Ustawieniach dźwięku",
+                    "the microphone did not hear the click - the default output must play through a speaker the microphone can hear (it does not work with headphones or an output with nothing connected); check the default output in Sound settings",
+                )
+                .to_owned()),
+            }
+        }
+    }
+
+    /// Czy trzymany strumień nadal działa w swoim okresie.
+    fn healthy(d: &Device) -> bool {
+        // SAFETY: odczyt stanu własnego klienta.
+        unsafe { current_ms(&d.client).is_ok_and(|c| (c - d.period_ms).abs() < 0.05) }
+    }
+
+    fn close(d: Device) {
+        // SAFETY: zatrzymanie własnego strumienia przed zwolnieniem.
+        unsafe {
+            let _ = d.client.Stop();
+        }
+    }
+
+    /// Pętla wątku: trzyma strumienie, dopóki `stop` nie jest ustawione. Co
+    /// sekundę sprawdza, czy domyślne urządzenia się nie zmieniły i czy silnik
+    /// pracuje w najkrótszym okresie; w razie potrzeby otwiera strumień od
+    /// nowa (po błędzie najwyżej co 5 s).
     pub fn hold(stop: &AtomicBool) {
         com();
-        let mut held: Option<Device> = None;
-        let mut retry_at = Instant::now();
+        let mut held: [Option<Device>; 3] = [None, None, None];
+        let mut retry_at = [Instant::now(); 3];
         while !stop.load(Ordering::Relaxed) {
-            let healthy = held.as_ref().is_some_and(|d| {
-                // SAFETY: odczyt stanu własnego klienta.
-                let at_min = unsafe { engine(&d.client) }.ok().and_then(|(format, rate, _, min)| {
-                    unsafe { CoTaskMemFree(Some(format as _)) };
-                    // SAFETY: jw.
-                    unsafe { current_ms(&d.client) }.ok().map(|c| (c - frames_to_ms(min, rate)).abs() < 0.05)
-                });
-                let same = device().is_ok_and(|now| now.id == d.id);
-                same && at_min == Some(true)
-            });
-            if !healthy && Instant::now() >= retry_at {
-                if let Some(d) = held.take() {
-                    // SAFETY: zatrzymanie własnego strumienia.
-                    unsafe {
-                        let _ = d.client.Stop();
-                    }
+            for (i, (flow, role)) in TARGETS.iter().enumerate() {
+                let want = default_device(*flow, *role).ok();
+                // To samo urządzenie trzymane już dla wcześniejszej roli - pomijamy.
+                let duplicate = want.as_ref().is_some_and(|w| held[..i].iter().flatten().any(|h| h.id == w.id));
+                let ok = held[i].as_ref().is_some_and(|h| want.as_ref().is_some_and(|w| w.id == h.id) && healthy(h));
+                if ok {
+                    continue;
                 }
-                match open() {
-                    Ok(d) => held = Some(d),
-                    Err(_) => retry_at = Instant::now() + Duration::from_secs(5),
+                if let Some(h) = held[i].take() {
+                    close(h);
+                }
+                if duplicate || Instant::now() < retry_at[i] {
+                    continue;
+                }
+                match want {
+                    Some(mut d) => match open(&mut d) {
+                        Ok(()) => held[i] = Some(d),
+                        Err(_) => retry_at[i] = Instant::now() + Duration::from_secs(5),
+                    },
+                    None => retry_at[i] = Instant::now() + Duration::from_secs(5),
                 }
             }
-            for _ in 0..10 {
+            // Zmiana urządzenia zauważana w ok. 0,3 s.
+            for _ in 0..3 {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        if let Some(d) = held {
-            // SAFETY: zatrzymanie własnego strumienia przed zwolnieniem.
-            unsafe {
-                let _ = d.client.Stop();
-            }
+        for h in held.into_iter().flatten() {
+            close(h);
         }
     }
 }
 
 #[cfg(not(windows))]
 mod sys {
-    use super::Periods;
+    use super::{Endpoint, Periods};
     use std::sync::atomic::AtomicBool;
 
     pub fn periods() -> Result<Periods, String> {
+        Err("Windows".into())
+    }
+
+    pub fn endpoints() -> Vec<Endpoint> {
+        Vec::new()
+    }
+
+    pub fn round_trip() -> Result<f32, String> {
         Err("Windows".into())
     }
 
@@ -330,12 +600,24 @@ mod tests {
         assert!(!Periods { default_ms: 10.0, min_ms: 10.0, current_ms: 10.0 }.shortens());
     }
 
+    /// Pomiar głośnik → mikrofon: `cargo test audio_round_trip_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn audio_round_trip_live() {
+        eprintln!("round trip: {:?}", round_trip());
+    }
+
     /// Okresy silnika na tym komputerze, potem włączenie i wyłączenie
     /// blokady w tym procesie: `cargo test audio_latency_live -- --ignored --nocapture`.
     #[cfg(windows)]
     #[test]
     #[ignore]
     fn audio_latency_live() {
+        for e in endpoints() {
+            eprintln!("{} [domyślne: {}]", endpoint_text(&e), e.default);
+        }
+        eprintln!("na baterii: {}", on_battery());
         let before = periods().unwrap();
         eprintln!("before: {before:?}");
         start();

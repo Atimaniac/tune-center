@@ -61,6 +61,8 @@ pub struct Collector {
     pub over_1ms: u64,
     /// Liczba wywołań procedury na danym procesorze logicznym.
     cpus: HashMap<(u64, u16), u32>,
+    /// Łączny czas DPC i ISR (µs) na każdym procesorze logicznym.
+    per_cpu: HashMap<u16, f64>,
 }
 
 impl Collector {
@@ -77,6 +79,13 @@ impl Collector {
 
     pub fn add_cpu(&mut self, routine: u64, cpu: u16) {
         *self.cpus.entry((routine, cpu)).or_default() += 1;
+    }
+
+    /// Czas procedury `us` na procesorze `cpu` (DPC i ISR).
+    pub fn add_time(&mut self, cpu: u16, us: f64) {
+        if (0.0..1_000_000.0).contains(&us) {
+            *self.per_cpu.entry(cpu).or_default() += us;
+        }
     }
 }
 
@@ -153,6 +162,8 @@ pub struct Report {
     pub wake_avg_us: f64,
     /// Udział czasu DPC i ISR w czasie wszystkich rdzeni (%).
     pub busy_pct: f64,
+    /// Udział czasu DPC i ISR w czasie każdego rdzenia (%), po numerze rdzenia.
+    pub per_cpu: Vec<(u16, f64)>,
 }
 
 /// Ocena wyniku: najdłuższa procedura i opóźnienie wybudzenia.
@@ -186,6 +197,20 @@ pub fn driver_of(modules: &[(u64, String)], address: u64) -> String {
     }
 }
 
+/// Udział czasu DPC/ISR w czasie każdego rdzenia (%), od rdzenia 0.
+pub fn per_cpu_pct(c: &Collector, secs: f64) -> Vec<(u16, f64)> {
+    let mut v: Vec<(u16, f64)> = c.per_cpu.iter().map(|(cpu, us)| (*cpu, if secs > 0.0 { us / (secs * 1e6) * 100.0 } else { 0.0 })).collect();
+    v.sort_by_key(|(cpu, _)| *cpu);
+    v
+}
+
+/// Rdzenie z największym udziałem DPC/ISR, np. „rdzeń 0: 1.20 %, rdzeń 4: 0.30 %”.
+pub fn per_cpu_text(list: &[(u16, f64)], top: usize) -> String {
+    let mut v = list.to_vec();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.iter().take(top).map(|(cpu, pct)| crate::trf!("rdzeń {cpu}: {pct:.2} %", "core {cpu}: {pct:.2}%")).collect::<Vec<_>>().join(", ")
+}
+
 /// Składa raport: procedury łączone po sterowniku.
 pub fn report(c: &Collector, modules: &[(u64, String)], secs: f64, cpus: usize, wake: (f64, f64)) -> Report {
     let mut by_driver: HashMap<String, Row> = HashMap::new();
@@ -209,6 +234,7 @@ pub fn report(c: &Collector, modules: &[(u64, String)], secs: f64, cpus: usize, 
         wake_max_us: wake.0,
         wake_avg_us: wake.1,
         busy_pct: if secs > 0.0 && cpus > 0 { total / (secs * 1e6 * cpus as f64) * 100.0 } else { 0.0 },
+        per_cpu: per_cpu_pct(c, secs),
         rows,
     }
 }
@@ -361,6 +387,7 @@ mod sys {
         let cpu = unsafe { r.BufferContext.Anonymous.ProcessorIndex };
         if let Ok(mut c) = ctx.collector.lock() {
             c.add(kind, routine, us);
+            c.add_time(cpu, us);
             if kind == Kind::Dpc {
                 c.add_cpu(routine, cpu);
             }
@@ -853,6 +880,7 @@ mod tests {
             "{:.1} s: DPC max {:.0} us, ISR max {:.0} us, >1ms {}, hard faults {}, wake max {:.0} avg {:.0} us, busy {:.3} %",
             r.secs, r.dpc_max_us, r.isr_max_us, r.over_1ms, r.hard_faults, r.wake_max_us, r.wake_avg_us, r.busy_pct
         );
+        eprintln!("per core: {}", per_cpu_text(&r.per_cpu, 6));
         for row in r.rows.iter().take(12) {
             eprintln!(
                 "{:<24} DPC {:>7} max {:>7.1} avg {:>6.1}   ISR {:>7} max {:>7.1}",

@@ -283,6 +283,8 @@ pub struct Context {
     pub latency: crate::latency::Tracker,
     /// Liczba odebranych zdarzeń każdego z czterech źródeł (diagnostyka).
     pub raw: [u64; 4],
+    /// Czekanie wątków na procesor, klatki na ekranie i długie DPC/ISR z rdzeniem.
+    pub sched: crate::stutter::Sched,
 }
 
 /// Ustalony powód ograniczenia szybkości procesora.
@@ -607,6 +609,9 @@ pub enum Cause {
     App(String),
     /// Windows zapisał w dzienniku ostrzeżenie albo błąd (źródło i numer).
     Log(String),
+    /// Wątek gry był gotowy do pracy, ale czekał na procesor - zajmował go inny
+    /// program (nazwa pliku), a pusty tekst: rdzeń budził się z uśpienia.
+    Starved(String),
     /// Pracował program w tle znany z powodowania zacięć (RGB, monitorowanie
     /// sprzętu, nagrywanie, launcher, ukryta aplikacja WWW) - nazwa produktu.
     Background(String),
@@ -687,6 +692,13 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     if scanning >= 5.0 && scanning >= ms * 0.2 {
         return Cause::Antivirus;
     }
+    // Wątek gry czekał na procesor co najmniej 4 ms i łącznie 20 % klatki
+    // (przełączenia kontekstu: kto zajmował rdzeń albo budzenie rdzenia).
+    if let Some((longest, total, who, _)) = crate::stutter::starved(&ctx.sched, pid, start, end) {
+        if longest >= 4.0 && total >= ms * 0.2 {
+            return Cause::Starved(who.unwrap_or_default());
+        }
+    }
     let touches = |from: i64, to: i64| from <= end && start <= to;
     // Procesy zajmujące procesor w odcinkach pomiaru obejmujących okno.
     let hogs = || ctx.cpu.iter().filter(|s| touches(s.from, s.to)).flat_map(|s| s.top.iter().map(move |h| (s, h))).filter(|(_, h)| h.pid != pid);
@@ -741,6 +753,13 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     }
     if ctx.throttles.iter().any(|(from, to)| touches(*from, *to)) {
         return Cause::Throttle;
+    }
+    // Sterownik pracował w DPC/ISR co najmniej 1 ms w 100 ms przed długą
+    // klatką (analiza DPC/ISR w WPA) - słabszy ślad niż DPC w samym oknie.
+    if let Some((longest, routine, _)) = crate::stutter::dpcs_before(&ctx.sched, start, end, (100.0 * ticks_per_ms) as i64) {
+        if longest >= 1.0 {
+            return Cause::Driver(driver(routine));
+        }
     }
     // Program w tle znany z powodowania zacięć, który w odcinku obejmującym
     // okno pracował (co najmniej 5 % rdzenia): odczyty czujników i sterowanie
@@ -806,6 +825,15 @@ impl Collector {
             }
         }
         *last = Some(timestamp);
+    }
+
+    /// Diagnostyka zacięć procesu `pid` (czekanie na procesor, odświeżenia
+    /// ekranu, DPC/ISR przed zacięciami); `period_ms` - okres odświeżania.
+    pub fn diag(&self, pid: u32, period_ms: Option<f32>, driver: &dyn Fn(u64) -> String) -> crate::stutter::Report {
+        let ticks_per_ms = if self.ms_per_tick > 0.0 { 1.0 / self.ms_per_tick } else { 0.0 };
+        let hitches = self.procs.get(&pid).map(|p| p.hitches()).unwrap_or(&[]);
+        let period_ms = period_ms.unwrap_or(0.0);
+        crate::stutter::report(&self.context.sched, pid, hitches, ticks_per_ms, period_ms as f64 * ticks_per_ms, period_ms, driver)
     }
 
     /// Liczba zacięć procesu `pid` (próg zależny od tempa gry).
@@ -925,6 +953,9 @@ pub struct Run {
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     #[serde(default)]
     pub background: Vec<BackgroundApp>,
+    /// Czekanie gry na procesor, pominięte odświeżenia ekranu, DPC/ISR przed zacięciami.
+    #[serde(default)]
+    pub diag: Option<crate::stutter::Report>,
 }
 
 /// Historia pomiarów (najnowsze na początku).
@@ -1127,7 +1158,16 @@ mod sys {
     /// pliku, Irp, czas odpowiedzi dysku w tikach (od 40 bajtu) i wątek,
     /// który zlecił odczyt (od 48 bajtu).
     const DISK_IO: GUID = GUID::from_u128(0x3D6FA8D4_FE05_11D0_9DDA_00C04FD7BA7C);
+    /// Rejestrator jądra: wątki - przełączenie kontekstu (CSwitch, kod 36:
+    /// nowy wątek u32, stary wątek u32, priorytety, stan C rdzenia na 10 bajcie)
+    /// i wątek gotowy do pracy (ReadyThread, kod 50: wątek u32).
+    const THREAD: GUID = GUID::from_u128(0x3D6FA8D1_FE05_11D0_9DDA_00C04FD7BA7C);
+    const OP_CSWITCH: u8 = 36;
+    const OP_READY: u8 = 50;
     const FLAG_DISK_IO: u32 = 0x100;
+    /// Przełączenia kontekstu (CSwitch) i wątki gotowe do pracy (ReadyThread).
+    const FLAG_CSWITCH: u32 = 0x10;
+    const FLAG_DISPATCHER: u32 = 0x800;
     const OP_DISK_READ: u8 = 10;
 
     /// Sesja śledzenia: klatki i pliki (zwykła) albo zdarzenia jądra (systemowa).
@@ -1166,7 +1206,12 @@ mod sys {
             // Własna sesja systemowa: DPC, przerwania, twarde błędy stron.
             props.p.LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
             props.p.EnableFlags = EVENT_TRACE_FLAG(
-                EVENT_TRACE_FLAG_DPC.0 | EVENT_TRACE_FLAG_INTERRUPT.0 | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS.0 | FLAG_DISK_IO,
+                EVENT_TRACE_FLAG_DPC.0
+                    | EVENT_TRACE_FLAG_INTERRUPT.0
+                    | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS.0
+                    | FLAG_DISK_IO
+                    | FLAG_CSWITCH
+                    | FLAG_DISPATCHER,
             );
         }
         props.p.BufferSize = 256;
@@ -1257,6 +1302,7 @@ mod sys {
                     let independent = field("IndependentFlip").is_some_and(|v| v != 0);
                     if let Some(pid) = c.context.display.state(luid, count as u32, bind, state, independent) {
                         c.context.latency.displayed(pid, h.TimeStamp);
+                        c.context.sched.shown(pid, h.TimeStamp);
                     }
                 }
             }
@@ -1343,6 +1389,64 @@ mod sys {
 
         // Jądro: twarde błędy stron oraz DPC/ISR (czas wejścia, adres procedury).
         let opcode = h.EventDescriptor.Opcode;
+        if h.ProviderId == THREAD {
+            // Tysiące zdarzeń na sekundę: mapa gotowych wątków jest w pamięci
+            // wątku odbierającego (zdarzenia sesji przychodzą po kolei), a
+            // blokada zbieracza tylko przy długim czekaniu.
+            thread_local! {
+                // Wątek gotowy do pracy: od kiedy i kto go wybudził (proces).
+                static READY: std::cell::RefCell<HashMap<u32, (i64, u32)>> = std::cell::RefCell::new(HashMap::new());
+                // Wątek, który oddał procesor, czekając na coś: od kiedy i na co.
+                static OUT: std::cell::RefCell<HashMap<u32, (i64, u8)>> = std::cell::RefCell::new(HashMap::new());
+            }
+            let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+            match opcode {
+                OP_READY => {
+                    let Some(tid) = u32_at(data, 0) else { return };
+                    READY.with(|r| {
+                        let mut r = r.borrow_mut();
+                        if r.len() > 200_000 {
+                            r.clear();
+                        }
+                        r.entry(tid).or_insert((h.TimeStamp, h.ProcessId));
+                    });
+                    // Czekanie na zdarzenie: od oddania procesora do wybudzenia.
+                    if let Some((out, reason)) = OUT.with(|o| o.borrow_mut().remove(&tid)) {
+                        let ms = ((h.TimeStamp - out) as f64 * per_tick) as f32;
+                        if (crate::stutter::BLOCK_MS..1000.0).contains(&ms) {
+                            if let Ok(mut c) = collector.lock() {
+                                c.context.sched.block(crate::stutter::Block { at: h.TimeStamp, ms, tid, reason, readier: h.ProcessId, pid: 0 });
+                            }
+                        }
+                    }
+                }
+                OP_CSWITCH => {
+                    let (Some(new), Some(old)) = (u32_at(data, 0), u32_at(data, 4)) else { return };
+                    // Stary wątek przechodzi w czekanie (stan 5): zapamiętujemy powód.
+                    if data.get(14) == Some(&5) && old != crate::stutter::IDLE {
+                        let reason = data.get(12).copied().unwrap_or(0);
+                        OUT.with(|o| {
+                            let mut o = o.borrow_mut();
+                            if o.len() > 200_000 {
+                                o.clear();
+                            }
+                            o.insert(old, (h.TimeStamp, reason));
+                        });
+                    }
+                    let Some((readied, readier)) = READY.with(|r| r.borrow_mut().remove(&new)) else { return };
+                    let ms = ((h.TimeStamp - readied) as f64 * per_tick) as f32;
+                    if (crate::stutter::WAIT_MS..1000.0).contains(&ms) {
+                        let cstate = data.get(10).copied().unwrap_or(0);
+                        if let Ok(mut c) = collector.lock() {
+                            c.context.sched.wait(crate::stutter::Wait { at: h.TimeStamp, ms, tid: new, taker: old, cstate, pid: 0, taker_pid: 0 });
+                        }
+                    }
+                    let _ = readier;
+                }
+                _ => {}
+            }
+            return;
+        }
         if h.ProviderId == DISK_IO {
             if let (OP_DISK_READ, Some(ticks)) = (opcode, u64_at(data, 40)) {
                 // Szybkie odczyty odrzucamy przed wzięciem blokady.
@@ -1369,6 +1473,10 @@ mod sys {
                 if ms >= 0.25 {
                     if let Ok(mut c) = collector.lock() {
                         c.context.dpc(h.TimeStamp, ms, routine);
+                        if ms >= 1.0 {
+                            let cpu = unsafe { r.BufferContext.Anonymous.ProcessorIndex };
+                            c.context.sched.dpc(crate::stutter::Dpc { end: h.TimeStamp, ms, routine, kind: opcode - 66, cpu });
+                        }
                     }
                 }
             }
@@ -1562,6 +1670,8 @@ pub struct Live {
     pub latency: Option<crate::latency::Summary>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
+    /// Czekanie gry na procesor, pominięte odświeżenia ekranu, DPC/ISR przed zacięciami.
+    pub diag: Option<crate::stutter::Report>,
 }
 
 #[cfg(windows)]
@@ -1614,6 +1724,8 @@ pub struct Meter {
     inspection: Arc<Mutex<Inspection>>,
     pub history: History,
     pub error: Option<String>,
+    /// Okres odświeżania głównego ekranu (ms), odczytany przy Start.
+    refresh_ms: Option<f32>,
 }
 
 /// Co wczytała mierzona gra: nakładki z jej listy bibliotek i tryb Steam
@@ -1666,6 +1778,7 @@ impl Default for Meter {
             inspection: Arc::default(),
             history: History::load(),
             error: None,
+            refresh_ms: None,
         }
     }
 }
@@ -1726,6 +1839,7 @@ impl Meter {
             Ok(t) => {
                 self.trace = Some(t);
                 self.started = Some(Instant::now());
+                self.refresh_ms = crate::stutter::refresh_period_ms();
                 self.error = None;
                 self.live = Live::default();
                 self.ticked = None;
@@ -1783,6 +1897,7 @@ impl Meter {
                 live.graph = graph(c.frames(pid), GRAPH_COLUMNS);
                 let modules = &self.modules;
                 live.causes = c.causes(pid, &|routine| crate::dpc::driver_of(modules, routine));
+                live.diag = Some(c.diag(pid, self.refresh_ms, &|routine| crate::dpc::driver_of(modules, routine)));
             }
             live.log = c.context.log_notes();
             live.memory = c.context.memory;
@@ -1930,6 +2045,7 @@ impl Meter {
             display: live.display,
             latency: live.latency,
             background: live.background,
+            diag: live.diag,
         };
         self.history.push(run.clone());
         Some(run)
@@ -2642,6 +2758,61 @@ mod cause_tests {
 #[cfg(all(test, windows))]
 mod context_live {
     use super::*;
+
+    /// Czekanie wątków na procesor przy zajętych rdzeniach (administrator):
+    /// `cargo test stutter_waits_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn stutter_waits_live() {
+        // Wątki zajmujące wszystkie rdzenie i jeden wątek „gry”, który co 2 ms
+        // śpi i budzi się - jego czekanie na procesor musi trafić do zdarzeń.
+        let trace = Trace::start().expect("trace (administrator)");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let mut hogs = Vec::new();
+        for _ in 0..cpus * 2 {
+            let s = stop.clone();
+            hogs.push(std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                    x = x.wrapping_mul(31).wrapping_add(1);
+                }
+                x
+            }));
+        }
+        let game = std::thread::spawn(|| {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetCurrentThreadId() -> u32;
+            }
+            for _ in 0..1500 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            unsafe { GetCurrentThreadId() }
+        });
+        let tid = game.join().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in hogs {
+            let _ = h.join();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let mut c = trace.collector.lock().unwrap();
+        let s = &mut c.context.sched;
+        let own: Vec<&crate::stutter::Wait> = s.waits.iter().filter(|w| w.tid == tid).collect();
+        let idle = s.waits.iter().filter(|w| w.taker == crate::stutter::IDLE).count();
+        let longest = own.iter().map(|w| w.ms).fold(0.0f32, f32::max);
+        eprintln!(
+            "waits >= 1 ms: {} (from idle cores: {}, deepest C{}), test thread: {} waits, longest {:.1} ms; long DPC/ISR: {}",
+            s.waits.len(),
+            idle,
+            s.waits.iter().map(|w| w.cstate).max().unwrap_or(0),
+            own.len(),
+            longest,
+            s.dpcs.len()
+        );
+        eprintln!("blocked waits >= 4 ms: {} (test thread: {})", s.blocks.len(), s.blocks.iter().filter(|b| b.tid == tid).count());
+        assert!(!own.is_empty(), "the test thread's waits for the CPU were not recorded");
+    }
 
     /// Zdarzenia tła na tym komputerze przez 6 s (administrator): DPC, błędy
     /// stron i operacje na plikach. `cargo test fps_context_live -- --ignored --nocapture`.

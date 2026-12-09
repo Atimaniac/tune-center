@@ -1,6 +1,6 @@
 //! Test ustawień na wbudowanym teście Tune Mark (TUNE > Test ustawień).
 //!
-//! Dla każdego wybranego ustawienia program robi przebiegi naprzemiennie:
+//! Dla każdego wybranego ustawienia program robi przebieg rozgrzewkowy (nie liczy się), potem przebiegi naprzemiennie:
 //! bez zmiany - ze zmianą - bez zmiany - ze zmianą (ABAB). Naprzemienność
 //! usuwa wpływ nagrzewania się karty i procesora, a dwa przebiegi każdego
 //! wariantu pokazują rozrzut między przebiegami. Po teście każde ustawienie
@@ -381,14 +381,14 @@ pub struct Candidate {
 /// Ustawienia, które nie nadają się do testu na teście karty: sieć, mysz,
 /// podświetlenie, start Windows i usługi (zmiana nie działa od razu albo
 /// nie dotyczy testu).
-const SKIP: &[&str] = &["nic_power", "nic_moderation", "nic_eee", "mouse_accel", "dynamic_lighting", "fast_startup", "sysmain", "mouse_background", "fth"];
+const SKIP: &[&str] = &["nic_power", "nic_moderation", "nic_eee", "mouse_accel", "dynamic_lighting", "fast_startup", "sysmain", "mouse_background", "fth", "audio_latency"];
 
 /// Kandydaci z listy strony System: tylko bez restartu, z odczytanym stanem.
 pub fn candidates(items: &[crate::tune::Item]) -> Vec<Candidate> {
     use crate::tune::State;
     items
         .iter()
-        .filter(|i| !i.restart && !SKIP.contains(&i.key.as_str()) && !i.key.starts_with("msi:"))
+        .filter(|i| !i.restart && !SKIP.contains(&i.key.as_str()) && !i.key.starts_with("msi:") && !i.key.starts_with("spread:"))
         .filter_map(|i| {
             let optimized = match &i.state {
                 State::Optimized(_) => true,
@@ -449,7 +449,7 @@ impl Runner {
             s.running = true;
             s.message = None;
             s.done = 0;
-            s.total = list.len() * RUNS * 2;
+            s.total = list.len() * (RUNS * 2 + 1);
         }
         self.stop.store(false, Relaxed);
         let (shared, stop) = (self.shared.clone(), self.stop.clone());
@@ -471,7 +471,7 @@ impl Runner {
 
 /// Szacowany czas testu (minuty) dla liczby ustawień.
 pub fn minutes(settings: usize) -> u64 {
-    (settings as u64 * RUNS as u64 * 2 * RUN_SECS).div_ceil(60)
+    (settings as u64 * (RUNS as u64 * 2 + 1) * RUN_SECS).div_ceil(60)
 }
 
 /// Globalny limit FPS sterownika NVIDIA (Max Frame Rate) zdjęty na czas
@@ -551,8 +551,25 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
             cpu_bound: opts.cpu_bound,
             ..Default::default()
         };
+        // Rozgrzewka (nie liczy się): pierwszy przebieg wychodzi o kilka %
+        // gorzej niż kolejne (zmierzone: ok. 4 % niższy wynik Tune Mark), co
+        // zawyżało każdą zmianę testowaną po nim.
+        if !stop.load(Relaxed) {
+            if let Ok(mut s) = shared.lock() {
+                set(&mut s, crate::trf!("{}: rozgrzewka (nie liczy się)", "{}: warm-up (not counted)", c.name));
+            }
+            wake();
+            if let Err(e) = run_once(opts, stop) {
+                o.error = Some(e);
+            }
+            if let Ok(mut s) = shared.lock() {
+                s.done += 1;
+            }
+            wake();
+        }
         // Naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą.
-        'runs: for round in 0..RUNS {
+        let warm_failed = o.error.is_some();
+        'runs: for round in 0..if warm_failed { 0 } else { RUNS } {
             for changed in [false, true] {
                 if stop.load(Relaxed) {
                     break 'runs;
@@ -653,8 +670,8 @@ impl Page {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(
                 RichText::new(tr(
-                    "Sprawdza, czy ustawienie naprawdę coś zmienia na tym komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie 4 razy naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą - naprzemienność usuwa wpływ nagrzewania, a dwa przebiegi wariantu pokazują rozrzut. W tle mierzone są: klatki i opóźnienie (jak na stronie FPS), reakcja systemu (wątek budzony co 1 ms - o ile Windows się spóźnia; od tego zależy też obsługa myszy), najdłuższe DPC/ISR sterowników i moc karty. Zmiana jest „wyraźna”, gdy przekracza próg i rozrzut między przebiegami. Po teście każde ustawienie wraca do stanu sprzed testu. Testowane są tylko ustawienia ze strony System działające bez restartu. Globalny limit FPS sterownika NVIDIA jest na czas testu zdejmowany i potem przywracany. Test zajmuje cały ekran - nie używaj w tym czasie komputera.",
-                    "Checks whether a setting really changes anything on this computer. For each chosen setting the Tune Mark benchmark runs 4 times alternating: unchanged, changed, unchanged, changed - alternating removes the effect of warming up, and two runs per variant show the spread. In the background it measures frames and latency (as on the FPS page), system response (a thread woken every 1 ms - how late Windows is; mouse handling depends on the same), the longest driver DPC/ISR and GPU power. A change is \"clear\" when it exceeds both a threshold and the spread between runs. Afterwards every setting returns to its state from before the test. Only System page settings that work without a restart are tested. The NVIDIA driver's global FPS limit is removed for the test and restored afterwards. The benchmark takes the whole screen - do not use the computer meanwhile.",
+                    "Sprawdza, czy ustawienie naprawdę coś zmienia na tym komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie najpierw raz na rozgrzewkę (nie liczy się - pierwszy przebieg wychodzi o kilka % gorzej), potem 4 razy naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą - naprzemienność usuwa wpływ nagrzewania, a dwa przebiegi wariantu pokazują rozrzut. W tle mierzone są: klatki i opóźnienie (jak na stronie FPS), reakcja systemu (wątek budzony co 1 ms - o ile Windows się spóźnia; od tego zależy też obsługa myszy), najdłuższe DPC/ISR sterowników i moc karty. Zmiana jest „wyraźna”, gdy przekracza próg i rozrzut między przebiegami. Po teście każde ustawienie wraca do stanu sprzed testu. Testowane są tylko ustawienia ze strony System działające bez restartu. Globalny limit FPS sterownika NVIDIA jest na czas testu zdejmowany i potem przywracany. Test zajmuje cały ekran - nie używaj w tym czasie komputera.",
+                    "Checks whether a setting really changes anything on this computer. For each chosen setting the Tune Mark benchmark first runs once to warm up (not counted - the first run comes out a few % worse), then 4 times alternating: unchanged, changed, unchanged, changed - alternating removes the effect of warming up, and two runs per variant show the spread. In the background it measures frames and latency (as on the FPS page), system response (a thread woken every 1 ms - how late Windows is; mouse handling depends on the same), the longest driver DPC/ISR and GPU power. A change is \"clear\" when it exceeds both a threshold and the spread between runs. Afterwards every setting returns to its state from before the test. Only System page settings that work without a restart are tested. The NVIDIA driver's global FPS limit is removed for the test and restored afterwards. The benchmark takes the whole screen - do not use the computer meanwhile.",
                 ))
                 .small()
                 .color(muted()),
@@ -854,8 +871,8 @@ mod tests {
 
     #[test]
     fn time_estimate() {
-        assert_eq!(minutes(1), 6);
-        assert_eq!(minutes(10), 54);
+        assert_eq!(minutes(1), 7);
+        assert_eq!(minutes(10), 67);
     }
 }
 

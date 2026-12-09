@@ -697,6 +697,21 @@ fn reg_state(t: &RegTweak, path: &str) -> State {
 
 /// Wartość ustawienia planu zasilania po ludzku.
 fn power_text(key: &str, v: u32) -> String {
+    if key == "cpu_incpol" {
+        let name = match v {
+            0 => crate::i18n::tr("stopniowo do stanu idealnego", "step by step to the ideal state"),
+            1 => crate::i18n::tr("o jeden stan", "one state at a time"),
+            2 => crate::i18n::tr("od razu najwyższy stan", "highest state at once"),
+            _ => crate::i18n::tr("idealny, szybciej", "ideal, faster"),
+        };
+        return crate::trf!("{name} (indeks {v})", "{name} (index {v})");
+    }
+    if key == "cpu_headroom" {
+        return crate::trf!("budzenie rdzenia od {v}% zajęcia", "core wakes at {v}% load");
+    }
+    if key == "cpu_min100" {
+        return crate::trf!("minimalny stan procesora {v}%", "minimum processor state {v}%");
+    }
     if key == "cpu_perfcheck" {
         return crate::trf!("co {v} ms", "every {v} ms");
     }
@@ -1214,12 +1229,165 @@ fn memory_compression_set(on: bool) -> Result<(), String> {
 // ---- tryb MSI przerwań
 
 #[cfg(windows)]
-mod devices {
+pub(crate) mod devices {
     use super::reg;
 
     #[link(name = "cfgmgr32")]
     extern "system" {
         fn CM_Locate_DevNodeW(dev: *mut u32, id: *const u16, flags: u32) -> u32;
+    }
+
+    /// Faktyczny tryb przerwań urządzenia PCI.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Irq {
+        /// Przerwanie liniowe (może być współdzielone z innymi urządzeniami).
+        Line(u32),
+        Msi(usize),
+        MsiX(usize),
+    }
+
+    /// Bity `DEVPKEY_PciDevice_InterruptSupport`: liniowe, MSI, MSI-X.
+    pub const SUPPORT_MSI: u32 = 0x2;
+    pub const SUPPORT_MSIX: u32 = 0x4;
+
+    /// Tryb z przydzielonych przerwań: numery przerwań komunikatów (MSI) są
+    /// w Windows ujemne jako liczby 32-bitowe ze znakiem, liniowe - nieujemne.
+    /// Przy kilku komunikatach i obsłudze MSI-X Windows używa MSI-X.
+    pub fn irq_mode(support: u32, allocated: &[u64]) -> Option<Irq> {
+        let messages = allocated.iter().filter(|a| (**a as u32 as i32) < 0).count();
+        if messages > 0 {
+            return Some(if support & SUPPORT_MSIX != 0 { Irq::MsiX(messages) } else { Irq::Msi(messages) });
+        }
+        allocated.first().map(|a| Irq::Line(*a as u32))
+    }
+
+    /// Opis trybu przerwań i możliwości urządzenia, np. „teraz: MSI-X, 8
+    /// komunikatów (urządzenie: MSI-X, do 32)”.
+    pub fn irq_text(mode: Option<Irq>, support: u32, max: Option<u32>) -> String {
+        let now = match mode {
+            Some(Irq::Line(n)) => crate::trf!("przerwanie liniowe (IRQ {n})", "line-based interrupt (IRQ {n})"),
+            Some(Irq::Msi(n)) => crate::trf!("MSI, komunikaty: {n}", "MSI, messages: {n}"),
+            Some(Irq::MsiX(n)) => crate::trf!("MSI-X, komunikaty: {n}", "MSI-X, messages: {n}"),
+            None => crate::i18n::tr("brak przydzielonych przerwań", "no interrupts assigned").to_owned(),
+        };
+        let can = if support & SUPPORT_MSIX != 0 {
+            "MSI-X"
+        } else if support & SUPPORT_MSI != 0 {
+            "MSI"
+        } else {
+            crate::i18n::tr("tylko liniowe", "line-based only")
+        };
+        let max = max.filter(|m| *m > 0 && support & (SUPPORT_MSI | SUPPORT_MSIX) != 0).map(|m| crate::trf!(", do {m}", ", up to {m}")).unwrap_or_default();
+        crate::trf!("teraz: {now} (urządzenie: {can}{max})", "now: {now} (device: {can}{max})")
+    }
+
+    /// Obsługa przerwań, maksymalna liczba komunikatów i przydzielone
+    /// przerwania urządzenia `id` (tylko odczyt: Menedżer konfiguracji).
+    pub fn interrupts(id: &str) -> Option<(u32, Option<u32>, Vec<u64>)> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+        use windows::Win32::Devices::Properties::DEVPROPTYPE;
+        use windows::Win32::Foundation::DEVPROPKEY;
+        const PCI: windows::core::GUID = windows::core::GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62);
+        let w: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dev = 0u32;
+        // SAFETY: zapytania Menedżera konfiguracji o własne bufory; uchwyty
+        // konfiguracji i zasobów zwalniane w pętli.
+        unsafe {
+            if CM_Locate_DevNodeW(&mut dev, windows::core::PCWSTR(w.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+                return None;
+            }
+            let prop = |pid: u32| -> Option<u32> {
+                let key = DEVPROPKEY { fmtid: PCI, pid };
+                let mut ty = DEVPROPTYPE::default();
+                let mut v = 0u32;
+                let mut size = 4u32;
+                (CM_Get_DevNode_PropertyW(dev, &key, &mut ty, Some((&mut v as *mut u32).cast()), &mut size, 0) == CR_SUCCESS).then_some(v)
+            };
+            let support = prop(14).unwrap_or(0);
+            let max = prop(15);
+            let mut irqs = Vec::new();
+            let mut conf = 0usize;
+            if CM_Get_First_Log_Conf(Some(&mut conf), dev, ALLOC_LOG_CONF) == CR_SUCCESS {
+                let mut res = conf;
+                let mut first = true;
+                loop {
+                    let mut next = 0usize;
+                    if CM_Get_Next_Res_Des(&mut next, res, ResType_IRQ, None, 0) != CR_SUCCESS {
+                        break;
+                    }
+                    if !first {
+                        let _ = CM_Free_Res_Des_Handle(res);
+                    }
+                    first = false;
+                    res = next;
+                    let mut size = 0u32;
+                    if CM_Get_Res_Des_Data_Size(&mut size, res, 0) == CR_SUCCESS && size as usize >= std::mem::size_of::<IRQ_DES_64>() {
+                        let mut buf = vec![0u8; size as usize];
+                        if CM_Get_Res_Des_Data(res, buf.as_mut_ptr().cast(), size, 0) == CR_SUCCESS {
+                            let des = std::ptr::read_unaligned(buf.as_ptr() as *const IRQ_DES_64);
+                            irqs.push(des.IRQD_Alloc_Num as u64);
+                        }
+                    }
+                }
+                if !first {
+                    let _ = CM_Free_Res_Des_Handle(res);
+                }
+                let _ = CM_Free_Log_Conf_Handle(conf);
+            }
+            Some((support, max, irqs))
+        }
+    }
+
+    /// Łącze PCI Express: (prędkość teraz, szerokość teraz, prędkość maks.,
+    /// szerokość maks.). Prędkość w kodowaniu PCIe: 1 - Gen1 (2,5 GT/s),
+    /// 2 - Gen2 (5), 3 - Gen3 (8), 4 - Gen4 (16), 5 - Gen5 (32), 6 - Gen6
+    /// (64); szerokość to liczba linii (x1-x32).
+    pub fn pcie_link(id: &str) -> Option<(u32, u32, u32, u32)> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+        use windows::Win32::Devices::Properties::DEVPROPTYPE;
+        use windows::Win32::Foundation::DEVPROPKEY;
+        const PCI: windows::core::GUID = windows::core::GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62);
+        let w: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dev = 0u32;
+        // SAFETY: odczyt właściwości urządzenia do własnych zmiennych.
+        unsafe {
+            if CM_Locate_DevNodeW(&mut dev, windows::core::PCWSTR(w.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+                return None;
+            }
+            let prop = |pid: u32| -> Option<u32> {
+                let key = DEVPROPKEY { fmtid: PCI, pid };
+                let mut ty = DEVPROPTYPE::default();
+                let mut v = 0u32;
+                let mut size = 4u32;
+                (CM_Get_DevNode_PropertyW(dev, &key, &mut ty, Some((&mut v as *mut u32).cast()), &mut size, 0) == CR_SUCCESS).then_some(v)
+            };
+            Some((prop(9)?, prop(10)?, prop(11)?, prop(12)?))
+        }
+    }
+
+    /// Łącze PCIe karty graficznej (najszersze łącze wśród kart): ID i odczyt.
+    pub fn gpu_link() -> Option<(u32, u32, u32, u32)> {
+        list()
+            .into_iter()
+            .filter(|d| d.class == "Display")
+            .filter_map(|d| pcie_link(&d.id))
+            .filter(|l| l.3 > 0)
+            .max_by_key(|l| (l.3, l.2))
+    }
+
+    /// Opis łącza: „Gen4 x16 (maks. Gen4 x16)”.
+    pub fn link_text(l: (u32, u32, u32, u32)) -> String {
+        let (speed, width, max_speed, max_width) = l;
+        crate::trf!(
+            "teraz Gen{speed} x{width} (maks. Gen{max_speed} x{max_width})",
+            "now Gen{speed} x{width} (max Gen{max_speed} x{max_width})"
+        )
+    }
+
+    /// Czy łącze jest węższe niż możliwe (np. karta x16 na x8) - tego karta
+    /// nie zmienia w spoczynku, w przeciwieństwie do prędkości.
+    pub fn link_narrow(l: (u32, u32, u32, u32)) -> bool {
+        l.1 > 0 && l.1 < l.3
     }
 
     /// Urządzenie PCI z możliwą obsługą MSI.
@@ -1258,6 +1426,8 @@ mod devices {
                     "{4d36e972-e325-11ce-bfc1-08002be10318}" => "Net",
                     "{4d36e96c-e325-11ce-bfc1-08002be10318}" => "Media",
                     "{36fc9e60-c465-11cf-8056-444553540000}" => "USB",
+                    // Kontrolery pamięci masowej - dyski NVMe (sterownik StorNVMe).
+                    "{4d36e97b-e325-11ce-bfc1-08002be10318}" => "Storage",
                     _ => "",
                 }
                 .to_owned();
@@ -1858,6 +2028,34 @@ const POWER_TWEAKS: &[(&str, &str, &str, u32, u32)] = &[
         0,
         100,
     ),
+    // PERFINCPOL (dokumentacja Microsoftu dla OEM): jak Windows podnosi
+    // taktowanie - 0 stopniowo do stanu idealnego, 2 od razu do najwyższego.
+    (
+        "cpu_incpol",
+        "54533251-82be-4824-96c1-47b60b740d00",
+        "465e1f50-b610-473a-ab58-00d1077dc418",
+        2,
+        0,
+    ),
+    // CPHEADROOM: zajęcie najmniej obciążonego rdzenia, od którego Windows
+    // budzi kolejny rdzeń (domyślnie 50 %); niżej - wcześniej.
+    (
+        "cpu_headroom",
+        "54533251-82be-4824-96c1-47b60b740d00",
+        "f735a673-2066-4f80-a0c5-ddee0cf1bf5d",
+        10,
+        50,
+    ),
+    // Minimalny stan procesora 100 % - to ustawia przykład profilu GameMode
+    // z dokumentacji Microsoftu (profil Trybu gry działa tylko w laptopach
+    // z włączoną przez producenta obsługą).
+    (
+        "cpu_min100",
+        "54533251-82be-4824-96c1-47b60b740d00",
+        "893dee8e-2bef-41e0-89c6-b55d0929964c",
+        100,
+        5,
+    ),
 ];
 
 /// Plan "Ultimate Performance" (ukryty wzorzec Windows).
@@ -1886,26 +2084,30 @@ fn is_ultimate(g: &power::Guid) -> bool {
 /// i czy program go trzyma.
 #[cfg(windows)]
 fn audio_state() -> State {
-    use crate::audio_latency::{ms_text, periods, wanted};
-    let p = match periods() {
-        Ok(p) => p,
-        Err(e) => return State::Unknown(e),
-    };
-    if !p.shortens() {
-        return State::Unsupported(format!(
-            "{} ({} ms)",
-            text(
-                "sterownik domyślnego wyjścia dźwięku nie obsługuje okresu krótszego niż domyślny",
-                "the default audio output's driver supports no period shorter than the default",
-            ),
-            ms_text(p.default_ms)
+    use crate::audio_latency::{any_shortens, endpoint_text, endpoints, wanted};
+    let list = endpoints();
+    if list.is_empty() {
+        return State::Unknown(text("brak aktywnych urządzeń dźwięku", "no active audio devices"));
+    }
+    // Urządzenia domyślne (wyjście, wyjście do rozmów, mikrofon) - na nich
+    // program trzyma krótszy okres; pozostałe tylko do informacji.
+    let lines: Vec<String> = list.iter().filter(|e| e.default).map(endpoint_text).collect();
+    let others: Vec<String> = list.iter().filter(|e| !e.default).map(endpoint_text).collect();
+    let mut summary = lines.join("; ");
+    if !others.is_empty() {
+        summary.push_str(&crate::trf!("; inne: {}", "; others: {}", others.join("; ")));
+    }
+    if !any_shortens(&list) {
+        return State::Unsupported(crate::trf!(
+            "sterowniki domyślnych urządzeń nie obsługują krótszego okresu - {summary}",
+            "the default devices' drivers support no shorter period - {summary}"
         ));
     }
-    let now = format!("{} ms", ms_text(p.current_ms));
-    if wanted() && p.at_min() {
-        State::Optimized(format!("{now} ({} {} ms)", text("domyślnie", "default"), ms_text(p.default_ms)))
+    let all_short = list.iter().filter(|e| e.default && e.periods.shortens()).all(|e| e.periods.at_min());
+    if wanted() && all_short {
+        State::Optimized(summary)
     } else {
-        State::Default(format!("{now} ({} {} ms)", text("możliwe", "possible"), ms_text(p.min_ms)))
+        State::Default(summary)
     }
 }
 
@@ -2063,6 +2265,27 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
                     "The same for the second threshold: after 2 s of idle the drive may enter a deeper state, and returning from it takes up to 100 ms. A value of 0 ms rules that out. Applies to the active power plan (AC power).",
                 ),
             ),
+            "cpu_incpol" => (
+                text("Procesor: od razu najwyższe taktowanie (PERFINCPOL)", "CPU: highest clock at once (PERFINCPOL)"),
+                crate::i18n::tr(
+                    "Gdy rośnie obciążenie, Windows podnosi taktowanie od razu do najwyższego stanu zamiast stopniowo (zasada „Rakieta” z dokumentacji Microsoftu). Może skrócić pierwsze klatki po nagłym obciążeniu; nieco więcej energii. Ustawienie ukryte, dostrojone przez producentów procesorów - zmierz w teście ustawień (Tune Mark) przed i po. Dotyczy aktywnego planu zasilania.",
+                    "When the load rises, Windows raises the clock to the highest state at once instead of step by step (the \"Rocket\" policy from Microsoft's documentation). It may shorten the first frames after a sudden load; slightly more power. A hidden setting tuned by processor vendors - measure it in the setting test (Tune Mark) before and after. Applies to the active power plan.",
+                ),
+            ),
+            "cpu_headroom" => (
+                text("Procesor: wcześniejsze budzenie rdzeni (CPHEADROOM 10 %)", "CPU: waking cores earlier (CPHEADROOM 10%)"),
+                crate::i18n::tr(
+                    "Windows budzi kolejny uśpiony (zaparkowany) rdzeń, gdy najmniej zajęty z aktywnych przekroczy ten próg - domyślnie 50 %, tu 10 %. Rdzenie są gotowe wcześniej, zanim wątki gry zaczną na nie czekać. Ma znaczenie, gdy parkowanie rdzeni jest włączone. Zmierz w teście ustawień (Tune Mark). Dotyczy aktywnego planu zasilania.",
+                    "Windows wakes another sleeping (parked) core when the least busy active one goes over this threshold - 50% by default, 10% here. Cores are ready sooner, before the game's threads start waiting for them. It matters when core parking is on. Measure it in the setting test (Tune Mark). Applies to the active power plan.",
+                ),
+            ),
+            "cpu_min100" => (
+                text("Procesor: minimalny stan 100 % (jak profil GameMode)", "CPU: minimum state 100% (like the GameMode profile)"),
+                crate::i18n::tr(
+                    "Procesor nie obniża taktowania poniżej nominalnego. To samo ustawia przykład profilu „GameMode” w dokumentacji Microsoftu - sam profil Trybu gry Windows stosuje tylko w laptopach, którym producent go włączył. Wyższy pobór mocy i temperatura w spoczynku. Zmierz w teście ustawień (Tune Mark). Dotyczy aktywnego planu zasilania.",
+                    "The processor does not lower its clock below nominal. The \"GameMode\" profile example in Microsoft's documentation sets the same - Windows applies the Game Mode profile itself only on laptops whose maker enabled it. Higher power draw and temperature at idle. Measure it in the setting test (Tune Mark). Applies to the active power plan.",
+                ),
+            ),
             _ => (
                 text("Procesor: parkowanie rdzeni E wyłączone", "CPU: E-core parking off"),
                 crate::i18n::tr(
@@ -2071,9 +2294,24 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
                 ),
             ),
         };
+        // NVMe: stany zasilania dysków z ich opisu (ile trwa powrót z uśpienia).
+        let extra = if *key == "nvme_latency" {
+            crate::disks::nvme_power().iter().map(|p| format!("; {}", crate::disks::nvme_text(p))).collect::<String>()
+        } else {
+            String::new()
+        };
+        // Tryb autonomiczny (PERFAUTONOMOUS, np. Intel Speed Shift): procesor sam
+        // wybiera taktowanie, a Windows nie stosuje zasady podnoszenia (dokumentacja
+        // Microsoftu: „not applicable when autonomous mode is enabled”).
+        let autonomous = *key == "cpu_incpol"
+            && power::read_ac(&power::Guid::parse(sub), &power::Guid::parse("8baa4a8a-14c6-4451-8e8b-14bdbd197537")) == Some(1);
         let state = match power::read_ac(&power::Guid::parse(sub), &power::Guid::parse(setting)) {
-            Some(v) if v == *optimized => State::Optimized(power_text(key, v)),
-            Some(v) => State::Default(power_text(key, v)),
+            _ if autonomous => State::Unsupported(text(
+                "procesor sam steruje taktowaniem (tryb autonomiczny, np. Intel Speed Shift) - Windows nie stosuje tej zasady; o taktowaniu decyduje wtedy preferencja energii (EPP)",
+                "the processor controls its clock itself (autonomous mode, e.g. Intel Speed Shift) - Windows does not apply this policy; the energy preference (EPP) decides the clock then",
+            )),
+            Some(v) if v == *optimized => State::Optimized(power_text(key, v) + &extra),
+            Some(v) => State::Default(power_text(key, v) + &extra),
             // Część planów (np. po zmianach producenta płyty) nie ma tego ustawienia.
             None => State::Unsupported(text(
                 "aktywny plan zasilania nie ma tego ustawienia",
@@ -2085,7 +2323,7 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             name,
             desc,
             // Sprawdzanie wydajności nie ma potwierdzenia w pomiarach - do przetestowania.
-            group: if *key == "cpu_perfcheck" { Group::Test } else { Group::Proven },
+            group: if matches!(*key, "cpu_perfcheck" | "cpu_incpol" | "cpu_headroom" | "cpu_min100") { Group::Test } else { Group::Proven },
             restart: false,
             state,
             warning: None,
@@ -2225,16 +2463,22 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
     // --- grupa B
     for d in devices::list() {
         let path = devices::msi_path(&d.id);
+        // Faktyczny tryb przerwań teraz (po restarcie zmiana MSISupported działa).
+        let irq = devices::interrupts(&d.id);
+        let now = irq
+            .as_ref()
+            .map(|(support, max, irqs)| devices::irq_text(devices::irq_mode(*support, irqs), *support, *max))
+            .map(|t| format!("; {t}"))
+            .unwrap_or_default();
+        // Karta sieciowa albo dysk z obsługą wielu komunikatów, który dostał
+        // jeden: wszystkie przerwania trafiają na jeden rdzeń.
+        let multi = irq.as_ref().is_some_and(|(support, max, _)| support & devices::SUPPORT_MSIX != 0 && max.unwrap_or(0) > 1);
+        let single = irq.as_ref().is_some_and(|(support, _, irqs)| matches!(devices::irq_mode(*support, irqs), Some(devices::Irq::MsiX(1)) | Some(devices::Irq::Msi(1))));
+        let one_message = matches!(d.class.as_str(), "Net" | "Storage") && multi && single;
         let state = match reg::get_dword(reg::HKLM, &path, "MSISupported") {
-            Some(1) => State::Optimized(text(
-                "MSISupported = 1 - MSI włączone",
-                "MSISupported = 1 - MSI on",
-            )),
-            Some(v) => State::Default(format!("MSISupported = {v}")),
-            None => State::Default(text(
-                "tryb przerwań wg sterownika",
-                "interrupt mode chosen by the driver",
-            )),
+            Some(1) => State::Optimized(text("MSISupported = 1 - MSI włączone", "MSISupported = 1 - MSI on") + &now),
+            Some(v) => State::Default(format!("MSISupported = {v}{now}")),
+            None => State::Default(text("tryb przerwań wg sterownika", "interrupt mode chosen by the driver") + &now),
         };
         items.push(Item {
             key: format!("msi:{}", d.id),
@@ -2246,8 +2490,34 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             group: Group::Test,
             restart: true,
             state,
-            warning: None,
+            warning: one_message.then(|| {
+                text(
+                    "Urządzenie obsługuje wiele komunikatów przerwań (MSI-X), a dostało jeden - wszystkie jego przerwania obsługuje jeden rdzeń. Według Microsoftu, gdy Windows nie może przydzielić żądanej liczby, przydziela jeden; zwykle powodem jest limit MessageNumberLimit albo sterownik. Sprawdź analizatorem DPC, czy ten rdzeń jest przeciążony.",
+                    "The device supports many interrupt messages (MSI-X) but got one - one core handles all its interrupts. According to Microsoft, when Windows cannot allocate the requested number it allocates one; the usual reason is a MessageNumberLimit cap or the driver. Check with the DPC analyzer whether that core is overloaded.",
+                )
+            }),
         });
+        // Rozkładanie komunikatów na wszystkie rdzenie (IrqPolicySpreadMessagesAcrossAllProcessors).
+        if matches!(d.class.as_str(), "Net" | "Storage") && multi {
+            let policy = format!(r"{}Affinity Policy", devices::msi_path(&d.id).trim_end_matches(r"MessageSignaledInterruptProperties"));
+            let state = match reg::get_dword(reg::HKLM, &policy, "DevicePolicy") {
+                Some(5) => State::Optimized(text("DevicePolicy = 5 - komunikaty na wszystkich rdzeniach", "DevicePolicy = 5 - messages on all cores")),
+                Some(v) => State::Default(crate::trf!("DevicePolicy = {v}", "DevicePolicy = {v}")),
+                None => State::Default(text("przypisanie domyślne Windows", "Windows default assignment")),
+            };
+            items.push(Item {
+                key: format!("spread:{}", d.id),
+                name: crate::trf!("Przerwania na wszystkich rdzeniach: {}", "Interrupts on all cores: {}", d.name),
+                desc: crate::i18n::tr(
+                    "Komunikaty przerwań urządzenia (MSI-X) rozkładane na wszystkie rdzenie (zasada IrqPolicySpreadMessagesAcrossAllProcessors z dokumentacji Microsoftu) - kolejki karty sieciowej albo dysku NVMe nie obciążają jednego rdzenia. Microsoft zaleca zasadę domyślną, jeśli nie ma zmierzonej korzyści: porównaj analizatorem DPC (czas na rdzeniach) przed i po. Działa po ponownym uruchomieniu urządzenia albo komputera.",
+                    "The device's interrupt messages (MSI-X) are spread across all cores (the IrqPolicySpreadMessagesAcrossAllProcessors policy from Microsoft's documentation) - the network card or NVMe queues do not load one core. Microsoft recommends the default policy unless there is a measured benefit: compare with the DPC analyzer (time on cores) before and after. Takes effect after the device or the computer restarts.",
+                ),
+                group: Group::Test,
+                restart: true,
+                state,
+                warning: None,
+            });
+        }
     }
     items.push(Item {
         key: "memory_compression".into(),
@@ -2275,16 +2545,23 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             "Lower audio latency (audio engine every ~3 ms instead of 10 ms)",
         ),
         desc: crate::i18n::tr(
-            "Windows przetwarza dźwięk wszystkich programów paczkami co 10 ms. Wiele sterowników (wbudowane karty Realtek, Microsoft HD Audio) pozwala na krótszy okres, ale Windows włącza go tylko na prośbę programu. Tune Center trzyma na domyślnym wyjściu dźwięku cichy strumień z najkrótszym okresem - wtedy cały silnik dźwięku pracuje w tym tempie. Efekt mierzalny: okres silnika spada z 10 ms do 2,67 ms (ok. 3 ms), więc dźwięk z gry (strzały, kroki, głos) trafia do słuchawek ok. 7 ms szybciej. Działa od razu, dopóki program działa (także w zasobniku); po wyłączeniu wraca 10 ms. Karty USB zwykle zyskują mniej, dźwięk przez HDMI nic. Wskazówka: gdy wbudowana karta ze sterownikiem producenta (np. Realtek) pozwala tylko na 10 ms, w Menedżerze urządzeń zmień jej sterownik na wbudowany w Windows „Urządzenie zgodne ze standardem High Definition Audio” - według Microsoftu obsługuje on okres od 128 próbek (2,67 ms); znikają wtedy dodatki sterownika producenta (np. jego efekty i panel).",
-            "Windows processes the audio of all programs in batches every 10 ms. Many drivers (onboard Realtek, Microsoft HD Audio) allow a shorter period, but Windows uses it only when a program asks. Tune Center keeps a silent stream with the shortest period on the default audio output - then the whole audio engine runs at that pace. Measurable effect: the engine period drops from 10 ms to 2.67 ms (about 3 ms), so game sound (shots, footsteps, voice) reaches your headphones about 7 ms sooner. Takes effect immediately, while the program runs (also in the tray); turning it off brings back 10 ms. USB audio usually gains less, HDMI audio nothing. Tip: if onboard audio with the vendor driver (e.g. Realtek) allows only 10 ms, switch its driver in Device Manager to the Windows inbox \"High Definition Audio Device\" - Microsoft states it supports periods from 128 samples (2.67 ms); the vendor driver's extras (e.g. its effects and panel) are lost then.",
+            "Windows przetwarza dźwięk wszystkich programów paczkami co 10 ms. Wiele sterowników (wbudowane karty Realtek, Microsoft HD Audio) pozwala na krótszy okres, ale Windows włącza go tylko na prośbę programu. Tune Center trzyma cichy strumień z najkrótszym okresem na domyślnym wyjściu, na wyjściu do rozmów (słuchawki np. dla Discorda) i na domyślnym mikrofonie - wtedy cały silnik dźwięku tych urządzeń pracuje w tym tempie. Efekt mierzalny: okres silnika spada z 10 ms do 2,67 ms (ok. 3 ms), więc dźwięk z gry (strzały, kroki, głos) trafia do słuchawek ok. 7 ms szybciej. Działa od razu, dopóki program działa (także w zasobniku); po wyłączeniu wraca 10 ms. Karty USB zwykle zyskują mniej, dźwięk przez HDMI nic. Wskazówka: gdy wbudowana karta ze sterownikiem producenta (np. Realtek) pozwala tylko na 10 ms, w Menedżerze urządzeń zmień jej sterownik na wbudowany w Windows „Urządzenie zgodne ze standardem High Definition Audio” - według Microsoftu obsługuje on okres od 128 próbek (2,67 ms); znikają wtedy dodatki sterownika producenta (np. jego efekty i panel).",
+            "Windows processes the audio of all programs in batches every 10 ms. Many drivers (onboard Realtek, Microsoft HD Audio) allow a shorter period, but Windows uses it only when a program asks. Tune Center keeps a silent stream with the shortest period on the default output, the communications output (a headset e.g. for Discord) and the default microphone - then the audio engine of those devices runs at that pace. Measurable effect: the engine period drops from 10 ms to 2.67 ms (about 3 ms), so game sound (shots, footsteps, voice) reaches your headphones about 7 ms sooner. Takes effect immediately, while the program runs (also in the tray); turning it off brings back 10 ms. USB audio usually gains less, HDMI audio nothing. Tip: if onboard audio with the vendor driver (e.g. Realtek) allows only 10 ms, switch its driver in Device Manager to the Windows inbox \"High Definition Audio Device\" - Microsoft states it supports periods from 128 samples (2.67 ms); the vendor driver's extras (e.g. its effects and panel) are lost then.",
         ),
         group: Group::Test,
         restart: false,
         state: audio_state(),
-        warning: Some(text(
-            "Krótszy okres to trochę więcej pracy procesora dla dźwięku. Przy trzaskach albo przerwach w dźwięku wyłącz tę opcję.",
-            "A shorter period means a little more CPU work for audio. If you hear crackling or dropouts, turn this option off.",
-        )),
+        warning: Some(if crate::audio_latency::on_battery() {
+            text(
+                "Komputer pracuje na baterii: krótszy okres częściej budzi procesor i według Microsoftu skraca czas pracy na baterii. Przy trzaskach albo przerwach w dźwięku wyłącz tę opcję.",
+                "The computer is on battery: a shorter period wakes the processor more often and, according to Microsoft, shortens battery life. If you hear crackling or dropouts, turn this option off.",
+            )
+        } else {
+            text(
+                "Krótszy okres to trochę więcej pracy procesora dla dźwięku. Przy trzaskach albo przerwach w dźwięku wyłącz tę opcję.",
+                "A shorter period means a little more CPU work for audio. If you hear crackling or dropouts, turn this option off.",
+            )
+        }),
     });
     let t = reg_item("mouse_background");
     items.push(Item {
@@ -2458,6 +2735,11 @@ pub(crate) fn set(key: &str, on: bool) -> Result<(), String> {
     }
     if let Some(t) = REG_TWEAKS.iter().find(|t| t.key == key) {
         return reg_set(t.key, t.root, t.path, t.value, t.optimized, on);
+    }
+    if let Some(id) = key.strip_prefix("spread:") {
+        let policy = format!(r"{}Affinity Policy", devices::msi_path(id).trim_end_matches("MessageSignaledInterruptProperties"));
+        // 5 = IrqPolicySpreadMessagesAcrossAllProcessors.
+        return reg_set(key, reg::HKLM, &policy, "DevicePolicy", 5, on);
     }
     if let Some(id) = key.strip_prefix("msi:") {
         return reg_set(
@@ -2670,6 +2952,9 @@ pub struct Tune {
     started: bool,
     /// Przewinąć listę na górę przy pierwszym wyświetleniu pozycji.
     scroll_top: bool,
+    /// Pomiar opóźnienia dźwięku głośnik → mikrofon: w toku i ostatnie wyniki
+    /// (opis okresu silnika, ms albo błąd).
+    audio_probe: Arc<Mutex<(bool, Vec<(String, Result<f32, String>)>)>>,
 }
 
 impl Tune {
@@ -2683,6 +2968,7 @@ impl Tune {
             shared,
             started: false,
             scroll_top: true,
+            audio_probe: Arc::default(),
         }
     }
 
@@ -2788,6 +3074,44 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, cpu_x3d: bool, repain
 #[cfg(all(test, windows))]
 mod tests {
     use super::power::Guid;
+
+    #[test]
+    fn interrupt_modes() {
+        use super::devices::{irq_mode, Irq, SUPPORT_MSI, SUPPORT_MSIX};
+        // Komunikaty MSI mają ujemne numery przerwań (32 bity ze znakiem).
+        let msg = |n: i32| n as u32 as u64;
+        assert_eq!(irq_mode(1 | SUPPORT_MSI | SUPPORT_MSIX, &[msg(-2), msg(-3), msg(-4)]), Some(Irq::MsiX(3)));
+        assert_eq!(irq_mode(1 | SUPPORT_MSI, &[msg(-5)]), Some(Irq::Msi(1)));
+        assert_eq!(irq_mode(1 | SUPPORT_MSI, &[16]), Some(Irq::Line(16)));
+        assert_eq!(irq_mode(1, &[]), None);
+    }
+
+    /// Nowe pozycje strony System z ich stanem na tym komputerze:
+    /// `cargo test tune_new_items_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tune_new_items_live() {
+        for i in super::read_all(false) {
+            let k = i.key.as_str();
+            if k.starts_with("msi:") || k.starts_with("spread:") || k.starts_with("cpu_") || k.starts_with("nvme_") || k == "audio_latency" {
+                eprintln!("{k}
+  {:?}
+  warning: {:?}", i.state, i.warning.as_deref().map(|w| w.chars().take(60).collect::<String>()));
+            }
+        }
+    }
+
+    /// Tryb przerwań urządzeń z pozycji MSI na tym komputerze:
+    /// `cargo test interrupts_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn interrupts_live() {
+        for d in super::devices::list() {
+            let r = super::devices::interrupts(&d.id);
+            let text = r.as_ref().map(|(s, m, i)| super::devices::irq_text(super::devices::irq_mode(*s, i), *s, *m));
+            eprintln!("{} [{}]: {:?} -> {:?}", d.name, d.class, r, text);
+        }
+    }
 
     #[test]
     fn guid_roundtrip() {
@@ -2968,6 +3292,9 @@ impl Tune {
                         ) {
                             change = Some(c);
                         }
+                        if item.key == "audio_latency" {
+                            self.audio_probe_ui(ui);
+                        }
                     }
                 });
                 ui.add_space(12.0);
@@ -2976,6 +3303,56 @@ impl Tune {
         if let Some((key, on)) = change {
             self.set(&key, on);
         }
+    }
+}
+
+impl Tune {
+    /// Przycisk pomiaru opóźnienia dźwięku pod pozycją „Krótsze opóźnienie
+    /// dźwięku” i ostatnie wyniki (z opisem okresu silnika w chwili pomiaru) -
+    /// do porównania przed i po włączeniu opcji.
+    fn audio_probe_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        use eframe::egui::RichText;
+        let (running, results) = self.audio_probe.lock().map(|s| (s.0, s.1.clone())).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(28.0);
+            let button = ui
+                .add_enabled(!running, eframe::egui::Button::new(crate::i18n::tr("Zmierz opóźnienie dźwięku", "Measure audio latency")))
+                .on_hover_text(crate::i18n::tr(
+                    "Odtwarza krótki cichy impuls na domyślnym wyjściu i nagrywa go domyślnym mikrofonem (metoda z dokumentacji Microsoftu). Wynik to czas od podania dźwięku do jego usłyszenia: silnik dźwięku, bufory obu urządzeń i droga głośnik → mikrofon. Zmierz przed i po włączeniu opcji. Przy słuchawkach albo wyjściu, do którego nic nie jest podłączone, mikrofon nie usłyszy impulsu - potrzebny głośnik.",
+                    "Plays a short quiet click on the default output and records it with the default microphone (a method from Microsoft's documentation). The result is the time from handing over the sound to hearing it: the audio engine, both devices' buffers and the speaker → microphone path. Measure before and after turning the option on. With headphones or an output with nothing connected the microphone will not hear the click - it needs a speaker.",
+                ));
+            if button.clicked() {
+                let shared = self.audio_probe.clone();
+                if let Ok(mut s) = shared.lock() {
+                    s.0 = true;
+                }
+                let ctx = ui.ctx().clone();
+                crate::spawn("audio-round-trip", move || {
+                    let label = crate::audio_latency::endpoints()
+                        .iter()
+                        .find(|e| e.default && !e.capture)
+                        .map(|e| crate::trf!("okres {} ms", "period {} ms", crate::audio_latency::ms_text(e.periods.current_ms)))
+                        .unwrap_or_default();
+                    let r = crate::audio_latency::round_trip();
+                    if let Ok(mut s) = shared.lock() {
+                        s.0 = false;
+                        s.1.insert(0, (label, r));
+                        s.1.truncate(3);
+                    }
+                    ctx.request_repaint();
+                });
+            }
+            if running {
+                ui.spinner();
+            }
+            for (label, r) in &results {
+                let text = match r {
+                    Ok(ms) => crate::trf!("{ms:.1} ms ({label})", "{ms:.1} ms ({label})"),
+                    Err(e) => e.clone(),
+                };
+                ui.label(RichText::new(text).small().color(if r.is_ok() { crate::theme::text() } else { crate::theme::warn() }));
+            }
+        });
     }
 }
 

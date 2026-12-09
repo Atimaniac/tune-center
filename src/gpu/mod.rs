@@ -110,6 +110,10 @@ pub struct GpuTab {
     hags_pending: bool,
     /// Sprzętowa kolejka flipów (odczyt przy starcie; zależy od HAGS po restarcie).
     flip_queue: crate::hags::FlipQueue,
+    /// Tearing / VRR i sprzętowa kompozycja ekranu (odczyt przy starcie).
+    display_caps: crate::display_caps::Caps,
+    /// Łącze PCIe karty i chwila odczytu (odświeżane co 2 s - karta zwalnia łącze w spoczynku).
+    pcie: (Option<std::time::Instant>, Option<(u32, u32, u32, u32)>),
     /// Wykrywanie Resizable BAR (działa w tle od startu programu).
     rebar: crate::rebar::Probe,
     /// Firmware GSP karty NVIDIA (stan i eksperymentalny przełącznik).
@@ -289,6 +293,8 @@ impl GpuTab {
             hags: crate::hags::read(),
             hags_pending: false,
             flip_queue: crate::hags::flip_queue(),
+            display_caps: crate::display_caps::read(),
+            pcie: (None, None),
             rebar: crate::rebar::Probe::start(),
             gsp: crate::gsp::Panel::new(!demo),
             undervolt: Default::default(),
@@ -1004,6 +1010,44 @@ impl GpuTab {
                     ui.label(RichText::new(text).color(color));
                 }
                 ui.end_row();
+
+                // Łącze PCI Express karty (właściwości urządzenia z Menedżera konfiguracji).
+                if self.pcie.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2)) {
+                    self.pcie = (Some(std::time::Instant::now()), crate::tune::devices::gpu_link());
+                }
+                if let Some(link) = self.pcie.1 {
+                    ui.label(crate::i18n::tr("Łącze PCIe", "PCIe link")).on_hover_text(crate::i18n::tr(
+                        "Prędkość (generacja PCIe) i szerokość (liczba linii) łącza karty graficznej, teraz i maksymalnie. Karta sama zwalnia łącze w spoczynku (np. Gen1), a pod obciążeniem wraca do pełnej prędkości - to normalne. „Maks.” to możliwość samej karty - jeśli płyta główna albo procesor obsługuje niższą generację (np. karta Gen5 w gnieździe Gen4), łącze pracuje w niższej i to też jest normalne. Węższe łącze niż maksymalne (np. x8 zamiast x16) w grze oznacza zwykle złe gniazdo płyty, kartę rozszerzeń w drugim gnieździe dzielącą linie albo ustawienie BIOS-u.",
+                        "The speed (PCIe generation) and width (number of lanes) of the graphics card's link, now and at most. The card slows the link down by itself when idle (e.g. Gen1) and returns to full speed under load - that is normal. \"Max\" is what the card itself supports - if the motherboard or processor supports a lower generation (e.g. a Gen5 card in a Gen4 slot), the link runs at the lower one, which is also normal. A narrower link than the maximum (e.g. x8 instead of x16) in a game usually means the wrong motherboard slot, an expansion card in a second slot sharing lanes, or a BIOS setting.",
+                    ));
+                    let color = if crate::tune::devices::link_narrow(link) { theme::warn() } else { theme::text() };
+                    ui.label(RichText::new(crate::tune::devices::link_text(link)).color(color));
+                    ui.end_row();
+                }
+
+                // VRR (tearing) i sprzętowa kompozycja (DirectFlip ze skalowaniem).
+                let caps = self.display_caps;
+                if let Some(tearing) = caps.tearing {
+                    ui.label("VRR / tearing").on_hover_text(crate::i18n::tr(
+                        "Czy system pozwala grom w modelu flip wyświetlać klatki bez czekania na odświeżenie (DXGI_FEATURE_PRESENT_ALLOW_TEARING) - według dokumentacji Microsoftu to warunek działania G-SYNC/FreeSync (VRR). Brak oznacza zwykle stary sterownik albo ekran bez VRR.",
+                        "Whether the system lets games using the flip model show frames without waiting for the refresh (DXGI_FEATURE_PRESENT_ALLOW_TEARING) - according to Microsoft's documentation it is required for G-SYNC/FreeSync (VRR). Missing usually means an old driver or a display without VRR.",
+                    ));
+                    let (text, color) = if tearing {
+                        (crate::i18n::tr("obsługiwane", "supported"), theme::accent())
+                    } else {
+                        (crate::i18n::tr("nieobsługiwane", "not supported"), theme::warn())
+                    };
+                    ui.label(RichText::new(text).color(color));
+                    ui.end_row();
+                }
+                if let Some(flags) = caps.composition {
+                    ui.label(crate::i18n::tr("Sprzętowa kompozycja", "Hardware composition")).on_hover_text(crate::i18n::tr(
+                        "Czy ekran albo karta sama skaluje obraz gry (DirectFlip ze skalowaniem, IDXGIOutput6::CheckHardwareCompositionSupport). Wtedy gra w rozdzielczości innej niż ekran nadal trafia na ekran bezpośrednio, bez kompozycji pulpitu i jej dodatkowej klatki opóźnienia.",
+                        "Whether the display or the card scales the game's picture by itself (DirectFlip with scaling, IDXGIOutput6::CheckHardwareCompositionSupport). Then a game in a resolution other than the display's still goes to the screen directly, without desktop composition and its extra frame of latency.",
+                    ));
+                    ui.label(crate::display_caps::composition_text(flags));
+                    ui.end_row();
+                }
 
                 ui.label("Resizable BAR");
                 match self.rebar.state() {

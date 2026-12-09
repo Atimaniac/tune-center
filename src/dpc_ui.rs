@@ -125,6 +125,22 @@ fn summary(ui: &mut egui::Ui, r: &Report, prev: Option<&Report>) {
             ),
         );
     });
+    // Czas DPC/ISR na rdzeniach (przed i po zmianie przypisania przerwań).
+    if !r.per_cpu.is_empty() {
+        let now = crate::dpc::per_cpu_text(&r.per_cpu, 4);
+        let line = match prev.filter(|p| !p.per_cpu.is_empty()) {
+            Some(p) => crate::trf!(
+                "Najbardziej zajęte rdzenie: {now}  (poprzednio: {})",
+                "Busiest cores: {now}  (previously: {})",
+                crate::dpc::per_cpu_text(&p.per_cpu, 4)
+            ),
+            None => crate::trf!("Najbardziej zajęte rdzenie: {now}", "Busiest cores: {now}"),
+        };
+        ui.label(RichText::new(line).size(12.5).color(theme::muted())).on_hover_text(tr(
+            "Udział czasu każdego rdzenia spędzony w DPC i ISR (procedury sterowników). Po zmianie przypisania przerwań (karta graficzna, dźwięk, sieć na różne rdzenie) zmierz ponownie - „poprzednio” pokazuje wynik sprzed zmiany. Microsoft zaleca domyślne przypisanie, jeśli nie ma zmierzonej korzyści.",
+            "The share of each core's time spent in DPC and ISR (driver routines). After changing the interrupt assignment (graphics, audio, network on different cores) measure again - \"previously\" shows the result from before the change. Microsoft recommends the default assignment unless there is a measured benefit.",
+        ));
+    }
 }
 
 fn table(ui: &mut egui::Ui, r: &Report) {

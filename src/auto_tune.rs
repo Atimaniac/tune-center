@@ -487,6 +487,7 @@ mod tests {
             background: Vec::new(),
             display: None,
             latency: None,
+            diag: None,
         }
     }
 
