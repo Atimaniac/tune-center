@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// Nazwa silnika Adanos (Gothic 3).
+pub const ADANOS: &str = "Adanos Engine";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Unreal,
@@ -214,6 +217,28 @@ pub fn inspect(dir: &Path) -> Info {
                 info.anti_cheat.push(ac);
             }
         }
+    }
+
+    // Adanos Engine (Gothic 3): natywny silnik DirectX 12. Shadery kompiluje
+    // sam (DXC) i trzyma w swoich folderach `shader-cache` i
+    // `%LOCALAPPDATA%\Adanos\ShaderCache`; potoki DX12 tworzy przy wczytywaniu
+    // świata, a root signature buduje w kodzie programu (nie ma jej w shaderach).
+    if dir.join("adanos.exe").is_file() {
+        info.engine = Engine::Named(ADANOS);
+        info.version = crate::nvcp::upscalers::file_version(&dir.join("adanos.exe")).map(|v| format!("{}.{}.{}", v[0], v[1], v[2]));
+        info.api = Some("DirectX 12".into());
+        let local = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Adanos").join("ShaderCache"));
+        for cache in std::iter::once(dir.join("shader-cache")).chain(local) {
+            let Ok(rd) = std::fs::read_dir(&cache) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("cso")) {
+                    let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    info.shaders.push(ShaderFile { path: p, kind: ShaderKind::ReaderFile, bytes });
+                }
+            }
+        }
+        return info;
     }
 
     // Path of Exile 1 i 2: własny silnik Grinding Gear Games (paczki Bundles2

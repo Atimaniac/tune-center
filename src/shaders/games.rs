@@ -16,6 +16,8 @@ pub enum Store {
     Riot,
     /// Gra dodana ręcznie (plik .exe wskazany przez użytkownika).
     Added,
+    /// Gra spoza sklepów wykryta po jej własnych plikach (np. Adanos Engine).
+    Standalone,
 }
 
 impl Store {
@@ -30,6 +32,7 @@ impl Store {
             Store::BattleNet => "Battle.net",
             Store::Riot => "Riot Games",
             Store::Added => crate::i18n::tr("dodana ręcznie", "added by hand"),
+            Store::Standalone => crate::i18n::tr("poza sklepem", "outside stores"),
         }
     }
 }
@@ -57,6 +60,7 @@ pub fn find_all() -> Vec<Game> {
     }
     games.extend(riot_metadata());
     games.extend(xbox());
+    games.extend(adanos());
     // Dodane ręcznie na końcu: gra ze sklepu w tym samym folderze wygrywa.
     games.extend(added());
     games.retain(|g| g.dir.is_dir());
@@ -482,9 +486,54 @@ pub fn added_from_exe(exe: &Path) -> Option<super::state::Added> {
     Some(super::state::Added { name, dir, exe: exe.to_path_buf() })
 }
 
+/// Gothic 3 na Adanos Engine (natywny silnik DirectX 12 rozpakowywany w
+/// dowolnym folderze): folder z wiersza „Package: <folder>; ...” logu
+/// `%LOCALAPPDATA%\Adanos\Logs\viewer*.log`, jeśli jest w nim `adanos.exe`.
+fn adanos() -> Option<Game> {
+    let logs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Adanos").join("Logs");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&logs)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("viewer")) && p.extension().is_some_and(|x| x == "log"))
+        .collect();
+    // Najnowszy log najpierw.
+    files.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+    let dir = files.iter().find_map(|p| {
+        let text = std::fs::read_to_string(p).ok()?;
+        adanos_package(&text).filter(|d| d.join("adanos.exe").is_file())
+    })?;
+    Some(Game { id: "adanos".into(), name: "Gothic 3 (Adanos Engine)".into(), store: Store::Standalone, dir })
+}
+
+/// Folder programu z logu Adanos: „Package: D:\...\Adanos; logs and caches in ...”.
+pub fn adanos_package(log: &str) -> Option<PathBuf> {
+    let line = log.lines().take(20).find_map(|l| l.trim().strip_prefix("Package:"))?;
+    let dir = line.split(';').next()?.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adanos_folder_from_log() {
+        let log = "2026-12-09 00:15:01 Adanos 1.1.0\r\nPackage: D:\\Adanos-1.1.0-d3a34d62\\Adanos; logs and caches in C:\\Users\\X\\AppData\\Local\\Adanos\r\n";
+        assert_eq!(adanos_package(log), Some(PathBuf::from(r"D:\Adanos-1.1.0-d3a34d62\Adanos")));
+        assert_eq!(adanos_package("Renderer start-up: post"), None);
+        // Folder z adanos.exe: silnik Adanos, DirectX 12, plan bez kompilacji z góry.
+        let dir = std::env::temp_dir().join(format!("tc-adanos-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shader-cache")).unwrap();
+        std::fs::write(dir.join("adanos.exe"), b"MZ").unwrap();
+        std::fs::write(dir.join("shader-cache").join("ab.cso"), b"DXBC").unwrap();
+        let info = super::super::engine::inspect(&dir);
+        assert_eq!(info.engine.name(), "Adanos Engine");
+        assert_eq!(info.api.as_deref(), Some("DirectX 12"));
+        assert!(info.shaders.iter().any(|s| s.path.ends_with("ab.cso")));
+        assert!(!super::super::plan(&info).1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn game_added_from_exe() {

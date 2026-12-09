@@ -286,6 +286,16 @@ fn has_utoc(info: &Info) -> bool {
 pub fn plan(info: &Info) -> (&'static str, bool) {
     let has = |k: ShaderKind| info.shaders.iter().any(|s| s.kind == k);
     match info.engine {
+        // Adanos tworzy wszystkie potoki DX12 przy wczytywaniu świata (log: setki
+        // potoków w ułamku sekundy, etapy z własnej pamięci shaderów), a root
+        // signature buduje w kodzie - z plików nie ma czego kompilować i nie trzeba.
+        Engine::Named(engine::ADANOS) => (
+            tr(
+                "DirectX 12: silnik sam kompiluje shadery i tworzy wszystkie potoki przy wczytywaniu świata - kompilacja z góry niepotrzebna",
+                "DirectX 12: the engine compiles its shaders and creates every pipeline while the world loads - precompiling is not needed",
+            ),
+            false,
+        ),
         Engine::Dagor if has(ShaderKind::DagorDx11) && has(ShaderKind::DagorDx12) => (
             tr(
                 "DX11: wszystkie shadery; DX12: compute i potoki graficzne z pamięci potoków gry",

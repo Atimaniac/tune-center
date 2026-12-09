@@ -108,6 +108,8 @@ pub struct GpuTab {
     hags: Option<bool>,
     /// HAGS zmieniono w tej sesji - zmiana czeka na restart komputera.
     hags_pending: bool,
+    /// Sprzętowa kolejka flipów (odczyt przy starcie; zależy od HAGS po restarcie).
+    flip_queue: crate::hags::FlipQueue,
     /// Wykrywanie Resizable BAR (działa w tle od startu programu).
     rebar: crate::rebar::Probe,
     /// Firmware GSP karty NVIDIA (stan i eksperymentalny przełącznik).
@@ -286,6 +288,7 @@ impl GpuTab {
             active_slot: None,
             hags: crate::hags::read(),
             hags_pending: false,
+            flip_queue: crate::hags::flip_queue(),
             rebar: crate::rebar::Probe::start(),
             gsp: crate::gsp::Panel::new(!demo),
             undervolt: Default::default(),
@@ -968,6 +971,38 @@ impl GpuTab {
                         );
                     }
                 });
+                ui.end_row();
+
+                // Sprzętowa kolejka flipów (WDDM 3.0): działa tylko przy włączonym HAGS.
+                ui.label(crate::i18n::tr("Sprzętowa kolejka flipów", "Hardware flip queue")).on_hover_text(crate::i18n::tr(
+                    "Windows 11 (WDDM 3.0): gotowa klatka gry trafia na ekran bez powrotu do procesora - mniej pominiętych klatek i mniej pracy procesora między klatkami. Windows włącza ją tylko przy włączonym HAGS, a sterownik karty musi ją obsługiwać. Efekt widać w pomiarze FPS: opóźnienie Present → ekran.",
+                    "Windows 11 (WDDM 3.0): a finished game frame goes to the display without a round trip to the CPU - fewer missed frames and less CPU work between frames. Windows turns it on only with HAGS on, and the graphics driver must support it. The effect shows in the FPS measurement: Present → display latency.",
+                ));
+                {
+                    use crate::hags::FlipQueue;
+                    let (text, color) = match self.flip_queue {
+                        FlipQueue::Active => (crate::i18n::tr("aktywna", "active").to_owned(), theme::accent()),
+                        FlipQueue::Inactive { experimental } => {
+                            let why = if self.hags == Some(true) {
+                                crate::i18n::tr("nieaktywna (po włączeniu HAGS potrzebny restart)", "inactive (a restart is needed after turning HAGS on)")
+                            } else {
+                                crate::i18n::tr("nieaktywna - włącz HAGS", "inactive - turn HAGS on")
+                            };
+                            let text = if experimental {
+                                crate::trf!("{why}; sterownik: eksperymentalna", "{why}; driver: experimental")
+                            } else {
+                                why.to_owned()
+                            };
+                            (text, theme::warn())
+                        }
+                        FlipQueue::Unsupported => (crate::i18n::tr("sterownik karty jej nie obsługuje", "the graphics driver does not support it").to_owned(), theme::muted()),
+                        FlipQueue::Unknown => (
+                            crate::i18n::tr("brak odczytu (wymaga Windows 11 i sterownika WDDM 3.0)", "no reading (needs Windows 11 and a WDDM 3.0 driver)").to_owned(),
+                            theme::muted(),
+                        ),
+                    };
+                    ui.label(RichText::new(text).color(color));
+                }
                 ui.end_row();
 
                 ui.label("Resizable BAR");

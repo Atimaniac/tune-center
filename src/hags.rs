@@ -16,6 +16,39 @@ pub fn set(enabled: bool) -> Result<(), String> {
     imp::write(if enabled { 2 } else { 1 })
 }
 
+/// Sprzętowa kolejka flipów (WDDM 3.0, Windows 11): gotowa klatka trafia na
+/// ekran bez powrotu do procesora. Windows włącza ją tylko przy włączonym HAGS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlipQueue {
+    /// Kolejka działa.
+    Active,
+    /// Sterownik ją obsługuje (stabilnie albo eksperymentalnie), ale jest wyłączona.
+    Inactive { experimental: bool },
+    /// Sterownik jej nie obsługuje.
+    Unsupported,
+    /// Brak odczytu (Windows 10 albo sterownik bez WDDM 3.0).
+    Unknown,
+}
+
+/// Stan kolejki z pola bitowego `D3DKMT_WDDM_3_0_CAPS`: bity 0-1 - obsługa
+/// (0 zawsze wyłączona, 1 eksperymentalna, 2 stabilna, 3 zawsze włączona),
+/// bit 2 - kolejka włączona teraz.
+pub fn flip_queue_from_caps(value: u32) -> FlipQueue {
+    let support = value & 0b11;
+    if value & 0b100 != 0 {
+        FlipQueue::Active
+    } else if support == 0 {
+        FlipQueue::Unsupported
+    } else {
+        FlipQueue::Inactive { experimental: support == 1 }
+    }
+}
+
+/// Stan sprzętowej kolejki flipów pierwszej karty graficznej (nie programowej).
+pub fn flip_queue() -> FlipQueue {
+    imp::flip_queue_caps().map(flip_queue_from_caps).unwrap_or(FlipQueue::Unknown)
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -95,6 +128,41 @@ mod imp {
             ))
         }
     }
+
+    /// Pole bitowe `D3DKMT_WDDM_3_0_CAPS` pierwszej sprzętowej karty
+    /// (DXGI → LUID → D3DKMTOpenAdapterFromLuid → D3DKMTQueryAdapterInfo).
+    pub fn flip_queue_caps() -> Option<u32> {
+        use windows::Wdk::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: zwykłe zapytania DXGI/D3DKMT; bufor wyniku należy do funkcji,
+        // uchwyt karty zamykany przed powrotem.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut i = 0;
+            let luid = loop {
+                let adapter = factory.EnumAdapters1(i).ok()?;
+                i += 1;
+                let desc = adapter.GetDesc1().ok()?;
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                    break desc.AdapterLuid;
+                }
+            };
+            let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, hAdapter: 0 };
+            if D3DKMTOpenAdapterFromLuid(&mut open).is_err() {
+                return None;
+            }
+            let mut caps = D3DKMT_WDDM_3_0_CAPS::default();
+            let mut query = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: open.hAdapter,
+                Type: KMTQAITYPE_WDDM_3_0_CAPS,
+                pPrivateDriverData: (&mut caps as *mut D3DKMT_WDDM_3_0_CAPS).cast(),
+                PrivateDriverDataSize: std::mem::size_of::<D3DKMT_WDDM_3_0_CAPS>() as u32,
+            };
+            let ok = D3DKMTQueryAdapterInfo(&mut query).is_ok();
+            let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter });
+            ok.then(|| caps.Anonymous.Value)
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -109,5 +177,31 @@ mod imp {
             "HAGS is a Windows setting.",
         )
         .to_owned())
+    }
+
+    pub fn flip_queue_caps() -> Option<u32> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flip_queue_bits() {
+        // Bity 0-1: obsługa sterownika, bit 2: włączona.
+        assert_eq!(flip_queue_from_caps(0b110), FlipQueue::Active);
+        assert_eq!(flip_queue_from_caps(0b010), FlipQueue::Inactive { experimental: false });
+        assert_eq!(flip_queue_from_caps(0b001), FlipQueue::Inactive { experimental: true });
+        assert_eq!(flip_queue_from_caps(0), FlipQueue::Unsupported);
+    }
+
+    /// Stan kolejki flipów na tym komputerze: `cargo test flip_queue_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn flip_queue_live() {
+        eprintln!("HAGS {:?}, caps {:?}, flip queue {:?}", read(), imp::flip_queue_caps(), flip_queue());
     }
 }

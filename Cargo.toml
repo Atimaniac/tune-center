@@ -1,6 +1,6 @@
 [package]
 name = "tunecenter"
-version = "0.72.1"
+version = "0.73.0"
 edition = "2021"
 authors = ["Atimaniac"]
 license = "GPL-3.0-or-later"
@@ -30,6 +30,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
+    "Wdk_Graphics_Direct3D",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
