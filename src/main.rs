@@ -2142,6 +2142,10 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some(shaders::warm::HOST_ARG_LINK) {
         std::process::exit(shaders::warm::run_cache_link(&args[2..]));
     }
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some(shaders::warm::HOST_ARG_D3DS) {
+        std::process::exit(shaders::warm::run_d3ds(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some(shaders::warm::HOST_ARG_RESTORE) {
         std::process::exit(shaders::warm::run_cache_restore(&args[2..]));
     }

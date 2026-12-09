@@ -1955,6 +1955,190 @@ fn d3dscache_folders(exe: &str) -> Vec<PathBuf> {
     out
 }
 
+// ------------- pamięć shaderów Windows (D3DSCache) dla DirectX 12 ------------
+//
+// Skompilowane shadery DirectX 12 Windows trzyma w `%LOCALAPPDATA%\D3DSCache`,
+// w osobnym folderze dla każdej pełnej ścieżki pliku .exe (zmierzone na
+// sterowniku NVIDIA 635.05: ten sam program pod tą samą nazwą z innego
+// folderu kompiluje wszystko od nowa, a po usunięciu samego folderu
+// D3DSCache kompilacja też zaczyna się od zera). Kopia Tune Center nazwana
+// jak gra działa z folderu tymczasowego, więc ma inny folder niż gra i gra
+// jej wyników nie widzi.
+//
+// Naprawa: folder kopii jest podpinany (junction) pod folder gry. Kompilacja
+// zapisuje się wtedy wprost w pamięci gry i łączy z tym, co gra już tam ma.
+// Zmierzone na Tune Mark po wyczyszczeniu pamięci: wynik 7112 po kompilacji
+// z podpięciem wobec ok. 5500 bez. Folder gry powstaje przy jej pierwszym
+// uruchomieniu - nazwy folderu nie da się wyliczyć ze ścieżki, więc gra
+// musi być wcześniej choć raz uruchomiona.
+
+/// Proces pamięci shaderów Windows: `--shader-cache-d3ds touch` (tworzy
+/// urządzenie DirectX 12, żeby Windows założył folder tej kopii) albo
+/// `--shader-cache-d3ds link` (podpina folder kopii pod folder gry).
+pub const HOST_ARG_D3DS: &str = "--shader-cache-d3ds";
+
+/// Wynik podpięcia pamięci shaderów Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum D3dsLink {
+    /// Folder kopii wskazuje folder gry (teraz albo już wcześniej).
+    Linked,
+    /// Gra nie ma jeszcze folderu - nie była uruchamiana na tej karcie.
+    NoGameCache,
+    /// Windows nie założył folderu kopii (brak DirectX 12 albo inna karta).
+    Unsupported,
+}
+
+/// Rola folderu D3DSCache wobec kopii programu `me` (nazwa pliku jak gra).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum D3dsRole {
+    /// Ścieżki nie dotyczą tej gry.
+    Other,
+    /// Folder samej kopii (tylko jej ścieżka).
+    Host,
+    /// Folder gry: ten sam plik .exe w innym miejscu (także z dopisaną
+    /// ścieżką kopii - po podpięciu Windows zapisuje ją w folderze gry).
+    Game,
+}
+
+/// Rola folderu po ścieżkach .exe zapisanych w jego bazie. `exists` mówi,
+/// czy plik o danej ścieżce istnieje (gra, a nie skasowana kopia narzędzia).
+pub fn d3ds_role(paths: &[String], me: &str, exists: &dyn Fn(&str) -> bool) -> D3dsRole {
+    let me_l = me.to_lowercase();
+    let name = me_l.rsplit('\\').next().unwrap_or("");
+    let dir = me_l.rsplit_once('\\').map_or("", |p| p.0);
+    let mut host = false;
+    for p in paths {
+        let l = p.to_lowercase();
+        if l == me_l {
+            host = true;
+        } else if l.rsplit('\\').next() == Some(name) && l.rsplit_once('\\').map_or("", |p| p.0) != dir && exists(p) {
+            return D3dsRole::Game;
+        }
+    }
+    if host {
+        D3dsRole::Host
+    } else {
+        D3dsRole::Other
+    }
+}
+
+#[cfg(windows)]
+fn d3ds_paths(dir: &Path) -> Vec<String> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = f.path();
+        if path.extension().is_none_or(|e| e != "dxcache") {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if std::fs::File::open(&path).and_then(|file| file.take(256 * 1024).read_to_end(&mut buf)).is_ok() {
+            out.extend(dxcache_exe_paths(&buf));
+        }
+    }
+    out
+}
+
+/// Podpina folder D3DSCache tej kopii (bieżący proces) pod folder gry.
+#[cfg(windows)]
+fn d3ds_link_self() -> Result<D3dsLink, String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let me = me.to_string_lossy().into_owned();
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?).join("D3DSCache");
+    let exists = |p: &str| Path::new(p).is_file();
+    let (mut game, mut hosts, mut junctions): (Option<(std::time::SystemTime, PathBuf)>, Vec<PathBuf>, Vec<PathBuf>) = (None, Vec::new(), Vec::new());
+    for d in std::fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
+        let dir = d.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else { continue };
+        if meta.file_type().is_symlink() {
+            junctions.push(dir);
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        match d3ds_role(&d3ds_paths(&dir), &me, &exists) {
+            D3dsRole::Game => {
+                // Kilka instalacji tej samej gry: ostatnio używana.
+                let when = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|f| f.metadata().ok()?.modified().ok()).max().unwrap_or(std::time::UNIX_EPOCH);
+                if game.as_ref().is_none_or(|g| when > g.0) {
+                    game = Some((when, dir));
+                }
+            }
+            D3dsRole::Host => hosts.push(dir),
+            D3dsRole::Other => {}
+        }
+    }
+    let Some((_, game)) = game else { return Ok(D3dsLink::NoGameCache) };
+    let same = |a: &Path, b: &Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y);
+    // Podpięcie zrobione wcześniej.
+    if hosts.is_empty() && junctions.iter().any(|j| same(j, &game)) {
+        return Ok(D3dsLink::Linked);
+    }
+    let Some(host) = hosts.into_iter().next() else { return Ok(D3dsLink::Unsupported) };
+    // Zawartość folderu kopii jest dla gry bezużyteczna (gra jej nie czyta).
+    std::fs::remove_dir_all(&host).map_err(|e| crate::trf!("usuwanie folderu kopii: {e}", "removing the copy's folder: {e}"))?;
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&host)
+        .arg(&game)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() || !same(&host, &game) {
+        return Err(crate::i18n::tr("nie udało się podpiąć folderu pamięci shaderów", "could not link the shader cache folder").into());
+    }
+    Ok(D3dsLink::Linked)
+}
+
+#[cfg(windows)]
+pub fn run_d3ds(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("touch") => {
+            // Urządzenie i jeden najprostszy potok: Windows zakłada wtedy
+            // folder D3DSCache dla ścieżki tego procesu.
+            let made = d3d::gpu_device().and_then(|d| {
+                let cs = tiny_compute_shader()?;
+                let rs = d.root_signature(&rootsig::serialize(&rootsig::RootSignature::default())?)?;
+                d.compute(&rs, &cs)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            match made {
+                Ok(()) => say_line("touched 1".into()),
+                Err(e) => say_line(format!("fatal {e}")),
+            }
+            0
+        }
+        Some("link") => {
+            match d3ds_link_self() {
+                Ok(D3dsLink::NoGameCache) => say_line("d3ds 0".into()),
+                Ok(D3dsLink::Linked) => say_line("d3ds 1".into()),
+                Ok(D3dsLink::Unsupported) => say_line("d3ds 3".into()),
+                Err(e) => say_line(format!("fatal {e}")),
+            }
+            0
+        }
+        _ => {
+            say_line("fatal użycie: --shader-cache-d3ds <touch|link>".into());
+            2
+        }
+    }
+}
+
+/// Przed kompilacją DirectX 12: podpina pamięć shaderów Windows kopii
+/// programu pod pamięć gry (dwa krótkie procesy pod nazwą gry).
+pub fn link_d3dscache(exe: &str) -> Result<D3dsLink, String> {
+    run_staged(exe, &[HOST_ARG_D3DS.to_owned(), "touch".to_owned()])?;
+    match staged_result(exe, &[HOST_ARG_D3DS.to_owned(), "link".to_owned()], "d3ds")?.as_slice() {
+        [1] => Ok(D3dsLink::Linked),
+        [0] => Ok(D3dsLink::NoGameCache),
+        _ => Ok(D3dsLink::Unsupported),
+    }
+}
+
 fn dir_size(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .into_iter()
@@ -2201,6 +2385,14 @@ pub enum Job {
     Reader { kind: String, game: PathBuf },
 }
 
+impl Job {
+    /// Kompilacja DirectX 12 - jej wyniki Windows trzyma w `D3DSCache` pod
+    /// ścieżką pliku .exe (czytniki silników mają oba rodzaje, więc też).
+    pub fn dx12(&self) -> bool {
+        matches!(self, Job::Dagor { .. } | Job::UnrealDx12 { .. } | Job::Carved { .. } | Job::Red3 { .. } | Job::Reader { .. })
+    }
+}
+
 /// Uruchomiona kompilacja jednej gry.
 #[derive(Clone, Default)]
 pub struct Warm {
@@ -2272,15 +2464,37 @@ impl Warm {
             wake();
             return;
         }
-        let host = match staged_host(exe_name) {
-            Ok(h) => h,
-            Err(e) => {
-                fail(&shared, e);
-                wake();
-                return;
-            }
-        };
+        // Wczesny błąd, gdy kopii programu nie da się utworzyć.
+        if let Err(e) = staged_host(exe_name) {
+            fail(&shared, e);
+            wake();
+            return;
+        }
+        let game_exe = exe_name.to_owned();
         std::thread::spawn(move || {
+            // DirectX 12: pamięć shaderów Windows kopii podpięta pod pamięć gry,
+            // inaczej gra nie zobaczy skompilowanych shaderów.
+            if job.dx12() {
+                match link_d3dscache(&game_exe) {
+                    Ok(D3dsLink::NoGameCache) => shared.lock().unwrap().warnings.push(
+                        crate::i18n::tr(
+                            "DirectX 12: Windows nie ma jeszcze pamięci shaderów tej gry, więc gra nie skorzysta z tej kompilacji. Uruchom grę raz (wystarczy menu), zamknij ją i skompiluj ponownie.",
+                            "DirectX 12: Windows has no shader cache for this game yet, so the game will not use this compilation. Start the game once (the menu is enough), close it and compile again.",
+                        )
+                        .to_owned(),
+                    ),
+                    Ok(_) => {}
+                    Err(e) => shared.lock().unwrap().warnings.push(crate::trf!("DirectX 12, pamięć shaderów Windows: {e}", "DirectX 12, Windows shader cache: {e}")),
+                }
+            }
+            // Kroki wyżej usuwają kopię programu po sobie - potrzebna od nowa.
+            let host = match staged_host(&game_exe) {
+                Ok(h) => h,
+                Err(e) => {
+                    shared.lock().unwrap().phase = Phase::Failed(e);
+                    return;
+                }
+            };
             let mut cmd = std::process::Command::new(&host);
             match &job {
                 Job::Dagor { dump, cbv_ranges, pipelines } => {
@@ -2560,5 +2774,74 @@ mod cache_size {
             "{exe}: {:?}",
             super::game_cache_bytes(&exe).map(|b| b >> 20)
         );
+    }
+}
+
+#[cfg(test)]
+mod d3ds_tests {
+    use super::*;
+
+    #[test]
+    fn folder_roles() {
+        let me = r"C:\Users\x\AppData\Local\Temp\TuneCenter\warm\Game.exe";
+        let exists = |p: &str| !p.contains("Deleted");
+        let role = |paths: &[&str]| d3ds_role(&paths.iter().map(|s| s.to_string()).collect::<Vec<_>>(), me, &exists);
+        // Folder samej kopii.
+        assert_eq!(role(&[r"c:\users\x\appdata\local\temp\tunecenter\warm\game.exe"]), D3dsRole::Host);
+        // Folder gry, także z dopisaną ścieżką kopii (po podpięciu).
+        assert_eq!(role(&[r"D:\Games\Game\Game.exe"]), D3dsRole::Game);
+        assert_eq!(role(&[me, r"D:\Games\Game\Game.exe"]), D3dsRole::Game);
+        // Inna gra, skasowana kopia narzędzia i plik obok kopii to nie gra.
+        assert_eq!(role(&[r"D:\Games\Other\Other.exe"]), D3dsRole::Other);
+        assert_eq!(role(&[r"D:\Deleted\Game.exe"]), D3dsRole::Other);
+        assert_eq!(role(&[r"D:\Deleted\Game.exe", me]), D3dsRole::Host);
+        assert_eq!(role(&[]), D3dsRole::Other);
+    }
+
+    /// Całe podpięcie na neutralnej nazwie: „gra” to kopia tunecenter.exe w
+    /// osobnym folderze, uruchomiona raz, żeby Windows założył jej folder.
+    /// `TC_HOST_EXE=<tunecenter.exe> cargo test d3ds_link_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn d3ds_link_live() {
+        let host_exe = PathBuf::from(std::env::var_os("TC_HOST_EXE").expect("TC_HOST_EXE"));
+        let name = "TcD3dsLinkTest.exe";
+        let game_dir = std::env::temp_dir().join("TuneCenter").join("d3ds-test-game");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let game = game_dir.join(name);
+        std::fs::copy(&host_exe, &game).unwrap();
+        let run_game = || {
+            let out = std::process::Command::new(&game).args([HOST_ARG_D3DS, "touch"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // Przed pierwszym uruchomieniem „gry” nie ma czego podpiąć.
+        let first = link_d3dscache(name);
+        eprintln!("przed uruchomieniem gry: {first:?}");
+        eprintln!("gra: {}", run_game().trim());
+        let linked = link_d3dscache(name);
+        eprintln!("po uruchomieniu gry: {linked:?}");
+        assert_eq!(linked, Ok(D3dsLink::Linked));
+        // Drugi raz: podpięcie już jest.
+        assert_eq!(link_d3dscache(name), Ok(D3dsLink::Linked));
+        // Sprzątanie: podpięcie i folder „gry” w D3DSCache, pliki testu.
+        let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("D3DSCache");
+        for d in std::fs::read_dir(&root).unwrap().flatten() {
+            let dir = d.path();
+            let Ok(meta) = std::fs::symlink_metadata(&dir) else { continue };
+            if d3ds_paths(&dir).iter().any(|p| p.to_lowercase().ends_with(&name.to_lowercase())) {
+                eprintln!("sprzątanie {} (podpięcie: {})", dir.display(), meta.file_type().is_symlink());
+                if meta.file_type().is_symlink() {
+                    std::fs::remove_dir(&dir).unwrap();
+                }
+            }
+        }
+        for d in std::fs::read_dir(&root).unwrap().flatten() {
+            let dir = d.path();
+            if d3ds_paths(&dir).iter().any(|p| p.to_lowercase().ends_with(&name.to_lowercase())) {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&game_dir);
     }
 }
