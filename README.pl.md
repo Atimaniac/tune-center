@@ -2,6 +2,24 @@
 
 *English: [README.md](README.md)*
 
+## Pomiar: Tune Center wobec ustawień Windows
+
+Test A/B w Tune Mark (tryb procesorowy): 1 przebieg rozgrzewkowy, potem po 2 przebiegi naprzemiennie dla każdego wariantu (Intel Core i7-13850HX, GeForce RTX 5070, Tune Center 0.74).
+
+```text
++---------------------------------+-----------+-----------+--------------+
+| Metric                          | A: Tune   | B: Windows| Difference   |
+|                                 | Center    | defaults  | (A vs B)     |
++---------------------------------+-----------+-----------+--------------+
+| Latency                         |   4.40 ms |   7.59 ms | -42% (clear) |
+| Smoothness (frame-time jitter)  |   1.05 ms |   1.14 ms |  -8% (clear) |
+| DPC/ISR over 0.25 ms (count)    |     4,183 |     5,359 | -22% (clear) |
+| DPC/ISR total time              |  1,518 ms |  2,019 ms | -25% (clear) |
++---------------------------------+-----------+-----------+--------------+
+```
+
+A = ustawienia Tune Center + Intel Power Plan bez parkowania rdzeni E. B = ustawienia Windows (plan Zrównoważony, ustawienia sprzed Tune Center). W każdym wierszu mniej = lepiej; „clear” = różnica większa niż próg i niż rozrzut między przebiegami.
+
 Jedno okno z ośmioma zakładkami (Windows 10/11, 64-bit). Zakładki
 przełącza się przyciskami w nagłówku, obok logo:
 

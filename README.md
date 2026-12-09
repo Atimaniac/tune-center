@@ -21,6 +21,26 @@ GPU overclocking and V/F curve, NVIDIA driver settings and DLSS overrides, CPU p
 
 ---
 
+## Measured: Tune Center vs Windows defaults
+
+A/B test with Tune Mark (CPU-bound mode): 1 warm-up run, then 2 alternating runs per variant (Intel Core i7-13850HX, GeForce RTX 5070, Tune Center 0.74).
+
+```text
++---------------------------------+-----------+-----------+--------------+
+| Metric                          | A: Tune   | B: Windows| Difference   |
+|                                 | Center    | defaults  | (A vs B)     |
++---------------------------------+-----------+-----------+--------------+
+| Latency                         |   4.40 ms |   7.59 ms | -42% (clear) |
+| Smoothness (frame-time jitter)  |   1.05 ms |   1.14 ms |  -8% (clear) |
+| DPC/ISR over 0.25 ms (count)    |     4,183 |     5,359 | -22% (clear) |
+| DPC/ISR total time              |  1,518 ms |  2,019 ms | -25% (clear) |
++---------------------------------+-----------+-----------+--------------+
+```
+
+A = Tune Center settings + Intel Power Plan without E-core parking. B = Windows defaults (Balanced plan, settings as before Tune Center). Lower is better in every row; "clear" = the difference is larger than both the threshold and the spread between runs.
+
+---
+
 ## Why Tune Center?
 
 Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Master, FanControl, HWiNFO and a handful of registry tweaks. Tune Center puts the everyday parts of all of them into **one native app** (Rust, ~10 MB) that starts with Windows, sits in the tray and gets out of your way.
