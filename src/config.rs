@@ -104,6 +104,12 @@ pub struct Config {
     /// W trakcie gry najniższy priorytet karty dla programów w tle.
     #[serde(default)]
     pub game_gpu_bg_idle: bool,
+    /// Wygląd bez efektów graficznych (lżejsze rysowanie okna).
+    #[serde(default)]
+    pub plain_look: bool,
+    /// Animacja wirników na zakładce wentylatorów.
+    #[serde(default = "yes")]
+    pub fan_animation: bool,
     /// W trakcie gry czujniki są odczytywane co 3 s zamiast co sekundę.
     #[serde(default = "yes")]
     pub sensors_slow_in_game: bool,
@@ -204,6 +210,8 @@ impl Default for Config {
             game_no_eco: true,
             game_e_prefetch: false,
             game_gpu_bg_idle: false,
+            plain_look: false,
+            fan_animation: true,
             sensors_slow_in_game: true,
             osd: Default::default(),
             companion: Default::default(),

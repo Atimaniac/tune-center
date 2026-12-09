@@ -56,6 +56,17 @@ impl Style {
 
 /// Aktualny motyw; kolory poniżej czytają go przy każdym rysowaniu.
 static LIGHT: AtomicBool = AtomicBool::new(false);
+/// Bez efektów graficznych: bez poświat, smug i grafik tła, świecące linie
+/// jedną warstwą - mniej trójkątów do policzenia i narysowania w każdej klatce.
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_plain(plain: bool) {
+    PLAIN.store(plain, Ordering::Relaxed);
+}
+
+pub fn plain() -> bool {
+    PLAIN.load(Ordering::Relaxed)
+}
 static STYLE: AtomicU8 = AtomicU8::new(0);
 
 pub fn style() -> Style {
@@ -515,6 +526,9 @@ pub fn apply(ctx: &egui::Context, light: bool, style: Style) {
 
 /// Miękka okrągła poświata: kolor w środku, przezroczysto na brzegu.
 pub fn radial_glow(painter: &Painter, center: Pos2, radius: Pos2, color: Color32) {
+    if plain() {
+        return;
+    }
     let mut mesh = Mesh::default();
     mesh.colored_vertex(center, color);
     let n = 48u32;
@@ -554,6 +568,10 @@ pub fn gradient_line(
 
 /// Świecąca linia: kilka warstw o malejącej jasności.
 pub fn glow_line(painter: &Painter, points: &[Pos2], color: Color32, strength: f32) {
+    if plain() {
+        painter.line(points.to_vec(), Stroke::new(1.2, color.gamma_multiply(strength)));
+        return;
+    }
     for (width, alpha) in [(9.0, 0.05), (5.0, 0.12), (2.5, 0.35), (1.2, 1.0)] {
         painter.line(
             points.to_vec(),
@@ -571,6 +589,10 @@ pub struct CityArt<'a> {
 }
 
 pub fn paint_background(painter: &Painter, rect: Rect, art: Option<CityArt>) {
+    if plain() {
+        painter.rect_filled(rect, CornerRadius::ZERO, pal().bg);
+        return;
+    }
     match style() {
         Style::Tune => paint_tune(painter, rect),
         Style::NeonGreen | Style::Crimson => paint_streaks(painter, rect),

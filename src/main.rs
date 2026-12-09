@@ -145,7 +145,7 @@ fn load_wordmark(ctx: &egui::Context) -> egui::TextureHandle {
 
 /// Odstęp między klatkami animacji (20 klatek/s): kręcące się wentylatory,
 /// pulsujące numery profili GPU.
-pub const ANIMATION_FRAME: Duration = Duration::from_millis(50);
+pub const ANIMATION_FRAME: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -445,6 +445,7 @@ impl App {
             fans.config.light_theme,
             fans.config.theme_style,
         );
+        theme::set_plain(fans.config.plain_look);
         autostart::migrate();
 
         let icon = window_icon();
@@ -1018,6 +1019,35 @@ impl App {
                 } else {
                     crate::i18n::tr("Dostępne tylko w motywie Tune - pozostałe motywy są zawsze ciemne.", "Available only in the Tune theme - the other themes are always dark.")
                 },
+            );
+
+            // Lżejsze rysowanie okna.
+            if ui
+                .checkbox(&mut self.fans.config.plain_look, crate::i18n::tr("Bez efektów graficznych (lżejsze rysowanie)", "No visual effects (lighter drawing)"))
+                .changed()
+            {
+                theme::set_plain(self.fans.config.plain_look);
+                self.fans.config.save();
+            }
+            option_note(
+                ui,
+                crate::i18n::tr(
+                    "Bez poświat, smug i grafik tła motywu; świecące linie rysowane jedną warstwą. Mniej pracy przy każdym odświeżeniu okna.",
+                    "No glows, streaks or theme background art; glowing lines drawn as a single layer. Less work at every window refresh.",
+                ),
+            );
+            if ui
+                .checkbox(&mut self.fans.config.fan_animation, crate::i18n::tr("Animacja wirników na zakładce wentylatorów", "Rotor animation on the fans tab"))
+                .changed()
+            {
+                self.fans.config.save();
+            }
+            option_note(
+                ui,
+                crate::i18n::tr(
+                    "Animacja odświeża okno 10 razy na sekundę, dopóki zakładka wentylatorów jest otwarta. Wyłączona: wirniki stoją, a okno odświeża się tylko przy nowych odczytach.",
+                    "The animation refreshes the window 10 times a second while the fans tab is open. Off: the rotors stand still and the window refreshes only on new readings.",
+                ),
             );
 
             self.nvdriver_options(ui, ctx);
@@ -1779,6 +1809,8 @@ impl eframe::App for App {
                         Some(g) => Some(g.merge(snap.clone())),
                         None => snap.clone(),
                     };
+                    // Animacja wirników wyłączona: wirniki stoją (dt = 0).
+                    let dt = if self.fans.config.fan_animation { dt } else { 0.0 };
                     self.fans.ui(ui, merged.as_ref(), dt)
                 }
                 Tab::Sensors => sensors::ui(
@@ -1952,8 +1984,8 @@ impl eframe::App for App {
                                         "While a game runs, read the sensors every 3 s instead of every second",
                                     );
                                     let hover = crate::i18n::tr(
-                                        "Odczyt czujników płyty głównej, pamięci i każdego rdzenia procesora zajmuje procesor na ułamek milisekundy. Zmierzony koszt przy odczycie co sekundę to ok. 0,25 ms na sekundę na rdzeń i przerwy do 0,24 ms - za mało na widoczne przycięcie, ale w trakcie gry można go zmniejszyć trzykrotnie. Skutek: wykresy i krzywe wentylatorów reagują co 3 s. Po zamknięciu gry odczyt wraca do 1 s.",
-                                        "Reading the motherboard, memory and per-core processor sensors holds a processor for a fraction of a millisecond. The measured cost at one read per second is about 0.25 ms per second per core and gaps of up to 0.24 ms - too little for a visible hitch, but it can be cut to a third while a game runs. Effect: charts and fan curves react every 3 s. After the game closes, reading returns to 1 s.",
+                                        "Odczyt czujników płyty głównej, pamięci i każdego rdzenia procesora zajmuje procesor na ułamek milisekundy. Zmierzony koszt przy odczycie co sekundę to ok. 0,25 ms na sekundę na rdzeń i przerwy do 0,24 ms - za mało na widoczne przycięcie, ale w trakcie gry można go zmniejszyć trzykrotnie. Skutek: wykresy i krzywe wentylatorów reagują co 3 s. Po zamknięciu gry odczyt wraca do 1 s. Poza grą odczyt co 3 s działa zawsze, gdy okno jest zminimalizowane albo schowane do zasobnika.",
+                                        "Reading the motherboard, memory and per-core processor sensors holds a processor for a fraction of a millisecond. The measured cost at one read per second is about 0.25 ms per second per core and gaps of up to 0.24 ms - too little for a visible hitch, but it can be cut to a third while a game runs. Effect: charts and fan curves react every 3 s. After the game closes, reading returns to 1 s. Outside games, reading every 3 s is always used while the window is minimized or hidden in the tray.",
                                     );
                                     if ui.checkbox(&mut c.sensors_slow_in_game, label).on_hover_text(hover).changed() {
                                         c.save();
@@ -2053,13 +2085,16 @@ impl eframe::App for App {
         self.fans
             .tick(self.bridge.as_ref().ok(), self.gpu_fans.as_ref());
 
-        // Animacja wentylatorów wymaga ciągłego odświeżania, ale 20 klatek/s
-        // wystarcza (kąt liczony z `dt`; pomiar: 30 klatek/s = 11% rdzenia).
-        // Bez limitu okno rysowało tyle klatek, ile pozwalał monitor. Pozostałym
-        // zakładkom wystarczy raz na sekundę - nowe odczyty i ruch myszy i tak
-        // budzą okno.
-        if self.tab == Tab::Fans {
+        // Animacja wentylatorów wymaga ciągłego odświeżania, ale 10 klatek/s
+        // wystarcza (kąt liczony z `dt`; pomiar: 30 klatek/s = 11% rdzenia);
+        // można ją wyłączyć w opcjach. Pozostałe zakładki budzi wątek czujników
+        // po każdym nowym odczycie (co sekundę) i ruch myszy - własny zegar co
+        // sekundę dokładał drugą klatkę. Zostaje tylko zabezpieczenie co 3 s,
+        // gdyby odczyty stanęły.
+        if self.tab == Tab::Fans && self.fans.config.fan_animation {
             ctx.request_repaint_after(ANIMATION_FRAME);
+        } else if self.bridge.is_ok() {
+            ctx.request_repaint_after(Duration::from_secs(3));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
         }

@@ -152,6 +152,12 @@ mod imp {
         1
     }
 
+    /// Główne okno jest zminimalizowane albo schowane do zasobnika (nikt nie
+    /// patrzy na odczyty). `false`, gdy okna jeszcze nie ma.
+    pub fn window_hidden() -> bool {
+        main_window().is_some_and(|h| unsafe { IsIconic(h) != 0 || IsWindowVisible(h) == 0 })
+    }
+
     fn main_window() -> Option<isize> {
         let cached = HWND.load(Ordering::Relaxed);
         if cached != 0 && unsafe { IsWindow(cached) } != 0 {
@@ -596,3 +602,10 @@ mod tests {
     }
 }#[cfg(windows)]
 pub use imp::{activate_other_instance, tray_host_present};
+#[cfg(windows)]
+pub use imp::window_hidden;
+
+#[cfg(not(windows))]
+pub fn window_hidden() -> bool {
+    false
+}

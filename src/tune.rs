@@ -2690,8 +2690,24 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             "Not an official Microsoft setting - newer Windows 11 builds may ignore it. Without display problems it is better to keep MPO on (less GPU load).",
         )),
     });
-    items.retain(|i| !user_registry_item(&i.key));
+    items.retain(|i| !user_registry_item(&i.key) && !RETIRED.contains(&i.key.as_str()));
     items
+}
+
+/// Pozycje wycofane z listy (bez mierzalnego efektu w testach A/B albo
+/// niezwiązane z grą). Definicje zostają, żeby dało się cofnąć zmianę.
+const RETIRED: &[&str] = &["cpu_incpol", "cpu_headroom", "fast_startup"];
+
+/// Wycofane pozycje zmienione wcześniej przez program wracają do wartości
+/// Windows (z kopii oryginałów).
+#[cfg(windows)]
+fn revert_retired() {
+    let backup = load_backup();
+    for key in RETIRED {
+        if backup.values.contains_key(*key) {
+            let _ = set(key, false);
+        }
+    }
 }
 
 /// Pozycje zapisujące ustawienia użytkownika w HKEY_CURRENT_USER: Tryb gry,
@@ -3025,7 +3041,15 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, cpu_x3d: bool, repain
         }
         repaint();
     };
+    #[cfg(windows)]
+    let mut retired = false;
     while let Ok(cmd) = rx.recv() {
+        // Przy pierwszym odczycie: wycofane pozycje wracają do wartości Windows.
+        #[cfg(windows)]
+        if !retired {
+            retired = true;
+            revert_retired();
+        }
         match cmd {
             Cmd::Refresh => {}
             Cmd::Set(key, on) => {

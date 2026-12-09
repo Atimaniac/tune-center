@@ -212,6 +212,23 @@ mod procs {
         }
     }
 
+    /// Windows zawsze honoruje rozdzielczość zegara, o którą prosi proces
+    /// (bez odbierania jej przy zasłoniętym oknie). Inne bity zostają.
+    pub fn honor_timer(pid: u32) -> bool {
+        const IGNORE_TIMER: u32 = 4;
+        let Some(h) = open(pid) else { return false };
+        // SAFETY: uchwyt ważny do CloseHandle; struktury lokalne.
+        unsafe {
+            let mut t = Throttling { version: 1, ..Default::default() };
+            let ok = GetProcessInformation(h, POWER_THROTTLING, (&mut t as *mut Throttling).cast(), 12) != 0 && {
+                let new = Throttling { version: 1, control: t.control | IGNORE_TIMER, state: t.state & !IGNORE_TIMER };
+                SetProcessInformation(h, POWER_THROTTLING, (&new as *const Throttling).cast(), 12) != 0
+            };
+            CloseHandle(h);
+            ok
+        }
+    }
+
     /// Klasa priorytetu karty procesu (do opisu).
     pub fn gpu_class(pid: u32) -> Option<i32> {
         let h = open(pid)?;
@@ -396,11 +413,74 @@ const PROCTHROTTLEMIN: &str = "893dee8e-2bef-41e0-89c6-b55d0929964c";
 /// niskie opóźnienie = EPP 10 (rdzenie P i E).
 const PPM: &[(&str, u32)] = &[(PERFEPP, 10), (PERFEPP1, 10), (PROCTHROTTLEMIN, 100)];
 
+/// Zasady harmonogramu rdzeni P/E (SCHEDPOLICY, SHORTSCHEDPOLICY):
+/// 2 = „preferuj rdzenie wydajne (P)”, domyślnie 5 = automatycznie.
+const SCHED: &[(&str, u32)] = &[("93b8b6dc-0698-4d1c-9ee4-0644e900c85d", 2), ("bae08b81-2d5e-4688-ad6a-13243356654b", 2)];
+
+/// Wskazówki opóźnienia (kliknięcie, klawisz): EPP 0, wydajność 100 %,
+/// wszystkie rdzenie odparkowane - dla rdzeni P (klasa 1) i E (klasa 0).
+const HINTS: &[(&str, u32)] = &[
+    ("4b70f900-cdd9-4e66-aa26-ae8417f98173", 0),
+    ("4b70f900-cdd9-4e66-aa26-ae8417f98174", 0),
+    ("619b7505-003b-4e82-b7a6-4dd29c300971", 100),
+    ("619b7505-003b-4e82-b7a6-4dd29c300972", 100),
+    ("616cdaa5-695e-4545-97ad-97dc2d1bdd88", 100),
+    ("616cdaa5-695e-4545-97ad-97dc2d1bdd89", 100),
+];
+
+fn plan_values(part: &str) -> &'static [(&'static str, u32)] {
+    match part {
+        "ppm" => PPM,
+        "sched" => SCHED,
+        "hints" => HINTS,
+        _ => &[],
+    }
+}
+
+/// „Zawsze honoruj zegar”: procesom Tune Mark Windows nie odbiera
+/// rozdzielczości zegara, gdy okno jest zasłonięte albo zminimalizowane
+/// (PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION wyłączone).
+struct TimerGuard {
+    stop: Arc<AtomicBool>,
+    done: Arc<Mutex<Vec<u32>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TimerGuard {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let (s, d) = (stop.clone(), done.clone());
+        let handle = std::thread::spawn(move || {
+            while !s.load(Relaxed) {
+                for (pid, name) in crate::fps_watch::process_names() {
+                    if name.to_ascii_lowercase().starts_with("tunemark") && !d.lock().unwrap().contains(&pid) && procs::honor_timer(pid) {
+                        d.lock().unwrap().push(pid);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        Self { stop, done, handle: Some(handle) }
+    }
+}
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        eprintln!("  zegar honorowany dla procesów: {:?}", self.done.lock().unwrap());
+    }
+}
+
 #[derive(Default)]
 struct Undo {
     drr: Option<Vec<bool>>,
     ppm: Vec<(&'static str, u32)>,
     procs: Vec<procs::Saved>,
+    timer: Option<TimerGuard>,
 }
 
 fn guid(s: &str) -> crate::tune::power::Guid {
@@ -420,15 +500,18 @@ fn apply_b(parts: &[&str]) -> Undo {
             }
         }
     }
-    if parts.contains(&"ppm") {
-        let plan = crate::tune::power::active().expect("plan");
-        for (g, v) in PPM {
-            if let Some(old) = crate::tune::power::read_ac_in(&plan, &guid(SUB_PROCESSOR), &guid(g)) {
-                if crate::tune::power::write_ac_in(&plan, &guid(SUB_PROCESSOR), &guid(g), *v).is_ok() {
-                    u.ppm.push((g, old));
-                }
-            }
+    let plan = crate::tune::power::active().expect("plan");
+    for (g, v) in parts.iter().flat_map(|p| plan_values(p)) {
+        match crate::tune::power::read_ac_in(&plan, &guid(SUB_PROCESSOR), &guid(g)) {
+            Some(old) => match crate::tune::power::write_ac_in(&plan, &guid(SUB_PROCESSOR), &guid(g), *v) {
+                Ok(()) => u.ppm.push((g, old)),
+                Err(e) => eprintln!("  {g}: {e}"),
+            },
+            None => eprintln!("  {g}: brak w planie"),
         }
+    }
+    if parts.contains(&"timer") {
+        u.timer = Some(TimerGuard::start());
     }
     let (eco, gpu) = (parts.contains(&"bg"), parts.contains(&"gpu"));
     if eco || gpu {
@@ -460,7 +543,7 @@ fn ms_probe_live() {
     eprintln!("DRR: {:?} ({})", drr::state(), drr::describe());
     let plan = crate::tune::power::active().expect("plan");
     eprintln!("plan {}", plan.text());
-    for (g, v) in PPM {
+    for (g, v) in PPM.iter().chain(SCHED).chain(HINTS) {
         eprintln!("  {g}: {:?} (B = {v})", crate::tune::power::read_ac_in(&plan, &guid(SUB_PROCESSOR), &guid(g)));
     }
     let bg = procs::background();

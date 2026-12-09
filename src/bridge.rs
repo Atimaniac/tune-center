@@ -253,11 +253,24 @@ fn handle_snapshot(
 /// wykrywający gry).
 pub static SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Działa gra (ustawia wątek wykrywający gry). W trakcie gry o odstępie
+/// decyduje opcja rzadszych odczytów, bo nakładka OSD pokazuje odczyty także
+/// przy schowanym oknie.
+pub static GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Odstęp między odczytami czujników: co sekundę, a w trakcie gry co 3 s -
 /// odczyty płyty, pamięci i każdego rdzenia procesora zajmują wtedy trzy razy
 /// mniej czasu. Krzywe wentylatorów reagują odpowiednio wolniej.
 pub fn interval(slow: bool) -> Duration {
     Duration::from_secs(if slow { 3 } else { 1 })
+}
+
+/// Rzadsze odczyty: w trakcie gry (opcja), a poza grą także wtedy, gdy okno
+/// jest zminimalizowane albo schowane do zasobnika - nikt nie patrzy na
+/// wykresy, a wentylatorom wystarczy odczyt co 3 s.
+pub fn slow_now() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    SLOW.load(Relaxed) || (!GAME.load(Relaxed) && crate::tray::window_hidden())
 }
 
 pub struct Backend {
@@ -304,7 +317,7 @@ impl Backend {
                 // Czekanie w krótkich krokach: zamknięcie programu i koniec
                 // gry nie czekają na pełny, dłuższy odstęp.
                 loop {
-                    let left = interval(SLOW.load(std::sync::atomic::Ordering::Relaxed)).saturating_sub(started.elapsed());
+                    let left = interval(slow_now()).saturating_sub(started.elapsed());
                     if left.is_zero() || thread_inner.lock().map(|s| s.quitting).unwrap_or(true) {
                         break;
                     }

@@ -76,7 +76,13 @@ impl Sampler {
                         s.history.push_back(m);
                         s.seq += 1;
                     }
-                    std::thread::sleep(Duration::from_millis(1000));
+                    // Co sekundę; poza grą przy schowanym oknie co 3 s, jak
+                    // czujniki płyty (nikt nie patrzy na wykresy).
+                    let wait = crate::bridge::interval(crate::bridge::slow_now());
+                    let start = Instant::now();
+                    while start.elapsed() < wait && !st.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(250).min(wait.saturating_sub(start.elapsed())));
+                    }
                 }
             })
             .ok();

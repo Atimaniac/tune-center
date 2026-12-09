@@ -80,10 +80,20 @@ pub fn process_list() -> Vec<(u32, String)> {
     }
     const TH32CS_SNAPPROCESS: u32 = 0x2;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // Ścieżki znanych procesów: (pid, nazwa pliku) -> pełna ścieżka albo
+    // `None` (proces chroniony). Otwieranie każdego z ok. 300 procesów co 2 s
+    // kosztowało więcej niż reszta wykrywania gry; nowe procesy są pytane raz.
+    // Nazwa pliku w kluczu odróżnia ponownie użyty numer procesu.
+    type Cache = std::collections::HashMap<(u32, Vec<u16>), Option<String>>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     let mut out = Vec::new();
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let old = guard.take().unwrap_or_default();
+    let mut cache = Cache::with_capacity(old.len());
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == -1 || snap == 0 {
+            *guard = Some(old);
             return out;
         }
         let mut e: Entry = std::mem::zeroed();
@@ -91,20 +101,34 @@ pub fn process_list() -> Vec<(u32, String)> {
         let mut ok = Process32FirstW(snap, &mut e);
         while ok != 0 {
             if e.pid > 4 {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.pid);
-                if h != 0 {
-                    let mut buf = [0u16; 1024];
-                    let mut len = buf.len() as u32;
-                    if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
-                        out.push((e.pid, String::from_utf16_lossy(&buf[..len as usize])));
+                let exe_len = e.exe.iter().position(|c| *c == 0).unwrap_or(e.exe.len());
+                let key = (e.pid, e.exe[..exe_len].to_vec());
+                let path = match old.get(&key) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.pid);
+                        let mut path = None;
+                        if h != 0 {
+                            let mut buf = [0u16; 1024];
+                            let mut len = buf.len() as u32;
+                            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                                path = Some(String::from_utf16_lossy(&buf[..len as usize]));
+                            }
+                            CloseHandle(h);
+                        }
+                        path
                     }
-                    CloseHandle(h);
+                };
+                if let Some(p) = &path {
+                    out.push((e.pid, p.clone()));
                 }
+                cache.insert(key, path);
             }
             ok = Process32NextW(snap, &mut e);
         }
         CloseHandle(snap);
     }
+    *guard = Some(cache);
     out
 }
 

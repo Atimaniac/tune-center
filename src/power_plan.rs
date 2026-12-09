@@ -553,6 +553,7 @@ impl PowerPlan {
                 let now = found.map(|f| f.0);
                 // Czujniki: rzadsze odczyty, dopóki działa gra.
                 crate::bridge::SLOW.store(settings.slow_sensors && now.is_some(), std::sync::atomic::Ordering::Relaxed);
+                crate::bridge::GAME.store(now.is_some(), std::sync::atomic::Ordering::Relaxed);
                 // Tryb wydajności: Windows 11 potrafi nałożyć go na proces gry
                 // (albo zrobi to użytkownik w Menedżerze zadań) - zdejmujemy.
                 #[cfg(windows)]
