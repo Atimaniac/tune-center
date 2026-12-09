@@ -1060,3 +1060,241 @@ mod tests {
         });
     }
 }
+
+// ------------------ uwagi o opóźnieniu (ukryte limity, sprzeczności) --------
+//
+// Identyfikatory limitów z `NvApiDriverSettings.h` (limit przy bezczynności,
+// limit programu na baterii, tryb cichy producenta) i z listy projektu
+// nvidiaProfileInspector (Whisper Mode, Battery Boost). Sprzeczności według
+// dokumentacji NVIDIA Streamline (dynamiczne generowanie klatek nie działa z
+// innymi ogranicznikami ani V-Sync) i pomiarów (sam V-Sync bez limitu: ok.
+// +30 ms przy 120 Hz; Ultra razem z limitem przy nieobciążonej karcie: +5 ms).
+
+/// Battery Boost: limit FPS na baterii (bit 28 = włączony, niżej FPS).
+pub const BATTERY_BOOST: u32 = 0x1011_5C89;
+/// Whisper Mode: limit FPS przy zasilaniu z sieci, dla cichszej pracy.
+pub const WHISPER_MODE: u32 = 0x1011_5C8A;
+pub const WHISPER_MODE_APP_FPS: u32 = 0x1011_5C8B;
+pub const BATTERY_BOOST_APP_FPS: u32 = 0x1011_5C8C;
+/// Tryb cichy producenta laptopa (XQM).
+pub const EXTERNAL_QUIET_MODE: u32 = 0x1011_5C8D;
+/// Limit FPS, gdy sterownik uzna grę za bezczynną, i czas (s) do jego włączenia.
+pub const APPIDLE_DYNAMIC_FRL_FPS: u32 = 0x1083_5016;
+pub const APPIDLE_DYNAMIC_FRL_THRESHOLD_TIME: u32 = 0x1083_5017;
+
+/// Ustawienia czytane przez `latency_notes`.
+pub const NOTE_IDS: &[u32] = &[
+    BATTERY_BOOST,
+    WHISPER_MODE,
+    WHISPER_MODE_APP_FPS,
+    BATTERY_BOOST_APP_FPS,
+    EXTERNAL_QUIET_MODE,
+    APPIDLE_DYNAMIC_FRL_FPS,
+    APPIDLE_DYNAMIC_FRL_THRESHOLD_TIME,
+    VSYNCMODE,
+    FRL_FPS,
+    ULL_ENABLED,
+    NGX_DLSSG_MODE,
+    SMOOTH_MOTION_ENABLE,
+];
+
+/// Uwaga o ustawieniu, które ogranicza FPS albo podnosi opóźnienie.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    WhisperMode(u32),
+    BatteryBoost(u32),
+    QuietMode,
+    IdleLimit { fps: u32, secs: u32 },
+    /// V-Sync wymuszony w sterowniku bez limitu FPS i bez trybu Ultra.
+    VsyncNoCap,
+    /// Limit nie jest poniżej odświeżania ekranu.
+    CapNotBelowRefresh { cap: u32, hz: u32 },
+    UltraWithCap,
+    DynamicFgWithCap,
+    DynamicFgWithVsync,
+    SmoothMotionOnFg,
+}
+
+/// FPS z ustawień limitu (dolne 10 bitów; bit 28 to tylko „włączony”).
+fn cap_fps(v: u32) -> u32 {
+    v & 0x3FF
+}
+
+/// Uwagi dla profilu: `value` zwraca obowiązującą wartość ustawienia (0, gdy
+/// nieustawione), `refresh_hz` - najwyższe odświeżanie ekranu, jeśli znane.
+pub fn latency_notes(value: &dyn Fn(u32) -> u32, refresh_hz: Option<u32>) -> Vec<Note> {
+    let mut out = Vec::new();
+    let whisper = [WHISPER_MODE_APP_FPS, WHISPER_MODE].iter().map(|id| cap_fps(value(*id))).find(|f| *f != 0);
+    if let Some(fps) = whisper {
+        out.push(Note::WhisperMode(fps));
+    }
+    let battery = [BATTERY_BOOST_APP_FPS, BATTERY_BOOST].iter().map(|id| cap_fps(value(*id))).find(|f| *f != 0);
+    if let Some(fps) = battery {
+        out.push(Note::BatteryBoost(fps));
+    }
+    if value(EXTERNAL_QUIET_MODE) == 1 {
+        out.push(Note::QuietMode);
+    }
+    let idle = cap_fps(value(APPIDLE_DYNAMIC_FRL_FPS));
+    if idle != 0 {
+        out.push(Note::IdleLimit { fps: idle, secs: value(APPIDLE_DYNAMIC_FRL_THRESHOLD_TIME) });
+    }
+    let vsync = value(VSYNCMODE);
+    let vsync_on = matches!(vsync, VSYNC_FORCEON | VSYNC_FLIPINTERVAL2 | 0x7127_1021 | 0x1324_5256);
+    let cap = cap_fps(value(FRL_FPS));
+    let ultra = value(ULL_ENABLED) == 1;
+    let dynamic_fg = value(NGX_DLSSG_MODE) == 4;
+    if dynamic_fg {
+        // Tryb dynamiczny ma własny ogranicznik - inne z nim kolidują.
+        if cap != 0 {
+            out.push(Note::DynamicFgWithCap);
+        }
+        if vsync_on {
+            out.push(Note::DynamicFgWithVsync);
+        }
+    } else {
+        // Ultra samo ogranicza FPS tuż pod odświeżaniem przy G-SYNC + V-Sync.
+        if vsync_on && cap == 0 && !ultra {
+            out.push(Note::VsyncNoCap);
+        }
+        if let (true, Some(hz)) = (vsync_on && cap != 0, refresh_hz) {
+            if cap >= hz {
+                out.push(Note::CapNotBelowRefresh { cap, hz });
+            }
+        }
+        if ultra && cap != 0 {
+            out.push(Note::UltraWithCap);
+        }
+    }
+    if value(SMOOTH_MOTION_ENABLE) == 1 && matches!(value(NGX_DLSSG_MODE), 2 | 4) {
+        out.push(Note::SmoothMotionOnFg);
+    }
+    out
+}
+
+impl Note {
+    pub fn text(&self) -> String {
+        use crate::i18n::tr;
+        match self {
+            Note::WhisperMode(fps) => crate::trf!(
+                "Whisper Mode ogranicza gry do {fps} FPS, żeby laptop był cichszy. Wyłącz go w aplikacji NVIDIA, jeśli chcesz pełnej wydajności.",
+                "Whisper Mode caps games at {fps} FPS to keep the laptop quieter. Turn it off in the NVIDIA app for full performance."
+            ),
+            Note::BatteryBoost(fps) => crate::trf!(
+                "Battery Boost ogranicza gry do {fps} FPS na baterii.",
+                "Battery Boost caps games at {fps} FPS on battery."
+            ),
+            Note::QuietMode => tr(
+                "Włączony jest tryb cichy producenta laptopa - karta pracuje z obniżoną wydajnością.",
+                "The laptop maker's quiet mode is on - the card runs at reduced performance.",
+            )
+            .to_owned(),
+            Note::IdleLimit { fps, secs } => crate::trf!(
+                "Sterownik ogranicza grę do {fps} FPS po {secs} s bez ruchu myszy i klawiatury; pierwsza klatka po powrocie może się zaciąć.",
+                "The driver caps the game at {fps} FPS after {secs} s without mouse or keyboard input; the first frame after you return may hitch."
+            ),
+            Note::VsyncNoCap => tr(
+                "V-Sync jest wymuszony w sterowniku bez limitu FPS. Sam V-Sync dodaje opóźnienie (w pomiarach ok. 30 ms przy 120 Hz). Ustaw maksymalną liczbę klatek o 3 lub więcej poniżej odświeżania ekranu.",
+                "V-Sync is forced in the driver with no FPS limit. V-Sync alone adds latency (about 30 ms at 120 Hz in measurements). Set the max frame rate 3 or more below the display's refresh rate.",
+            )
+            .to_owned(),
+            Note::CapNotBelowRefresh { cap, hz } => crate::trf!(
+                "Limit {cap} FPS nie jest poniżej odświeżania ekranu ({hz} Hz), więc gra dochodzi do V-Sync i opóźnienie rośnie. Ustaw limit o 3 lub więcej niżej.",
+                "The {cap} FPS limit is not below the display's refresh rate ({hz} Hz), so the game reaches V-Sync and latency rises. Set the limit 3 or more lower."
+            ),
+            Note::UltraWithCap => tr(
+                "Tryb małego opóźnienia Ultra razem z limitem FPS: przy nieobciążonej karcie Ultra nie pomaga, a w jednym pomiarze dodał ok. 5 ms. Przy limicie wystarczy „Włączony”.",
+                "Low Latency Mode Ultra together with an FPS limit: with the card not fully loaded Ultra does not help, and in one measurement it added about 5 ms. With a limit, \"On\" is enough.",
+            )
+            .to_owned(),
+            Note::DynamicFgWithCap => tr(
+                "Dynamiczne generowanie klatek razem z limitem FPS sterownika: NVIDIA podaje, że tryb dynamiczny działa tylko z własnym ogranicznikiem, a inne mogą dawać nieprzewidziane wyniki. Wyłącz limit albo tryb dynamiczny.",
+                "Dynamic frame generation together with the driver FPS limit: NVIDIA states that Dynamic mode works only with its own limiter and others may give unexpected results. Turn off the limit or Dynamic mode.",
+            )
+            .to_owned(),
+            Note::DynamicFgWithVsync => tr(
+                "Dynamiczne generowanie klatek razem z V-Sync wymuszonym w sterowniku: NVIDIA podaje, że te ustawienia ze sobą nie współpracują.",
+                "Dynamic frame generation together with V-Sync forced in the driver: NVIDIA states these do not work together.",
+            )
+            .to_owned(),
+            Note::SmoothMotionOnFg => tr(
+                "Smooth Motion i generowanie klatek DLSS są włączone naraz. Każde dodaje opóźnienie (Smooth Motion ok. 10 ms), a razem w jednym pomiarze podniosły je z 40 do 100 ms. Zostaw jedno.",
+                "Smooth Motion and DLSS frame generation are both on. Each adds latency (Smooth Motion about 10 ms), and together they raised it from 40 to 100 ms in one measurement. Keep one.",
+            )
+            .to_owned(),
+        }
+    }
+}
+
+/// Powody, dla których karta obniża teraz wydajność
+/// (`NvAPI_GPU_GetPerfDecreaseInfo`, maska bitów).
+pub fn perf_decrease_text(mask: u32) -> Vec<&'static str> {
+    use crate::i18n::tr;
+    [
+        (0x1, tr("ochrona przed przegrzaniem", "thermal protection")),
+        (0x2, tr("ograniczenie mocy", "power control")),
+        (0x4, tr("praca na baterii", "running on battery")),
+        (0x8, tr("ograniczenie zlecone przez program", "limit requested by software")),
+        (0x10, tr("za słabe zasilanie", "insufficient power")),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| mask & bit != 0)
+    .map(|(_, text)| text)
+    .collect()
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn notes(pairs: &[(u32, u32)], hz: Option<u32>) -> Vec<Note> {
+        let map: HashMap<u32, u32> = pairs.iter().copied().collect();
+        latency_notes(&|id| map.get(&id).copied().unwrap_or(0), hz)
+    }
+
+    #[test]
+    fn clean_setups_have_no_notes() {
+        assert!(notes(&[], Some(280)).is_empty());
+        // G-SYNC + V-Sync + limit pod odświeżaniem: zalecany układ.
+        assert!(notes(&[(VSYNCMODE, VSYNC_FORCEON), (FRL_FPS, 270)], Some(280)).is_empty());
+        // V-Sync + Ultra: Ultra samo ogranicza FPS pod odświeżaniem.
+        assert!(notes(&[(VSYNCMODE, VSYNC_FORCEON), (ULL_ENABLED, 1)], Some(280)).is_empty());
+        // V-Sync wyłączony, limit dowolny.
+        assert!(notes(&[(VSYNCMODE, VSYNC_FORCEOFF), (FRL_FPS, 300)], Some(280)).is_empty());
+    }
+
+    #[test]
+    fn hidden_caps() {
+        assert_eq!(notes(&[(WHISPER_MODE, 0x1000_0000 | 60)], None), vec![Note::WhisperMode(60)]);
+        // Limit programu ma pierwszeństwo przed globalnym.
+        assert_eq!(notes(&[(WHISPER_MODE, 60), (WHISPER_MODE_APP_FPS, 40)], None), vec![Note::WhisperMode(40)]);
+        assert_eq!(notes(&[(BATTERY_BOOST, 0x1000_001E)], None), vec![Note::BatteryBoost(30)]);
+        assert_eq!(notes(&[(EXTERNAL_QUIET_MODE, 1)], None), vec![Note::QuietMode]);
+        assert_eq!(
+            notes(&[(APPIDLE_DYNAMIC_FRL_FPS, 20), (APPIDLE_DYNAMIC_FRL_THRESHOLD_TIME, 300)], None),
+            vec![Note::IdleLimit { fps: 20, secs: 300 }]
+        );
+    }
+
+    #[test]
+    fn conflicts() {
+        assert_eq!(notes(&[(VSYNCMODE, VSYNC_FORCEON)], Some(144)), vec![Note::VsyncNoCap]);
+        assert_eq!(notes(&[(VSYNCMODE, VSYNC_FORCEON), (FRL_FPS, 144)], Some(144)), vec![Note::CapNotBelowRefresh { cap: 144, hz: 144 }]);
+        // Bez znanego odświeżania nie oceniamy limitu.
+        assert!(notes(&[(VSYNCMODE, VSYNC_FORCEON), (FRL_FPS, 144)], None).is_empty());
+        assert_eq!(notes(&[(ULL_ENABLED, 1), (FRL_FPS, 120)], Some(144)), vec![Note::UltraWithCap]);
+        assert_eq!(
+            notes(&[(NGX_DLSSG_MODE, 4), (FRL_FPS, 120), (VSYNCMODE, VSYNC_FORCEON)], Some(144)),
+            vec![Note::DynamicFgWithCap, Note::DynamicFgWithVsync]
+        );
+        assert_eq!(notes(&[(SMOOTH_MOTION_ENABLE, 1), (NGX_DLSSG_MODE, 2)], None), vec![Note::SmoothMotionOnFg]);
+        assert!(notes(&[(SMOOTH_MOTION_ENABLE, 1)], None).is_empty());
+        // Każda uwaga ma tekst w obu językach.
+        for n in [Note::WhisperMode(60), Note::QuietMode, Note::VsyncNoCap, Note::UltraWithCap, Note::SmoothMotionOnFg] {
+            assert!(n.text().len() > 20);
+        }
+        assert_eq!(perf_decrease_text(0x5).len(), 2);
+        assert!(perf_decrease_text(0).is_empty());
+    }
+}

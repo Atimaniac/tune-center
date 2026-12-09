@@ -115,6 +115,8 @@ pub fn check(status: Status) -> Result<(), String> {
 const ID_INITIALIZE: u32 = 0x0150_e828;
 const ID_SYS_GET_DRIVER_AND_BRANCH_VERSION: u32 = 0x2926_aaad;
 const ID_ENUM_PHYSICAL_GPUS: u32 = 0xe5ac_921f;
+/// NvAPI_GPU_GetPerfDecreaseInfo: dlaczego karta obniża teraz wydajność.
+const ID_GPU_GET_PERF_DECREASE_INFO: u32 = 0x7f7f_4600;
 const ID_GPU_GET_CONNECTED_DISPLAY_IDS: u32 = 0x0078_dba2;
 const ID_ENUM_NVIDIA_DISPLAY_HANDLE: u32 = 0x9abd_d40d;
 const ID_GET_ASSOCIATED_NVIDIA_DISPLAY_NAME: u32 = 0x22a7_8b05;
@@ -170,6 +172,7 @@ const ID_GPU_CLIENT_ILLUM_ZONES_SET_CONTROL: u32 = 0x197d_065e;
 
 pub type FnDriverVersion = unsafe extern "C" fn(*mut u32, *mut u8) -> Status;
 pub type FnEnumGpus = unsafe extern "C" fn(*mut Handle, *mut u32) -> Status;
+pub type FnPerfDecrease = unsafe extern "C" fn(Handle, *mut u32) -> Status;
 /// Funkcja z uchwytem karty i strukturą parametrów (np. oświetlenie).
 pub type FnGpuStruct = unsafe extern "C" fn(Handle, *mut c_void) -> Status;
 pub type FnConnectedDisplayIds = unsafe extern "C" fn(Handle, *mut c_void, *mut u32, u32) -> Status;
@@ -212,6 +215,7 @@ pub struct Api {
     _lib: crate::dll::Library,
     pub driver_version: Option<FnDriverVersion>,
     pub enum_gpus: Option<FnEnumGpus>,
+    pub perf_decrease: Option<FnPerfDecrease>,
     pub connected_display_ids: Option<FnConnectedDisplayIds>,
     pub enum_display_handle: Option<FnEnumDisplayHandle>,
     pub display_name: Option<FnDisplayName>,
@@ -310,6 +314,7 @@ impl Api {
         Ok(Self {
             driver_version: f!(ID_SYS_GET_DRIVER_AND_BRANCH_VERSION),
             enum_gpus: f!(ID_ENUM_PHYSICAL_GPUS),
+            perf_decrease: f!(ID_GPU_GET_PERF_DECREASE_INFO),
             connected_display_ids: f!(ID_GPU_GET_CONNECTED_DISPLAY_IDS),
             enum_display_handle: f!(ID_ENUM_NVIDIA_DISPLAY_HANDLE),
             display_name: f!(ID_GET_ASSOCIATED_NVIDIA_DISPLAY_NAME),
@@ -359,6 +364,27 @@ impl Api {
             illum_zones_set_control: f!(ID_GPU_CLIENT_ILLUM_ZONES_SET_CONTROL),
             _lib: lib,
         })
+    }
+
+    /// Powody obniżenia wydajności kart (maska bitów ze wszystkich kart;
+    /// 0 = karta pracuje bez ograniczeń). `None` - sterownik nie podaje.
+    pub fn perf_decrease_mask(&self) -> Option<u32> {
+        let (enum_gpus, f) = (self.enum_gpus?, self.perf_decrease?);
+        let mut gpus: [Handle; 64] = [std::ptr::null_mut(); 64];
+        let mut count = 0u32;
+        // SAFETY: tablica NVAPI_MAX_PHYSICAL_GPUS uchwytów.
+        if unsafe { enum_gpus(gpus.as_mut_ptr(), &mut count) } != OK {
+            return None;
+        }
+        let mut mask = None;
+        for gpu in gpus.iter().take(count as usize) {
+            let mut info = 0u32;
+            // SAFETY: uchwyt z wyliczenia kart, wskaźnik na zmienną lokalną.
+            if unsafe { f(*gpu, &mut info) } == OK {
+                mask = Some(mask.unwrap_or(0) | info);
+            }
+        }
+        mask
     }
 
     /// Wersja sterownika, np. "591.44 (r591_37)".

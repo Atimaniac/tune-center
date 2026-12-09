@@ -124,6 +124,8 @@ pub struct NvcpTab {
     filter: String,
     /// Odczyty ustawień bieżącego profilu (klucz: identyfikator).
     values: HashMap<u32, Option<drs::Read>>,
+    /// Powód obniżenia wydajności karty (odczyt co 2 s) do uwag nad ustawieniami.
+    perf_mask: Option<(Instant, Option<u32>)>,
     defaults: HashMap<u32, Option<(u32, Vec<u32>)>>,
     numbers: HashMap<u32, u32>,
     apps: Vec<String>,
@@ -195,6 +197,7 @@ impl NvcpTab {
             upscalers: Default::default(),
             filter: String::new(),
             values: HashMap::new(),
+            perf_mask: None,
             defaults: HashMap::new(),
             numbers: HashMap::new(),
             apps: Vec::new(),
@@ -539,11 +542,42 @@ impl NvcpTab {
         if !self.scope_ui(ui, api) {
             return;
         }
+        self.notes_ui(ui, api);
         self.sections_ui(ui, api, catalog::ITEMS, &catalog::Section::ALL);
         ui.add_space(10.0);
         self.restore_row(ui, api);
         ui.add_space(6.0);
         self.advanced_ui(ui, api);
+    }
+
+    /// Uwagi nad ustawieniami 3D: ukryte limity FPS, sprzeczne ustawienia
+    /// wybranego profilu i powód, dla którego karta obniża teraz wydajność.
+    /// Sam odczyt - niczego nie zmienia.
+    fn notes_ui(&mut self, ui: &mut egui::Ui, api: &Arc<Api>) {
+        let values: HashMap<u32, u32> = catalog::NOTE_IDS.iter().map(|id| (*id, self.effective(api, *id).unwrap_or(0))).collect();
+        self.load_displays(api);
+        let refresh = match &self.displays {
+            Some(Ok(list)) => list.iter().find(|d| d.primary).or(list.first()).and_then(|d| d.max_refresh_hz),
+            _ => None,
+        };
+        let notes = catalog::latency_notes(&|id| values.get(&id).copied().unwrap_or(0), refresh);
+        if self.perf_mask.is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(2)) {
+            self.perf_mask = Some((Instant::now(), api.perf_decrease_mask()));
+        }
+        let slow = catalog::perf_decrease_text(self.perf_mask.and_then(|p| p.1).unwrap_or(0));
+        if notes.is_empty() && slow.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        crate::theme::card(10, 12).show(ui, |ui| {
+            ui.label(RichText::new(tr("Co może ograniczać FPS albo podnosić opóźnienie", "What may cap FPS or raise latency")).strong().color(warn()));
+            if !slow.is_empty() {
+                ui.add(egui::Label::new(RichText::new(crate::trf!("Karta obniża teraz wydajność: {}.", "The card is reducing performance right now: {}.", slow.join(", "))).size(12.5)).wrap());
+            }
+            for note in &notes {
+                ui.add(egui::Label::new(RichText::new(note.text()).size(12.5)).wrap());
+            }
+        });
     }
 
     /// Podzakładka DLSS: nadpisania DLSS jak w NVIDIA App (globalnie albo
@@ -2031,6 +2065,32 @@ mod hardware {
     //! niczego nie zmieniają. Uruchomienie:
     //! `cargo test nvcp_hardware -- --ignored --nocapture`.
     use super::*;
+
+    /// Uwagi o opóźnieniu dla profilu globalnego i powód spowolnienia karty:
+    /// `cargo test nvcp_notes_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn nvcp_notes_live() {
+        let api = Arc::new(Api::load().expect("NVAPI"));
+        let drs = Drs::open(api.clone()).expect("DRS");
+        let values: HashMap<u32, u32> = catalog::NOTE_IDS
+            .iter()
+            .map(|id| {
+                let read = drs.get(&Target::Global, *id);
+                println!("  {id:#010X}: {:?}", read.as_ref().map(|r| r.as_ref().map(|r| (r.value, r.location))));
+                (*id, read.ok().flatten().and_then(|r| r.value).unwrap_or(0))
+            })
+            .collect();
+        let refresh = display::displays(&api).ok().and_then(|l| l.iter().find(|d| d.primary).and_then(|d| d.max_refresh_hz));
+        println!("odświeżanie: {refresh:?}");
+        let notes = catalog::latency_notes(&|id| values.get(&id).copied().unwrap_or(0), refresh);
+        println!("uwagi: {notes:?}");
+        for n in &notes {
+            println!("  {}", n.text());
+        }
+        let mask = api.perf_decrease_mask();
+        println!("spowolnienie karty: {mask:?} {:?}", catalog::perf_decrease_text(mask.unwrap_or(0)));
+    }
 
     #[test]
     #[ignore]
