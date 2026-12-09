@@ -83,7 +83,8 @@ from them. Each file carries the upstream copyright notice.
   `santamonica.rs`, `rage.rs`, `snowdrop.rs`, `cryengine.rs`, `nixxes.rs`,
   `northlight.rs`, `forza.rs`, `tank.rs`, `red3.rs`, and the Unreal Engine
   root signature rules in `ue_maps.rs`. `frostbite.rs` and `zouna.rs` are
-  based on it in part.
+  based on it in part. The Unreal Engine AES key search in an
+  executable (`ue_aes.rs`, from `UnrealKeys.Scan`) is a translation too.
 - Also used: facts about the driver shader caches (folders, file names,
   keying by the executable name).
 - Tune Center is not an official SCSKiller build and is not affiliated with

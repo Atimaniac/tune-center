@@ -51,7 +51,27 @@ pub struct Saved {
     /// Wersja sterownika, dla której automatyczna kompilacja już ruszyła.
     #[serde(default)]
     pub auto_driver: String,
+    /// Gry dodane ręcznie (przycisk „Dodaj grę”).
+    #[serde(default)]
+    pub added: Vec<Added>,
+    /// API gry wybrane ręcznie, po identyfikatorze gry ("DirectX 11",
+    /// "DirectX 12", "Vulkan") - zastępuje wykryte.
+    #[serde(default)]
+    pub game_api: BTreeMap<String, String>,
+    /// Klucze AES zaszyfrowanych gier Unreal, po identyfikatorze gry (tekst,
+    /// klucz "0x..." w wierszu). Tylko lokalnie.
+    #[serde(default)]
+    pub aes: BTreeMap<String, String>,
 }
+
+/// Gra dodana ręcznie: nazwa, folder gry (wyliczony z pliku .exe) i plik .exe.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Added {
+    pub name: String,
+    pub dir: PathBuf,
+    pub exe: PathBuf,
+}
+
 
 /// Program z instalatora: plik obok programu. Program z Microsoft Store: w
 /// folderze danych aplikacji, bo folder pakietu jest tylko do odczytu.
@@ -157,6 +177,7 @@ mod tests {
             shaders: Vec::new(),
             scskiller_recorder: false,
             encrypted: false,
+            aes: false,
             ue_pso_cache: false,
             ue_maps: false,
             reader: None,

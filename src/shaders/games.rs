@@ -14,6 +14,8 @@ pub enum Store {
     Xbox,
     BattleNet,
     Riot,
+    /// Gra dodana ręcznie (plik .exe wskazany przez użytkownika).
+    Added,
 }
 
 impl Store {
@@ -27,6 +29,7 @@ impl Store {
             Store::Xbox => "Xbox",
             Store::BattleNet => "Battle.net",
             Store::Riot => "Riot Games",
+            Store::Added => crate::i18n::tr("dodana ręcznie", "added by hand"),
         }
     }
 }
@@ -54,6 +57,8 @@ pub fn find_all() -> Vec<Game> {
     }
     games.extend(riot_metadata());
     games.extend(xbox());
+    // Dodane ręcznie na końcu: gra ze sklepu w tym samym folderze wygrywa.
+    games.extend(added());
     games.retain(|g| g.dir.is_dir());
     // Ta sama gra może przyjść z dwóch źródeł (np. rejestr i metadane Riot):
     // duplikaty po folderze, potem kolejność po nazwie.
@@ -450,9 +455,60 @@ fn xbox() -> Vec<Game> {
     out
 }
 
+/// Identyfikator gry dodanej ręcznie (po folderze gry).
+pub fn added_id(dir: &Path) -> String {
+    format!("added:{}", path_key(dir))
+}
+
+/// Gry dodane ręcznie (zapisane w stanie strony shaderów).
+fn added() -> Vec<Game> {
+    super::state::load()
+        .added
+        .into_iter()
+        .map(|a| Game { id: added_id(&a.dir), name: a.name, store: Store::Added, dir: a.dir })
+        .collect()
+}
+
+/// Gra z pliku .exe wskazanego przez użytkownika: folder gry to najbliższy
+/// folder nad plikiem, w którym rozpoznany jest silnik (Unreal trzyma plik w
+/// `<gra>\Binaries\Win64`), a bez tego - folder pliku. Nazwa: nazwa folderu
+/// gry, a dla folderu ogólnego - nazwa pliku.
+pub fn added_from_exe(exe: &Path) -> Option<super::state::Added> {
+    let parent = exe.parent()?;
+    let dir = super::engine::root_for_exe(exe).unwrap_or_else(|| parent.to_path_buf());
+    let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let generic = matches!(folder.to_lowercase().as_str(), "" | "bin" | "binaries" | "win64" | "x64" | "game" | "games");
+    let name = if generic { exe.file_stem()?.to_string_lossy().into_owned() } else { folder };
+    Some(super::state::Added { name, dir, exe: exe.to_path_buf() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_added_from_exe() {
+        let base = std::env::temp_dir().join(format!("tc-added-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Unreal: plik w <gra>\<projekt>\Binaries\Win64, paczki w <projekt>\Content\Paks.
+        let root = base.join("Phantom Blade Zero");
+        let bin = root.join("PBZ").join("Binaries").join("Win64");
+        let paks = root.join("PBZ").join("Content").join("Paks");
+        for d in [&bin, &paks, &root.join("Engine")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(paks.join("PBZ-Windows.pak"), b"x").unwrap();
+        std::fs::write(bin.join("PBZ-Win64-Shipping.exe"), b"x").unwrap();
+        let a = added_from_exe(&bin.join("PBZ-Win64-Shipping.exe")).unwrap();
+        assert_eq!((a.name.as_str(), a.dir.as_path()), ("Phantom Blade Zero", root.as_path()));
+        // Silnik nierozpoznany: folder pliku; folder ogólny - nazwa pliku.
+        let other = base.join("Old Game").join("bin");
+        std::fs::create_dir_all(&other).unwrap();
+        let a = added_from_exe(&other.join("oldgame.exe")).unwrap();
+        assert_eq!((a.name.as_str(), a.dir.as_path()), ("oldgame", other.as_path()));
+        assert!(added_id(&root).starts_with("added:"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn reads_steam_library_and_manifest() {

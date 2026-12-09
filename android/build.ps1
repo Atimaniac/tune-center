@@ -61,7 +61,8 @@ Invoke-Tool "$env:JAVA_HOME\bin\jar.exe" @("cf", "$out\classes.jar", "-C", "$out
 Invoke-Tool $d8 @("--release", "--min-api", "21", "--lib", $androidJar, "--output", "$out\dex", "$out\classes.jar")
 
 Write-Host "== pakowanie"
-Invoke-Tool $aapt @("package", "-f", "-M", "AndroidManifest.xml", "-S", "res", "-I", $androidJar, "-F", "$out\unsigned.apk")
+# resources.arsc bez kompresji: Android 11+ wymaga tego od aplikacji z targetSdk 30+.
+Invoke-Tool $aapt @("package", "-f", "-0", "arsc", "-M", "AndroidManifest.xml", "-S", "res", "-I", $androidJar, "-F", "$out\unsigned.apk")
 Push-Location "$out\dex"
 try { Invoke-Tool $aapt @("add", "-f", "..\unsigned.apk", "classes.dex") | Out-Null } finally { Pop-Location }
 Invoke-Tool $zipalign @("-f", "4", "$out\unsigned.apk", "$out\aligned.apk")

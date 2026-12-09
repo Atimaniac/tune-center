@@ -41,10 +41,13 @@ pub struct Pak {
     pub path: PathBuf,
     #[allow(dead_code)] // diagnostyka (test unreal_pak_scan)
     pub version: u32,
+    /// Indeks zaszyfrowany i żaden zapisany klucz go nie otwiera (paczka nieczytelna).
     pub encrypted_index: bool,
     /// Nazwy metod; metoda 0 = brak, i → `methods[i-1]`.
     pub methods: Vec<String>,
     pub files: Vec<Entry>,
+    /// Klucz AES gry, gdy indeks albo pliki są zaszyfrowane.
+    key: Option<super::ue_aes::Key>,
 }
 
 struct Cur<'a> {
@@ -219,12 +222,28 @@ impl Pak {
             encrypted_index,
             methods,
             files: Vec::new(),
+            key: None,
         };
+        // Zaszyfrowany indeks: odczyt z zapisanym kluczem gry, bez niego - nic.
         if encrypted_index {
-            return Ok(pak);
+            match super::unreal::pak_key(path) {
+                Some(k) => {
+                    pak.key = Some(k);
+                    pak.encrypted_index = false;
+                }
+                None => return Ok(pak),
+            }
         }
+        let key = pak.key;
+        let unlock = |mut v: Vec<u8>| -> Result<Vec<u8>, String> {
+            if let Some(k) = &key {
+                v.truncate(v.len() & !15);
+                super::ue_aes::decrypt(k, &mut v)?;
+            }
+            Ok(v)
+        };
 
-        let index = read_at(&mut f, index_offset, index_size as usize)?;
+        let index = unlock(read_at(&mut f, index_offset, index_size as usize)?)?;
         let mut c = Cur { b: &index, o: 0 };
         let mount = c.string()?;
         let _count = c.i32()?;
@@ -245,7 +264,7 @@ impl Pak {
             plain.push(serialized(&mut c)?);
         }
 
-        let dirs = read_at(&mut f, dir_offset, dir_size as usize)?;
+        let dirs = unlock(read_at(&mut f, dir_offset, dir_size as usize)?)?;
         let mut c = Cur { b: &dirs, o: 0 };
         let dir_count = c.u32()?;
         for _ in 0..dir_count {
@@ -282,12 +301,53 @@ impl Pak {
         })
     }
 
+    /// Zaszyfrowany plik: dane (bez kompresji) albo każdy blok kompresji
+    /// zajmują na dysku rozmiar wyrównany do 16 B i są szyfrowane osobno.
+    fn read_encrypted(
+        &self,
+        f: &mut File,
+        e: &Entry,
+        key: &super::ue_aes::Key,
+        oodle: Option<&super::unreal::Oodle>,
+    ) -> Result<Vec<u8>, String> {
+        use super::ue_aes::{align, decrypt};
+        let header = 53 + if e.method != 0 { 4 + 16 * e.blocks.len() as u64 } else { 0 };
+        let start = e.offset + header;
+        let Some(method) = self.method_name(e.method) else {
+            let mut raw = read_at(f, start, align(e.size as usize))?;
+            decrypt(key, &mut raw)?;
+            raw.truncate(e.size as usize);
+            return Ok(raw);
+        };
+        let total: usize = e.blocks.iter().map(|&b| align(b as usize)).sum();
+        let mut raw = read_at(f, start, total)?;
+        let mut out = Vec::with_capacity(e.size as usize);
+        let mut pos = 0usize;
+        for &b in &e.blocks {
+            let span = align(b as usize);
+            let block = raw.get_mut(pos..pos + span).ok_or("blok poza danymi pliku")?;
+            decrypt(key, block)?;
+            let want = (e.size as usize - out.len()).min(e.block_size as usize);
+            out.extend(super::unreal::decompress(method, &block[..b as usize], want, oodle)?);
+            pos += span;
+        }
+        if out.len() != e.size as usize {
+            return Err(format!("{}: rozpakowano {} z {} B", e.path, out.len(), e.size));
+        }
+        Ok(out)
+    }
+
     /// Zawartość pliku (rozpakowana).
     pub fn read(&self, e: &Entry, oodle: Option<&super::unreal::Oodle>) -> Result<Vec<u8>, String> {
-        if e.encrypted {
-            return Err(format!("{}: plik szyfrowany", e.path));
-        }
+        let key = match (e.encrypted, &self.key) {
+            (false, _) => None,
+            (true, Some(k)) => Some(k),
+            (true, None) => return Err(format!("{}: plik szyfrowany, brak klucza gry", e.path)),
+        };
         let mut f = File::open(&self.path).map_err(|e| e.to_string())?;
+        if let Some(k) = key {
+            return self.read_encrypted(&mut f, e, k, oodle);
+        }
         let header = 53
             + if e.method != 0 {
                 4 + 16 * e.blocks.len() as u64
@@ -476,6 +536,85 @@ pub fn sm5_archives(pak: &Path) -> Result<Vec<(Archive, Vec<u8>)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Paczka v11 z zaszyfrowanym indeksem i plikiem: bez klucza nieczytelna,
+    /// z kluczem - lista plików i zawartość.
+    #[cfg(windows)]
+    #[test]
+    fn encrypted_pak_with_key() {
+        use super::super::ue_aes::{encrypt, set_keys};
+        let key: super::super::ue_aes::Key = core::array::from_fn(|i| (i as u8).wrapping_mul(73).wrapping_add(5));
+        let fstring = |s: &str| {
+            let mut v = ((s.len() + 1) as i32).to_le_bytes().to_vec();
+            v.extend_from_slice(s.as_bytes());
+            v.push(0);
+            v
+        };
+        let pad = |v: &mut Vec<u8>| v.resize((v.len() + 15) & !15, 0);
+        let text = b"DefaultGraphicsRHI=DefaultGraphicsRHI_DX12\r\n".to_vec();
+        // Dane pliku: nagłówek FPakEntry (53 B, pomijany) i zaszyfrowane bajty.
+        let mut file = vec![0u8; 53];
+        let mut data = text.clone();
+        pad(&mut data);
+        encrypt(&key, &mut data);
+        file.extend_from_slice(&data);
+        // Pełny indeks katalogów: "Game/" z plikiem "a.ini" (wpis niezakodowany 0).
+        let mut dirs = 1u32.to_le_bytes().to_vec();
+        dirs.extend(fstring("Game/Config/"));
+        dirs.extend(1u32.to_le_bytes());
+        dirs.extend(fstring("DefaultEngine.ini"));
+        dirs.extend((-1i32).to_le_bytes());
+        pad(&mut dirs);
+        encrypt(&key, &mut dirs);
+        let dir_offset = file.len() as u64;
+        file.extend_from_slice(&dirs);
+        // Indeks: punkt montowania, liczba, ziarno, bez indeksu skrótów,
+        // pełny indeks katalogów, 0 wpisów zakodowanych, 1 wpis niezakodowany.
+        let mut index = fstring("../../../");
+        index.extend(1i32.to_le_bytes());
+        index.extend(0u64.to_le_bytes());
+        index.extend(0u32.to_le_bytes());
+        index.extend(1u32.to_le_bytes());
+        index.extend(dir_offset.to_le_bytes());
+        index.extend((dirs.len() as u64).to_le_bytes());
+        index.extend([0u8; 20]);
+        index.extend(0u32.to_le_bytes());
+        index.extend(1u32.to_le_bytes());
+        index.extend(0u64.to_le_bytes()); // przesunięcie wpisu
+        index.extend((text.len() as u64).to_le_bytes());
+        index.extend((text.len() as u64).to_le_bytes());
+        index.extend(0u32.to_le_bytes()); // bez kompresji
+        index.extend([0u8; 20]);
+        index.push(1); // zaszyfrowany
+        index.extend(0u32.to_le_bytes());
+        pad(&mut index);
+        encrypt(&key, &mut index);
+        let index_offset = file.len() as u64;
+        file.extend_from_slice(&index);
+        // Stopka v11: GUID klucza, indeks zaszyfrowany, magia, wersja, indeks, skrót, metody.
+        file.extend([0u8; 16]);
+        file.push(1);
+        file.extend(MAGIC);
+        file.extend(11u32.to_le_bytes());
+        file.extend(index_offset.to_le_bytes());
+        file.extend((index.len() as u64).to_le_bytes());
+        file.extend([0u8; 20 + 5 * 32]);
+        let path = std::env::temp_dir().join(format!("tc-aes-pak-{}.pak", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+
+        set_keys(vec![[0x11; 32]]);
+        let locked = Pak::open(&path).unwrap();
+        assert!(locked.encrypted_index && locked.files.is_empty());
+        set_keys(vec![[0x11; 32], key]);
+        let pak = Pak::open(&path).unwrap();
+        assert!(!pak.encrypted_index);
+        assert_eq!(pak.files.len(), 1);
+        assert_eq!(pak.files[0].path, "../../../Game/Config/DefaultEngine.ini");
+        assert_eq!(pak.read(&pak.files[0], None).unwrap(), text);
+        assert_eq!(default_api(&path), Some("DirectX 12"));
+        super::super::ue_aes::reload();
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// Budowa spakowanego shadera SM6 (nagłówek UE, DXBC/DXIL, dane dodatkowe):
     /// `TC_UNREAL_PAK=<plik .pak> cargo test unreal_sm6_layout -- --ignored --nocapture`

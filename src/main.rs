@@ -25,6 +25,7 @@
 //!            `--demo` (symulowana karta graficzna).
 
 mod amd_tab;
+mod audio_latency;
 mod auto_tune;
 mod autostart;
 mod bench;
@@ -2134,6 +2135,9 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     }
+    // Krótszy okres silnika dźwięku, jeśli był włączony (TUNE): trzymany,
+    // dopóki program działa, także schowany do zasobnika.
+    audio_latency::start_if_wanted();
     // Wersja przenośna: pliki odłożone przez poprzednią aktualizację.
     if portable::is_portable() {
         portable::cleanup_old();

@@ -70,8 +70,11 @@ pub struct Info {
     pub shaders: Vec<ShaderFile>,
     /// Recorder SCSKiller (d3d12.dll + scskiller.cfg) w folderze gry.
     pub scskiller_recorder: bool,
-    /// Unreal: paczki szyfrowane (shaderów nie da się odczytać).
+    /// Unreal: paczki szyfrowane, a żaden zapisany klucz AES ich nie otwiera
+    /// (shaderów nie da się odczytać).
     pub encrypted: bool,
+    /// Unreal: gra szyfruje paczki AES (z kluczem albo bez).
+    pub aes: bool,
     /// Unreal 5: gra ma pamięć potoków DirectX 12 (`*.upipelinecache`).
     pub ue_pso_cache: bool,
     /// Unreal DX12 bez pamięci potoków: biblioteki SM6 i znana wersja silnika
@@ -149,6 +152,13 @@ pub fn quick_for_exe(exe: &Path, game_dir: Option<&Path>) -> Option<&'static str
     if let Some(found) = game_dir.and_then(quick) {
         return Some(found);
     }
+    root_for_exe(exe).and_then(|dir| quick(&dir))
+}
+
+/// Folder gry pliku `exe`: folder pliku albo do trzech folderów nad nim, w
+/// którym rozpoznany jest silnik (Unreal: `<gra>\Binaries\Win64\gra.exe`).
+/// Foldery zbiorcze sklepów i dysk nie są brane pod uwagę.
+pub fn root_for_exe(exe: &Path) -> Option<PathBuf> {
     exe.ancestors()
         .skip(1)
         .take(4)
@@ -159,7 +169,8 @@ pub fn quick_for_exe(exe: &Path, game_dir: Option<&Path>) -> Option<&'static str
             );
             !shared && dir.parent().is_some()
         })
-        .find_map(quick)
+        .find(|dir| quick(dir).is_some())
+        .map(Path::to_path_buf)
 }
 
 pub fn inspect(dir: &Path) -> Info {
@@ -174,6 +185,7 @@ pub fn inspect(dir: &Path) -> Info {
         shaders: Vec::new(),
         scskiller_recorder: dir.join("scskiller.cfg").is_file(),
         encrypted: false,
+        aes: false,
         ue_pso_cache: false,
         ue_maps: false,
         reader: None,
@@ -331,19 +343,23 @@ pub fn inspect(dir: &Path) -> Info {
         .collect();
     if !paks.is_empty() && dir.join("Engine").is_dir() {
         info.engine = Engine::Unreal;
-        // Szyfrowanie: pierwszy kontener gry (global.utoc jest zwykle jawny).
-        info.encrypted = paks
+        // Szyfrowanie: pierwszy kontener gry (global.utoc jest zwykle jawny)
+        // i indeksy paczek .pak; z zapisanym kluczem AES gra jest czytelna.
+        let toc = paks
             .iter()
             .map(|(p, _, _)| p)
             .find(|p| {
                 let n = name_of(p);
                 n.ends_with(".utoc") && n != "global.utoc"
             })
-            .and_then(|p| super::unreal::Toc::open(p).ok())
-            .is_some_and(|t| t.encrypted())
-            || paks.iter().any(|(p, _, _)| {
-                name_of(p).ends_with(".pak") && super::unreal::pak_index_encrypted(p)
-            });
+            .and_then(|p| super::unreal::Toc::open(p).ok());
+        let locked_paks: Vec<bool> = paks
+            .iter()
+            .filter(|(p, _, _)| name_of(p).ends_with(".pak") && super::unreal::pak_index_encrypted(p))
+            .map(|(p, _, _)| super::unreal::pak_key(p).is_none())
+            .collect();
+        info.aes = toc.as_ref().is_some_and(|t| t.uses_aes()) || !locked_paks.is_empty();
+        info.encrypted = toc.as_ref().is_some_and(|t| t.encrypted()) || locked_paks.iter().any(|l| *l);
         // API: DefaultEngine.ini z największej paczki .pak (IoStore jeszcze nie).
         if !info.encrypted {
             info.ue_pso_cache = super::ue12::has_pso_cache(dir);

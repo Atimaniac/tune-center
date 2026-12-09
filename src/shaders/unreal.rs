@@ -17,7 +17,8 @@
 //! - Oodle nie jest open source: ładujemy `oo2core_*_win64.dll` z folderu gry
 //!   (nie dołączamy go do programu). Gra z Oodle wkompilowanym w exe bez
 //!   tej biblioteki nie jest obsługiwana.
-//! - Paczki szyfrowane (AES) - nieobsługiwane (klucz jest w exe gry).
+//! - Paczki szyfrowane (AES-256): odczyt z kluczem gry (`ue_aes` - zapisany
+//!   albo znaleziony w pliku .exe); bez klucza - nieczytelne.
 
 // Części czytnika używane tylko w testach i diagnostyce.
 #![allow(dead_code)]
@@ -70,6 +71,8 @@ pub struct Toc {
     blocks: Vec<Block>,
     /// Nazwy metod; indeks 0 = brak kompresji, nazwa i → metoda i+1.
     pub methods: Vec<String>,
+    /// Klucz AES zaszyfrowanego kontenera (zapisany klucz, który go otwiera).
+    key: Option<super::ue_aes::Key>,
 }
 
 impl Toc {
@@ -150,7 +153,7 @@ impl Toc {
             })
             .collect();
         let _ = (FLAG_SIGNED, FLAG_INDEXED, FLAG_COMPRESSED);
-        Ok(Self {
+        let mut toc = Self {
             path: path.to_path_buf(),
             version,
             flags,
@@ -160,16 +163,66 @@ impl Toc {
             spans,
             blocks,
             methods,
-        })
+            key: None,
+        };
+        toc.key = toc.find_key();
+        Ok(toc)
+    }
+
+    /// Czy gra szyfruje ten kontener AES (z kluczem albo bez).
+    pub fn uses_aes(&self) -> bool {
+        self.needs_key()
+    }
+
+    /// Czy kontener (albo indeks sąsiedniego `.pak`) jest zaszyfrowany AES.
+    fn needs_key(&self) -> bool {
+        self.flags & FLAG_ENCRYPTED != 0 || pak_index_encrypted(&self.path.with_extension("pak"))
+    }
+
+    /// Zapisany klucz, który otwiera kontener: sprawdzony na pierwszym
+    /// skompresowanym bloku albo na indeksie sąsiedniego `.pak`.
+    fn find_key(&self) -> Option<super::ue_aes::Key> {
+        if !self.needs_key() {
+            return None;
+        }
+        let keys = super::ue_aes::keys();
+        if keys.is_empty() {
+            return None;
+        }
+        if self.flags & FLAG_ENCRYPTED != 0 {
+            let probe = self.block_probe()?;
+            return keys.into_iter().find(|k| probe.opens(k));
+        }
+        pak_key(&self.path.with_extension("pak"))
+    }
+
+    /// Pierwszy skompresowany blok kontenera (surowe bajty, metoda, rozmiar).
+    fn block_probe(&self) -> Option<super::ue_aes::Probe> {
+        let b = *self.blocks.iter().take(4096).find(|b| b.method != 0 && b.compressed > 0)?;
+        let method = self.method_name(b.method)?.to_owned();
+        let part = b.offset / self.partition_size.max(1);
+        let pos = b.offset % self.partition_size.max(1);
+        let mut f = File::open(self.partition(part)).ok()?;
+        let mut raw = vec![0u8; super::ue_aes::align(b.compressed as usize)];
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        (read_up_to(&mut f, &mut raw).ok()? == raw.len()).then_some(())?;
+        Some(super::ue_aes::Probe::TocBlock { raw, len: b.compressed as usize, method, size: b.uncompressed as usize })
+    }
+
+    /// Próbka do sprawdzenia klucza: dla zaszyfrowanego kontenera `path`.
+    pub fn probe(path: &Path) -> Option<super::ue_aes::Probe> {
+        let toc = Self::open(path).ok()?;
+        if toc.flags & FLAG_ENCRYPTED == 0 {
+            return None;
+        }
+        toc.block_probe()
     }
 
     /// Szyfrowanie: flaga kontenera, zaszyfrowany indeks sąsiedniego `.pak`
     /// albo tablice bez sensu (gry szyfrujące TOC bez ustawiania flagi,
     /// np. The Finals - bloki daleko poza rozmiarem plików `.ucas`).
     pub fn encrypted(&self) -> bool {
-        self.flags & FLAG_ENCRYPTED != 0
-            || pak_index_encrypted(&self.path.with_extension("pak"))
-            || self.scrambled()
+        (self.needs_key() && self.key.is_none()) || self.scrambled()
     }
 
     fn scrambled(&self) -> bool {
@@ -215,7 +268,7 @@ impl Toc {
     /// Zawartość porcji (rozpakowana).
     pub fn read(&self, index: usize, oodle: Option<&Oodle>) -> Result<Vec<u8>, String> {
         if self.encrypted() {
-            return Err("kontener szyfrowany (AES) - nieobsługiwany".into());
+            return Err("kontener szyfrowany (AES) - brak klucza gry".into());
         }
         self.read_checked(index, oodle)
     }
@@ -256,6 +309,9 @@ impl Toc {
             if got < b.compressed as usize {
                 return Err("blok ucinany na końcu pliku .ucas".into());
             }
+            if let (Some(key), true) = (&self.key, self.flags & FLAG_ENCRYPTED != 0) {
+                super::ue_aes::decrypt(key, &mut raw)?;
+            }
             let plain = match self.method_name(b.method) {
                 None => raw[..b.uncompressed as usize].to_vec(),
                 Some(m) => decompress(
@@ -291,6 +347,37 @@ pub fn pak_index_encrypted(pak: &Path) -> bool {
     buf.windows(4)
         .rposition(|w| w == [0xE1, 0x12, 0x6F, 0x5A])
         .is_some_and(|i| i > 0 && buf[i - 1] == 1)
+}
+
+/// Pierwsze 16 B zaszyfrowanego indeksu `.pak` (do sprawdzenia klucza);
+/// `None` - indeks jawny albo plik nieczytelny.
+pub fn pak_index_head(pak: &Path) -> Option<Vec<u8>> {
+    let mut f = File::open(pak).ok()?;
+    let len = f.metadata().ok()?.len();
+    let tail = len.min(512);
+    let mut buf = vec![0u8; tail as usize];
+    f.seek(SeekFrom::Start(len - tail)).ok()?;
+    read_up_to(&mut f, &mut buf).ok()?;
+    let m = buf.windows(4).rposition(|w| w == [0xE1, 0x12, 0x6F, 0x5A])?;
+    if m == 0 || buf[m - 1] != 1 {
+        return None;
+    }
+    // Za magią: wersja u32, przesunięcie indeksu u64.
+    let offset = u64::from_le_bytes(buf.get(m + 8..m + 16)?.try_into().ok()?);
+    let mut head = vec![0u8; 16];
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    (read_up_to(&mut f, &mut head).ok()? == 16).then_some(head)
+}
+
+/// Zapisany klucz, który otwiera zaszyfrowany indeks `.pak`.
+pub fn pak_key(pak: &Path) -> Option<super::ue_aes::Key> {
+    let probe = super::ue_aes::Probe::PakIndex(pak_index_head(pak)?);
+    super::ue_aes::keys().into_iter().find(|k| probe.opens(k))
+}
+
+/// Indeks `.pak` zaszyfrowany i żaden zapisany klucz go nie otwiera.
+pub fn pak_locked(pak: &Path) -> bool {
+    pak_index_encrypted(pak) && pak_key(pak).is_none()
 }
 
 fn read_up_to(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {

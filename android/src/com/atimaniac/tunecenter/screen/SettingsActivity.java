@@ -212,7 +212,7 @@ public final class SettingsActivity extends Activity {
         root.addView(row);
 
         CheckBox power = new CheckBox(this);
-        power.setText(T.t("Otwieraj po podłączeniu kabla (Android 9 i starsze)", "Open when the cable is plugged in (Android 9 and older)"));
+        power.setText(T.t("Otwieraj po podłączeniu kabla (Android 7 i starsze)", "Open when the cable is plugged in (Android 7 and older)"));
         power.setChecked(prefs.startOnPower());
         power.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override

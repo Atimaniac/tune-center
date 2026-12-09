@@ -1882,6 +1882,33 @@ fn is_ultimate(g: &power::Guid) -> bool {
 
 // ------------------------------------------------------- odczyt wszystkiego
 
+/// Stan krótszego okresu silnika dźwięku: bieżący okres domyślnego wyjścia
+/// i czy program go trzyma.
+#[cfg(windows)]
+fn audio_state() -> State {
+    use crate::audio_latency::{ms_text, periods, wanted};
+    let p = match periods() {
+        Ok(p) => p,
+        Err(e) => return State::Unknown(e),
+    };
+    if !p.shortens() {
+        return State::Unsupported(format!(
+            "{} ({} ms)",
+            text(
+                "sterownik domyślnego wyjścia dźwięku nie obsługuje okresu krótszego niż domyślny",
+                "the default audio output's driver supports no period shorter than the default",
+            ),
+            ms_text(p.default_ms)
+        ));
+    }
+    let now = format!("{} ms", ms_text(p.current_ms));
+    if wanted() && p.at_min() {
+        State::Optimized(format!("{now} ({} {} ms)", text("domyślnie", "default"), ms_text(p.default_ms)))
+    } else {
+        State::Default(format!("{now} ({} {} ms)", text("możliwe", "possible"), ms_text(p.min_ms)))
+    }
+}
+
 fn text(pl: &'static str, en: &'static str) -> String {
     crate::i18n::tr(pl, en).to_owned()
 }
@@ -2241,6 +2268,24 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             "With little RAM it may increase paging file use.",
         )),
     });
+    items.push(Item {
+        key: "audio_latency".into(),
+        name: text(
+            "Krótsze opóźnienie dźwięku (silnik audio co ~3 ms zamiast 10 ms)",
+            "Lower audio latency (audio engine every ~3 ms instead of 10 ms)",
+        ),
+        desc: crate::i18n::tr(
+            "Windows przetwarza dźwięk wszystkich programów paczkami co 10 ms. Wiele sterowników (wbudowane karty Realtek, Microsoft HD Audio) pozwala na krótszy okres, ale Windows włącza go tylko na prośbę programu. Tune Center trzyma na domyślnym wyjściu dźwięku cichy strumień z najkrótszym okresem - wtedy cały silnik dźwięku pracuje w tym tempie. Efekt mierzalny: okres silnika spada z 10 ms do 2,67 ms (ok. 3 ms), więc dźwięk z gry (strzały, kroki, głos) trafia do słuchawek ok. 7 ms szybciej. Działa od razu, dopóki program działa (także w zasobniku); po wyłączeniu wraca 10 ms. Karty USB zwykle zyskują mniej, dźwięk przez HDMI nic.",
+            "Windows processes the audio of all programs in batches every 10 ms. Many drivers (onboard Realtek, Microsoft HD Audio) allow a shorter period, but Windows uses it only when a program asks. Tune Center keeps a silent stream with the shortest period on the default audio output - then the whole audio engine runs at that pace. Measurable effect: the engine period drops from 10 ms to 2.67 ms (about 3 ms), so game sound (shots, footsteps, voice) reaches your headphones about 7 ms sooner. Takes effect immediately, while the program runs (also in the tray); turning it off brings back 10 ms. USB audio usually gains less, HDMI audio nothing.",
+        ),
+        group: Group::Test,
+        restart: false,
+        state: audio_state(),
+        warning: Some(text(
+            "Krótszy okres to trochę więcej pracy procesora dla dźwięku. Przy trzaskach albo przerwach w dźwięku wyłącz tę opcję.",
+            "A shorter period means a little more CPU work for audio. If you hear crackling or dropouts, turn this option off.",
+        )),
+    });
     let t = reg_item("mouse_background");
     items.push(Item {
         key: t.key.into(),
@@ -2398,6 +2443,17 @@ pub(crate) fn set(key: &str, on: bool) -> Result<(), String> {
         "mouse_accel" => return mouse_set(on),
         "memory_compression" => return memory_compression_set(on),
         "sysmain" => return sysmain_set(on),
+        "audio_latency" => {
+            // Oryginał to "wyłączone" - "Przywróć ustawienia Windows" też to cofa.
+            if on {
+                remember(key, serde_json::json!(false));
+            }
+            crate::audio_latency::set(on)?;
+            if !on {
+                forget(key);
+            }
+            return Ok(());
+        }
         _ => {}
     }
     if let Some(t) = REG_TWEAKS.iter().find(|t| t.key == key) {

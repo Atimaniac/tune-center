@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.atimaniac.tunecenter.screen"
-    android:versionCode="2"
-    android:versionName="1.1.0">
+    android:versionCode="3"
+    android:versionName="1.2.0">
 
-    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="23" />
+    <!-- minSdk 21: działa od Androida 5.0 (także 7). targetSdk 34: Android 14 nie ostrzega
+         o aplikacji dla starej wersji systemu. -->
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
 
     <!-- Połączenie z Tune Center: Wi-Fi albo 127.0.0.1 przez adb reverse. -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -14,13 +16,15 @@
     <application
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
-        android:allowBackup="true">
+        android:allowBackup="true"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:launchMode="singleTask">
+            android:launchMode="singleTask"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -32,8 +36,8 @@
             android:theme="@android:style/Theme.Material"
             android:label="@string/app_name" />
 
-        <!-- Opcjonalny start po podłączeniu kabla (Android 9 i starsze). -->
-        <receiver android:name=".PowerReceiver">
+        <!-- Opcjonalny start po podłączeniu kabla (Android 7 i starsze: od Androida 8 system nie wysyła tego zdarzenia aplikacjom docelowym API 26+). -->
+        <receiver android:name=".PowerReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
             </intent-filter>

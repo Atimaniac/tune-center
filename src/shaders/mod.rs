@@ -41,6 +41,7 @@ pub mod tank;
 pub mod zouna;
 pub mod dawn;
 pub mod ue_maps;
+pub mod ue_aes;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -52,9 +53,12 @@ use crate::theme::{self, accent, muted, warn};
 use engine::{Engine, Info, ShaderKind};
 use games::Game;
 
+#[derive(Clone)]
 pub struct Entry {
     pub game: Game,
     pub info: Info,
+    /// API wykryte w plikach gry (`info.api` może być wybrane ręcznie).
+    pub detected_api: Option<String>,
 }
 
 #[derive(Default)]
@@ -91,6 +95,33 @@ pub struct ShaderTab {
     stores: std::collections::HashMap<String, (std::time::Instant, store::Info)>,
     /// Przywracanie shaderów z folderu gry, po grze.
     restores: Restores,
+    /// Zmiana nazwy gry dodanej ręcznie: gra i wpisywana nazwa.
+    rename: Option<(String, String)>,
+    /// Wpisywany klucz AES: gra i tekst.
+    aes_edit: Option<(String, String)>,
+    /// Szukanie klucza AES i komunikaty, po grze.
+    aes: Arc<Mutex<std::collections::HashMap<String, KeySearch>>>,
+}
+
+/// Klucz AES gry: szukanie w tle, wynik do zapisania i komunikat.
+#[derive(Default)]
+struct KeySearch {
+    running: bool,
+    found: Option<ue_aes::Key>,
+    /// Komunikat i czy to błąd.
+    note: Option<(String, bool)>,
+}
+
+/// Zmiana listy gier z okna szczegółów, wykonywana po narysowaniu listy.
+enum Change {
+    /// API gry wybrane ręcznie (`None` - wykryte).
+    Api(String, Option<String>),
+    Rename(String, String),
+    Remove(String),
+    /// Klucze AES wpisane dla gry (identyfikator, folder, tekst; pusty - usuń).
+    Aes(String, PathBuf, String),
+    /// Szukanie klucza AES w pliku .exe gry.
+    FindKey(String, PathBuf),
 }
 
 /// Przywracanie plików z folderu shaderów gry do pamięci podręcznej.
@@ -402,6 +433,9 @@ impl ShaderTab {
             driver: None,
             stores: Default::default(),
             restores: Arc::default(),
+            rename: None,
+            aes_edit: None,
+            aes: Arc::default(),
         }
     }
 
@@ -579,10 +613,7 @@ impl ShaderTab {
                         .iter()
                         .flatten()
                         .find(|e| e.game.id == id)
-                        .map(|e| Entry {
-                            game: e.game.clone(),
-                            info: e.info.clone(),
-                        })
+                        .cloned()
                 };
                 let Some(e) = entry else { continue };
                 let choice = self.apis.get(&id).copied().unwrap_or_default();
@@ -619,11 +650,16 @@ impl ShaderTab {
         }
         let shared = self.scan.clone();
         std::thread::spawn(move || {
+            let chosen = state::load().game_api;
             let entries: Vec<Entry> = games::find_all()
                 .into_iter()
                 .map(|game| {
-                    let info = engine::inspect(&game.dir);
-                    Entry { game, info }
+                    let mut info = engine::inspect(&game.dir);
+                    let detected_api = info.api.clone();
+                    if let Some(api) = chosen.get(&game.id) {
+                        info.api = Some(api.clone());
+                    }
+                    Entry { game, info, detected_api }
                 })
                 .collect();
             let dirs: Vec<PathBuf> = cache_dirs().into_iter().filter(|d| d.is_dir()).collect();
@@ -637,12 +673,158 @@ impl ShaderTab {
         });
     }
 
+    /// „Dodaj grę”: wybór pliku .exe, zapis gry i ponowne skanowanie.
+    fn add_game(&mut self, ctx: &egui::Context) {
+        let Some(exe) = crate::file_dialog::FileDialog::new()
+            .set_title(tr("Wybierz plik .exe gry", "Choose the game's .exe file"))
+            .add_filter(tr("Program", "Program"), &["exe"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(added) = games::added_from_exe(&exe) else { return };
+        let id = games::added_id(&added.dir);
+        if !self.saved.added.iter().any(|a| games::same_path(&a.dir, &added.dir)) {
+            self.saved.added.push(added);
+            state::save(&self.saved);
+        }
+        self.selected = Some(id);
+        let ctx = ctx.clone();
+        self.rescan(move || ctx.request_repaint());
+    }
+
+    /// Zmiana z okna szczegółów: API gry, nazwa albo usunięcie gry dodanej ręcznie.
+    fn apply(&mut self, change: Change, ctx: &egui::Context) {
+        let mut scan = self.scan.lock().unwrap();
+        let entries = scan.entries.get_or_insert_with(Vec::new);
+        match change {
+            Change::Api(id, api) => {
+                match &api {
+                    Some(a) => self.saved.game_api.insert(id.clone(), a.clone()),
+                    None => self.saved.game_api.remove(&id),
+                };
+                if let Some(e) = entries.iter_mut().find(|e| e.game.id == id) {
+                    e.info.api = api.or_else(|| e.detected_api.clone());
+                }
+            }
+            Change::Rename(id, name) => {
+                if let Some(a) = self.saved.added.iter_mut().find(|a| games::added_id(&a.dir) == id) {
+                    a.name = name.clone();
+                }
+                if let Some(e) = entries.iter_mut().find(|e| e.game.id == id) {
+                    e.game.name = name;
+                }
+            }
+            Change::Remove(id) => {
+                self.saved.added.retain(|a| games::added_id(&a.dir) != id);
+                self.saved.game_api.remove(&id);
+                entries.retain(|e| e.game.id != id);
+                self.selected = None;
+                self.rename = None;
+            }
+            Change::Aes(id, dir, text) => {
+                drop(scan);
+                self.set_key(&id, &dir, &text, ctx);
+                return;
+            }
+            Change::FindKey(id, dir) => {
+                drop(scan);
+                self.find_key(id, dir);
+                return;
+            }
+        }
+        drop(scan);
+        state::save(&self.saved);
+    }
+
+    /// Zapisuje klucze AES gry (pusty tekst - usuwa), jeśli otwierają jej
+    /// paczki, i skanuje gry od nowa.
+    fn set_key(&mut self, id: &str, dir: &std::path::Path, text: &str, ctx: &egui::Context) {
+        let note = |ok: bool, msg: String| {
+            if let Ok(mut m) = self.aes.lock() {
+                m.entry(id.to_owned()).or_default().note = Some((msg, !ok));
+            }
+        };
+        if text.trim().is_empty() {
+            self.saved.aes.remove(id);
+            note(true, tr("Klucz usunięty.", "Key removed.").to_owned());
+        } else {
+            let keys = ue_aes::parse_keys(text);
+            if keys.is_empty() {
+                note(false, tr("To nie jest klucz AES-256 (64 cyfry szesnastkowe).", "This is not an AES-256 key (64 hex digits).").to_owned());
+                return;
+            }
+            let good: Vec<ue_aes::Key> = keys.into_iter().filter(|k| ue_aes::opens_game(dir, k)).collect();
+            if good.is_empty() {
+                note(false, tr("Klucz nie otwiera paczek tej gry - nie został zapisany.", "The key does not open this game's packages - it was not saved.").to_owned());
+                return;
+            }
+            self.saved.aes.insert(id.to_owned(), good.iter().map(ue_aes::hex).collect::<Vec<_>>().join("\n"));
+            note(true, tr("Klucz otwiera paczki gry - zapisany.", "The key opens the game's packages - saved.").to_owned());
+        }
+        self.aes_edit = None;
+        state::save(&self.saved);
+        ue_aes::reload();
+        let ctx = ctx.clone();
+        self.rescan(move || ctx.request_repaint());
+    }
+
+    /// Szuka klucza AES w pliku .exe gry w tle; znaleziony klucz zapisuje
+    /// `take_found_keys`.
+    fn find_key(&mut self, id: String, dir: PathBuf) {
+        let shared = self.aes.clone();
+        if let Ok(mut m) = shared.lock() {
+            let s = m.entry(id.clone()).or_default();
+            if s.running {
+                return;
+            }
+            s.running = true;
+            s.note = Some((tr("Szukanie klucza w pliku .exe gry...", "Searching the game's .exe for the key...").to_owned(), false));
+        }
+        crate::spawn("aes-key-scan", move || {
+            let (found, note) = match ue_aes::game_exe(&dir) {
+                None => (None, (tr("Nie znaleziono pliku .exe gry (Binaries\\Win64).", "The game's .exe was not found (Binaries\\Win64).").to_owned(), true)),
+                Some(exe) => {
+                    let r = ue_aes::scan(&exe, &|k| ue_aes::opens_game(&dir, k));
+                    let error = r.key.is_none();
+                    (r.key, (r.how, error))
+                }
+            };
+            if let Ok(mut m) = shared.lock() {
+                let s = m.entry(id).or_default();
+                s.running = false;
+                s.found = found;
+                s.note = Some(note);
+            }
+        });
+    }
+
+    /// Zapisuje klucze znalezione w tle (wołane przy rysowaniu listy).
+    fn take_found_keys(&mut self, ctx: &egui::Context) {
+        let found: Vec<(String, ue_aes::Key)> = match self.aes.lock() {
+            Ok(mut m) => m.iter_mut().filter_map(|(id, s)| s.found.take().map(|k| (id.clone(), k))).collect(),
+            Err(_) => return,
+        };
+        if found.is_empty() {
+            return;
+        }
+        for (id, key) in found {
+            self.saved.aes.insert(id, ue_aes::hex(&key));
+        }
+        self.aes_edit = None;
+        state::save(&self.saved);
+        ue_aes::reload();
+        let ctx = ctx.clone();
+        self.rescan(move || ctx.request_repaint());
+    }
+
     /// Rozmiar folderu pamięci podręcznej sterownika (po skanowaniu).
     pub fn cache_bytes(&self) -> Option<u64> {
         self.scan.lock().unwrap().cache_bytes
     }
 
     pub fn games_ui(&mut self, ui: &mut egui::Ui) {
+        self.take_found_keys(ui.ctx());
         let started = {
             let s = self.scan.lock().unwrap();
             s.entries.is_some() || s.running
@@ -674,6 +856,16 @@ impl ShaderTab {
                 let ctx = ui.ctx().clone();
                 self.rescan(move || ctx.request_repaint());
             }
+            if ui
+                .add_enabled(!running, egui::Button::new(tr("Dodaj grę", "Add game")))
+                .on_hover_text(tr(
+                    "Wskaż plik .exe gry spoza sklepów. Silnik i API są wykrywane z folderu gry tak jak dla gier ze sklepów.",
+                    "Pick the .exe file of a game from outside the stores. The engine and API are detected from the game folder like for store games.",
+                ))
+                .clicked()
+            {
+                self.add_game(ui.ctx());
+            }
             if running {
                 ui.spinner();
                 ui.label(RichText::new(tr("Szukanie gier...", "Scanning games...")).color(muted()));
@@ -681,8 +873,8 @@ impl ShaderTab {
         });
         ui.label(
             RichText::new(tr(
-                "Steam, Epic Games, GOG, Ubisoft Connect, EA app, Xbox, Battle.net i Riot Games. Gry są tylko czytane - nic w nich nie jest zmieniane.",
-                "Steam, Epic Games, GOG, Ubisoft Connect, EA app, Xbox, Battle.net and Riot Games. Games are only read - nothing in them is changed.",
+                "Steam, Epic Games, GOG, Ubisoft Connect, EA app, Xbox, Battle.net i Riot Games. Inne gry dodasz przyciskiem „Dodaj grę” (plik .exe gry). Gry są tylko czytane - nic w nich nie jest zmieniane.",
+                "Steam, Epic Games, GOG, Ubisoft Connect, EA app, Xbox, Battle.net and Riot Games. Other games can be added with \"Add game\" (the game's .exe file). Games are only read - nothing in them is changed.",
             ))
             .small()
             .color(muted()),
@@ -701,6 +893,7 @@ impl ShaderTab {
                 .collect()
         };
         let mut request: Option<Api> = None;
+        let mut change: Option<Change> = None;
         let scan = self.scan.lock().unwrap();
         let Some(entries) = &scan.entries else {
             return;
@@ -742,7 +935,12 @@ impl ShaderTab {
                         None => e.info.engine.name().to_owned(),
                     };
                     ui.label(engine);
-                    ui.label(e.info.api.clone().unwrap_or_else(|| "?".into()));
+                    let api = e.info.api.clone().unwrap_or_else(|| "?".into());
+                    if e.info.api != e.detected_api {
+                        ui.label(format!("{api} *")).on_hover_text(tr("API wybrane ręcznie", "API chosen by hand"));
+                    } else {
+                        ui.label(api);
+                    }
                     ui.label(if e.info.shaders.is_empty() {
                         "-".to_owned()
                     } else if e.info.engine == Engine::Unknown {
@@ -842,6 +1040,96 @@ impl ShaderTab {
                 ui.label(RichText::new(&e.game.name).strong());
                 ui.label(RichText::new(e.game.dir.display().to_string()).small().color(muted()));
                 ui.label(RichText::new(&e.game.id).small().color(muted()));
+                // API gry: wykryte albo wybrane ręcznie (dla „?” i pomyłek wykrywania).
+                ui.horizontal(|ui| {
+                    ui.label(tr("API gry:", "Game API:"));
+                    let detected = e.detected_api.clone();
+                    let auto = crate::trf!(
+                        "wykryte ({})",
+                        "detected ({})",
+                        detected.clone().unwrap_or_else(|| tr("nieznane", "unknown").to_owned())
+                    );
+                    let chosen = (e.info.api != detected).then(|| e.info.api.clone()).flatten();
+                    egui::ComboBox::from_id_salt(("game_api", &e.game.id))
+                        .selected_text(chosen.clone().unwrap_or_else(|| auto.clone()))
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(chosen.is_none(), &auto).clicked() {
+                                change = Some(Change::Api(e.game.id.clone(), None));
+                            }
+                            for api in ["DirectX 11", "DirectX 12", "Vulkan"] {
+                                if ui.selectable_label(chosen.as_deref() == Some(api), api).clicked() {
+                                    change = Some(Change::Api(e.game.id.clone(), Some(api.to_owned())));
+                                }
+                            }
+                        });
+                });
+                // Unreal z paczkami zaszyfrowanymi AES: klucz z pliku .exe albo wpisany.
+                if e.info.aes {
+                    let saved_key = self.saved.aes.get(&e.game.id).cloned();
+                    ui.label(if e.info.encrypted {
+                        RichText::new(tr(
+                            "Paczki gry są zaszyfrowane AES. Z kluczem gry Tune Center odczyta jej shadery: poszukaj go w pliku .exe gry albo wpisz (64 cyfry szesnastkowe, np. z listy kluczy gry).",
+                            "The game's packages are AES-encrypted. With the game's key Tune Center reads its shaders: search the game's .exe for it or enter it (64 hex digits, e.g. from a list of game keys).",
+                        ))
+                        .color(warn())
+                    } else {
+                        RichText::new(tr("Paczki gry odszyfrowane zapisanym kluczem AES.", "The game's packages are decrypted with the saved AES key."))
+                            .color(theme::ok())
+                    });
+                    let search = self.aes.lock().ok().map(|m| m.get(&e.game.id).map(|s| (s.running, s.note.clone()))).flatten();
+                    let running = search.as_ref().is_some_and(|(r, _)| *r);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Klucz AES:", "AES key:"));
+                        let text = match &mut self.aes_edit {
+                            Some((id, text)) if *id == e.game.id => text,
+                            _ => &mut self.aes_edit.insert((e.game.id.clone(), saved_key.clone().unwrap_or_default())).1,
+                        };
+                        ui.add(egui::TextEdit::singleline(text).hint_text("0x...").desired_width(420.0).font(egui::TextStyle::Monospace));
+                        let typed = text.trim().to_owned();
+                        if ui
+                            .add_enabled(!typed.is_empty() && Some(&typed) != saved_key.as_ref(), egui::Button::new(tr("Zapisz klucz", "Save key")))
+                            .clicked()
+                        {
+                            change = Some(Change::Aes(e.game.id.clone(), e.game.dir.clone(), typed));
+                        }
+                        if ui
+                            .add_enabled(!running, egui::Button::new(tr("Znajdź klucz w pliku gry", "Find the key in the game file")))
+                            .on_hover_text(tr(
+                                "Szuka klucza w kodzie pliku .exe gry (bez uruchamiania gry), jak SCSKiller i AESDumpster. Każdy kandydat jest sprawdzany na paczkach gry. Nie działa dla plików chronionych (np. Denuvo, VMProtect).",
+                                "Searches the game's .exe code for the key (without starting the game), like SCSKiller and AESDumpster. Every candidate is checked on the game's packages. Does not work for protected files (e.g. Denuvo, VMProtect).",
+                            ))
+                            .clicked()
+                        {
+                            change = Some(Change::FindKey(e.game.id.clone(), e.game.dir.clone()));
+                        }
+                        if saved_key.is_some() && ui.button(tr("Usuń klucz", "Remove key")).clicked() {
+                            change = Some(Change::Aes(e.game.id.clone(), e.game.dir.clone(), String::new()));
+                        }
+                        if running {
+                            ui.spinner();
+                        }
+                    });
+                    if let Some((_, Some((note, error)))) = &search {
+                        ui.label(RichText::new(note).small().color(if *error { warn() } else { muted() }));
+                    }
+                }
+                if e.game.store == games::Store::Added {
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Nazwa:", "Name:"));
+                        let text = match &mut self.rename {
+                            Some((id, text)) if *id == e.game.id => text,
+                            _ => &mut self.rename.insert((e.game.id.clone(), e.game.name.clone())).1,
+                        };
+                        ui.add(egui::TextEdit::singleline(text).desired_width(220.0));
+                        let new = text.trim().to_owned();
+                        if ui.add_enabled(!new.is_empty() && new != e.game.name, egui::Button::new(tr("Zmień nazwę", "Rename"))).clicked() {
+                            change = Some(Change::Rename(e.game.id.clone(), new));
+                        }
+                        if ui.button(tr("Usuń z listy", "Remove from list")).clicked() {
+                            change = Some(Change::Remove(e.game.id.clone()));
+                        }
+                    });
+                }
                 if !e.info.anti_cheat.is_empty() {
                     ui.label(
                         RichText::new(crate::trf!(
@@ -951,15 +1239,12 @@ impl ShaderTab {
                 .selected
                 .as_deref()
                 .and_then(|id| entries.iter().find(|e| e.game.id == id))?;
-            Some((
-                Entry {
-                    game: e.game.clone(),
-                    info: e.info.clone(),
-                },
-                api,
-            ))
+            Some((e.clone(), api))
         });
         drop(scan);
+        if let Some(c) = change {
+            self.apply(c, ui.ctx());
+        }
         if let Some((e, api)) = start {
             let ctx = ui.ctx().clone();
             self.queue.retain(|id| *id != e.game.id);
