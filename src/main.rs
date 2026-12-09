@@ -1963,6 +1963,54 @@ impl eframe::App for App {
                                         ui.label(RichText::new(crate::i18n::tr("aktywne", "active")).size(12.5).color(theme::ok()));
                                     }
                                 });
+                                // Priorytet karty programów w tle (zmierzone, ważna pozycja).
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let star = egui::Color32::from_rgb(0xF2, 0xB8, 0x2E);
+                                    history::star(ui, star).on_hover_text(crate::i18n::tr("Ważna i przetestowana opcja", "Important and tested option"));
+                                    let label = crate::i18n::tr(
+                                        "W trakcie gry: najniższy priorytet karty graficznej dla programów w tle",
+                                        "While a game runs: lowest graphics card priority for background programs",
+                                    );
+                                    if ui.checkbox(&mut c.game_gpu_bg_idle, label).changed() {
+                                        c.save();
+                                        plan.set(plan_settings(c, false));
+                                    }
+                                    history::badge(ui, crate::i18n::tr("PRZETESTOWANE", "TESTED"), star);
+                                    #[cfg(windows)]
+                                    let hags = power_plan::gpu_bg::hags();
+                                    #[cfg(not(windows))]
+                                    let hags: Option<bool> = None;
+                                    if c.game_gpu_bg_idle {
+                                        let (text, color) = match (plan.gpu_bg(), hags) {
+                                            (_, Some(false)) => (
+                                                crate::i18n::tr(
+                                                    "nie działa: włącz „Sprzętowo przyspieszone planowanie GPU” (Ustawienia > System > Ekran > Grafika)",
+                                                    "not working: turn on \"Hardware-accelerated GPU scheduling\" (Settings > System > Display > Graphics)",
+                                                )
+                                                .to_owned(),
+                                                theme::warn(),
+                                            ),
+                                            (Some(n), _) => (crate::trf!("aktywne: {n} programów w tle", "active: {n} background programs"), theme::ok()),
+                                            (None, _) => (crate::i18n::tr("czeka na grę", "waiting for a game").to_owned(), muted()),
+                                        };
+                                        ui.label(RichText::new(text).size(12.5).color(color));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_space(22.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::i18n::tr(
+                                                "Gra dostaje kartę graficzną przed programami w tle (przeglądarka z wideo, animowana tapeta, komunikator). Zmierzone na i7-13850HX z RTX 5070, gdy program w tle mocno obciąża kartę: gra w pełnym ekranie +44 % FPS, 1 % low +50 %, opóźnienie -45 %, zacięcia -39 %; gra ograniczona przez procesor +34 % FPS i 1 % low, płynność lepsza o 38 % (opóźnienie +23 %, bo karta wyświetla więcej klatek). Gdy nic w tle nie używa karty, wynik się nie zmienia. Wymaga sprzętowo przyspieszonego planowania GPU (HAGS). Gra, nagrywanie (OBS, NVIDIA, pasek gry), Steam i procesy systemowe nie są ruszane; priorytety wracają po zamknięciu gry.",
+                                                "The game gets the graphics card ahead of background programs (a browser playing video, an animated wallpaper, a messenger). Measured on an i7-13850HX with an RTX 5070 while a background program loads the card heavily: a full-screen game +44 % FPS, 1 % low +50 %, latency -45 %, hitches -39 %; a CPU-bound game +34 % FPS and 1 % low, smoothness 38 % better (latency +23 %, because the card shows more frames). When nothing in the background uses the card, the result does not change. Needs hardware-accelerated GPU scheduling (HAGS). The game, recording (OBS, NVIDIA, Game Bar), Steam and system processes are not touched; priorities return when the game closes.",
+                                            ))
+                                            .size(12.0)
+                                            .color(muted()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                                 ui.add_space(4.0);
                                 // Błędy sprzętowe z dziennika Windows.
                                 whea.ui(ui);
@@ -2187,6 +2235,7 @@ fn plan_settings(c: &config::Config, demo: bool) -> power_plan::Settings {
         p_cores: c.game_p_cores && !demo,
         no_eco: c.game_no_eco && !demo,
         e_prefetch: c.game_e_prefetch && !demo,
+        gpu_bg_idle: c.game_gpu_bg_idle && !demo,
         slow_sensors: c.sensors_slow_in_game && !demo,
     }
 }

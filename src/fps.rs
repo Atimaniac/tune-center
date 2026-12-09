@@ -436,6 +436,11 @@ impl Context {
         (self.dpcs.len() as u32, self.dpcs.iter().map(|d| d.1).fold(0.0, f32::max))
     }
 
+    /// Łączny czas DPC/ISR od 0,25 ms (ms).
+    pub fn dpc_total_ms(&self) -> f32 {
+        self.dpcs.iter().map(|d| d.1).sum()
+    }
+
     pub fn pso(&mut self, at: i64, pid: u32, tid: u32, start: bool, ms_per_tick: f64) {
         if let Some(ms) = span(&mut self.pso_open, (pid, tid), at, start, ms_per_tick) {
             if self.psos.len() < 1_000_000 {

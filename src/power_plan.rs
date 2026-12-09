@@ -127,6 +127,8 @@ pub struct Settings {
     pub no_eco: bool,
     /// W trakcie gry wyłączać prefetchery L2 rdzeni E (Intel, MSR 0x1A4).
     pub e_prefetch: bool,
+    /// W trakcie gry najniższy priorytet karty dla programów w tle.
+    pub gpu_bg_idle: bool,
 }
 
 #[derive(Default)]
@@ -147,6 +149,9 @@ struct Shared {
     /// Prefetchery rdzeni E wyłączone przez program (Drop przywraca) i błąd.
     prefetch: Option<crate::cpu::eprefetch::Applied>,
     prefetch_error: Option<String>,
+    /// Programy w tle z obniżonym priorytetem karty (Drop przywraca).
+    #[cfg(windows)]
+    gpu_bg: Option<gpu_bg::Demoted>,
     quit: bool,
 }
 
@@ -296,6 +301,182 @@ pub mod eco {
     }
 }
 
+/// Najniższy priorytet karty graficznej dla programów w tle na czas gry
+/// (harmonogram karty Windows, D3DKMTSetProcessSchedulingPriorityClass).
+/// Gra dostaje kartę przed nimi, gdy coś w tle mocno ją obciąża (wideo,
+/// animowana tapeta, przeglądarka). Działa przy włączonym sprzętowym
+/// planowaniu karty (HAGS). Priorytety wracają po zamknięciu gry (Drop).
+#[cfg(windows)]
+pub mod gpu_bg {
+    use std::collections::HashMap;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(process: isize, class: i32) -> i32;
+        fn D3DKMTGetProcessSchedulingPriorityClass(process: isize, class: *mut i32) -> i32;
+    }
+
+    const ACCESS: u32 = 0x0200 | 0x0400 | 0x1000;
+    /// D3DKMT_SCHEDULINGPRIORITYCLASS: 0 = IDLE, 2 = NORMAL.
+    const IDLE: i32 = 0;
+    const NORMAL: i32 = 2;
+
+    /// Procesy, których nie ruszamy: system, powłoka, nagrywanie i nakładki
+    /// (z niższym priorytetem gubiłyby klatki nagrania).
+    const KEEP: &[&str] = &[
+        "csrss.exe", "dwm.exe", "winlogon.exe", "fontdrvhost.exe", "audiodg.exe", "ctfmon.exe", "sihost.exe", "explorer.exe",
+        "svchost.exe", "smss.exe", "lsass.exe", "services.exe", "wininit.exe", "conhost.exe", "textinputhost.exe",
+        "startmenuexperiencehost.exe", "shellexperiencehost.exe", "searchhost.exe", "taskmgr.exe", "applicationframehost.exe",
+        "obs64.exe", "obs32.exe", "streamlabs obs.exe", "nvidia overlay.exe", "nvcontainer.exe", "nvidia app.exe",
+        "nvsphelper64.exe", "gamebar.exe", "gamebarftserver.exe", "xboxgamebarwidgets.exe", "broadcastdvrserver.exe",
+        "medal.exe", "rtss.exe", "msiafterburner.exe", "amdrsserv.exe", "radeonsoftware.exe", "steam.exe", "steamwebhelper.exe",
+    ];
+
+    fn session(pid: u32) -> Option<u32> {
+        let mut s = 0;
+        // SAFETY: wskaźnik na zmienną lokalną.
+        (unsafe { ProcessIdToSessionId(pid, &mut s) } != 0).then_some(s)
+    }
+
+    fn open(pid: u32) -> Option<isize> {
+        // SAFETY: zwykłe otwarcie; zamyka wywołujący.
+        let h = unsafe { OpenProcess(ACCESS, 0, pid) };
+        (h != 0).then_some(h)
+    }
+
+    /// Czy proces z tej ścieżki to program w tle do obniżenia.
+    pub fn eligible(path: &str) -> bool {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+        !name.is_empty() && !KEEP.contains(&name.as_str()) && !path.to_ascii_lowercase().contains(r"\windows\system32\")
+    }
+
+    /// Procesy z obniżonym priorytetem karty i ich poprzednia klasa.
+    #[derive(Default)]
+    pub struct Demoted {
+        saved: HashMap<u32, i32>,
+    }
+
+    impl Demoted {
+        /// Obniża priorytet nowym programom w tle (ta sama sesja, poza grą
+        /// i Tune Center); już obniżone pomija. Zwraca liczbę obniżonych.
+        pub fn update(&mut self, game: &[u32]) -> usize {
+            // SAFETY: bez argumentów.
+            let me = unsafe { GetCurrentProcessId() };
+            let mine = session(me);
+            let procs = crate::game_watch::process_list();
+            let alive: std::collections::HashSet<u32> = procs.iter().map(|p| p.0).collect();
+            self.saved.retain(|pid, _| alive.contains(pid));
+            for (pid, path) in procs {
+                if pid <= 4 || pid == me || game.contains(&pid) || self.saved.contains_key(&pid) || !eligible(&path) || session(pid) != mine {
+                    continue;
+                }
+                let Some(h) = open(pid) else { continue };
+                let mut class = NORMAL;
+                // SAFETY: uchwyt ważny do CloseHandle.
+                unsafe {
+                    if D3DKMTGetProcessSchedulingPriorityClass(h, &mut class) >= 0 && class > IDLE && D3DKMTSetProcessSchedulingPriorityClass(h, IDLE) >= 0 {
+                        self.saved.insert(pid, class);
+                    }
+                    CloseHandle(h);
+                }
+            }
+            self.saved.len()
+        }
+
+        pub fn count(&self) -> usize {
+            self.saved.len()
+        }
+    }
+
+    impl Drop for Demoted {
+        fn drop(&mut self) {
+            for (pid, class) in self.saved.drain() {
+                if let Some(h) = open(pid) {
+                    // SAFETY: jak wyżej.
+                    unsafe {
+                        D3DKMTSetProcessSchedulingPriorityClass(h, class);
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sprzętowe planowanie karty (HAGS) włączone; `None` - brak odczytu.
+    pub fn hags() -> Option<bool> {
+        use windows::core::w;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+        let mut v = 0u32;
+        let mut size = 4u32;
+        // SAFETY: bufor na DWORD z podanym rozmiarem.
+        let r = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"), w!("HwSchMode"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut size))
+        };
+        r.is_ok().then_some(v == 2)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn eligible_names() {
+            assert!(eligible(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"));
+            assert!(!eligible(r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"));
+            assert!(!eligible(r"C:\Windows\System32\RuntimeBroker.exe"));
+            assert!(!eligible(r"C:\Windows\explorer.exe"));
+        }
+
+        /// Proces pomocniczy dla `gpu_bg_live`.
+        #[test]
+        #[ignore]
+        fn sleeper() {
+            if std::env::var("TC_SLEEPER").is_ok() {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+            }
+        }
+
+        /// Obniżenie i powrót na procesie pomocniczym:
+        /// `cargo test gpu_bg_live -- --ignored --nocapture`.
+        #[test]
+        #[ignore]
+        fn gpu_bg_live() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["power_plan::gpu_bg::tests::sleeper", "--exact", "--ignored"])
+                .env("TC_SLEEPER", "1")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let pid = child.id();
+            let class = |pid| {
+                let h = open(pid).unwrap();
+                let mut c = -1;
+                unsafe {
+                    D3DKMTGetProcessSchedulingPriorityClass(h, &mut c);
+                    CloseHandle(h);
+                }
+                c
+            };
+            assert_eq!(class(pid), NORMAL);
+            let mut d = Demoted::default();
+            let n = d.update(&[]);
+            eprintln!("obniżone: {n}, hags {:?}", hags());
+            assert_eq!(class(pid), IDLE);
+            drop(d);
+            assert_eq!(class(pid), NORMAL);
+            let _ = child.kill();
+        }
+    }
+}
+
 #[cfg(windows)]
 mod cores {
     #[link(name = "kernel32")]
@@ -355,7 +536,7 @@ impl PowerPlan {
                     crate::bridge::SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch {
+                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch || settings.gpu_bg_idle {
                     // Lista gier odświeżana co 5 minut (nowo zainstalowane gry).
                     if listed.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
                         listed = Some(Instant::now());
@@ -441,6 +622,25 @@ impl PowerPlan {
                     }
                     Err(_) => false,
                 };
+                // Priorytet karty programów w tle: obniżany w trakcie gry (nowe
+                // procesy co ok. 10 s), przywracany po jej zamknięciu.
+                #[cfg(windows)]
+                let gpu_bg_changed = match s.lock() {
+                    Ok(mut g) => {
+                        let before = g.gpu_bg.as_ref().map(gpu_bg::Demoted::count);
+                        if settings.gpu_bg_idle && now.is_some() {
+                            if g.gpu_bg.is_none() || tick % 5 == 0 {
+                                g.gpu_bg.get_or_insert_with(Default::default).update(&game_pids);
+                            }
+                        } else {
+                            g.gpu_bg = None;
+                        }
+                        before != g.gpu_bg.as_ref().map(gpu_bg::Demoted::count)
+                    }
+                    Err(_) => false,
+                };
+                #[cfg(not(windows))]
+                let gpu_bg_changed = false;
                 // Plan zasilania: przy uruchomieniu gry i po jej zamknięciu (albo
                 // po wyłączeniu funkcji w trakcie gry).
                 if now.is_none() {
@@ -483,6 +683,7 @@ impl PowerPlan {
                 };
                 if let Ok(mut g) = s.lock() {
                     let changed = prefetch_changed
+                        || gpu_bg_changed
                         || g.running != now
                         || g.awake_cpu != awake_cpu
                         || awake_error.is_some()
@@ -530,6 +731,14 @@ impl PowerPlan {
         self.shared.lock().map(|s| (s.prefetch.as_ref().map(|a| a.cores()), s.prefetch_error.clone())).unwrap_or_default()
     }
 
+    /// Ile programów w tle ma teraz obniżony priorytet karty (w trakcie gry).
+    pub fn gpu_bg(&self) -> Option<usize> {
+        #[cfg(windows)]
+        return self.shared.lock().ok().and_then(|s| s.gpu_bg.as_ref().map(gpu_bg::Demoted::count));
+        #[cfg(not(windows))]
+        None
+    }
+
     /// Ile razy w bieżącej grze zdjęto z niej tryb wydajności.
     pub fn eco_cleared(&self) -> u32 {
         self.shared.lock().map(|s| s.eco_cleared).unwrap_or(0)
@@ -543,6 +752,7 @@ impl PowerPlan {
             settings.p_cores = false;
             settings.no_eco = false;
             settings.e_prefetch = false;
+            settings.gpu_bg_idle = false;
         }
         if let Ok(mut s) = self.shared.lock() {
             s.settings = settings;
@@ -735,6 +945,10 @@ impl Drop for PowerPlan {
             s.quit = true;
             // Prefetchery rdzeni E wracają do wartości sprzed gry.
             s.prefetch = None;
+            #[cfg(windows)]
+            {
+                s.gpu_bg = None;
+            }
             if s.switched && !s.settings.idle.is_empty() {
                 let _ = sys::set_active(&s.settings.idle);
             }

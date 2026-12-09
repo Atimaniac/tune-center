@@ -379,6 +379,22 @@ pub mod power {
         (unsafe { PowerReadACValueIndex(0, &scheme, sub, setting, &mut v) } == 0).then_some(v)
     }
 
+    /// Odczyt wartości (zasilanie sieciowe) z planu `scheme`.
+    pub fn read_ac_in(scheme: &Guid, sub: &Guid, setting: &Guid) -> Option<u32> {
+        let mut v = 0u32;
+        (unsafe { PowerReadACValueIndex(0, scheme, sub, setting, &mut v) } == 0).then_some(v)
+    }
+
+    /// Zapis wartości w planie `scheme`; aktywny plan jest aktywowany ponownie,
+    /// żeby zmiana zadziałała od razu.
+    pub fn write_ac_in(scheme: &Guid, sub: &Guid, setting: &Guid, value: u32) -> Result<(), String> {
+        match unsafe { PowerWriteACValueIndex(0, scheme, sub, setting, value) } {
+            0 if active().as_ref() == Some(scheme) => set_active(scheme),
+            0 => Ok(()),
+            e => Err(format!("PowerWriteACValueIndex: {e}")),
+        }
+    }
+
     /// Zapisuje wartość w aktywnym planie i aktywuje go ponownie (żeby zadziałała).
     pub fn write_ac(sub: &Guid, setting: &Guid, value: u32) -> Result<(), String> {
         let scheme = active().ok_or("PowerGetActiveScheme")?;
@@ -2950,6 +2966,9 @@ pub struct Tune {
     tx: Sender<Cmd>,
     shared: Arc<Mutex<Snapshot>>,
     started: bool,
+    /// Język, w którym powstały nazwy i opisy pozycji (odczyt w tle
+    /// tłumaczy je raz); po zmianie języka lista jest odczytywana ponownie.
+    english: bool,
     /// Przewinąć listę na górę przy pierwszym wyświetleniu pozycji.
     scroll_top: bool,
     /// Pomiar opóźnienia dźwięku głośnik → mikrofon: w toku i ostatnie wyniki
@@ -2967,6 +2986,7 @@ impl Tune {
             tx,
             shared,
             started: false,
+            english: false,
             scroll_top: true,
             audio_probe: Arc::default(),
         }
@@ -2976,6 +2996,7 @@ impl Tune {
     pub fn ensure_loaded(&mut self) {
         if !self.started {
             self.started = true;
+            self.english = crate::i18n::english();
             let _ = self.tx.send(Cmd::Refresh);
         }
     }
@@ -3170,6 +3191,10 @@ impl Tune {
         use eframe::egui::{self, RichText};
 
         self.ensure_loaded();
+        if self.english != crate::i18n::english() {
+            self.english = crate::i18n::english();
+            self.refresh();
+        }
         let snap = self.snapshot();
         let idle = snap.busy.is_none() && !snap.loading;
 

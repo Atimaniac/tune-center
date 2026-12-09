@@ -428,7 +428,7 @@ mod sys {
     }
 
     /// Migawka procesów; `buf` rośnie do potrzebnego rozmiaru.
-    fn processes(buf: &mut Vec<u8>) -> Vec<ProcTimes> {
+    pub(super) fn processes(buf: &mut Vec<u8>) -> Vec<ProcTimes> {
         if buf.is_empty() {
             buf.resize(1 << 20, 0);
         }
@@ -578,6 +578,20 @@ mod sys {
             }
         }
     }
+}
+
+/// Wątki wszystkich procesów: wątek -> proces (migawka systemu).
+#[cfg(windows)]
+pub fn thread_owners() -> HashMap<u32, u32> {
+    let mut buf = Vec::new();
+    sys::processes(&mut buf).iter().flat_map(|p| p.threads.iter().map(move |t| (*t, p.pid))).collect()
+}
+
+/// Procesy systemu: (pid, nazwa).
+#[cfg(windows)]
+pub fn process_names() -> Vec<(u32, String)> {
+    let mut buf = Vec::new();
+    sys::processes(&mut buf).into_iter().map(|p| (p.pid, p.name)).collect()
 }
 
 #[cfg(windows)]

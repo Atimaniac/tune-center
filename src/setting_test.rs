@@ -55,6 +55,20 @@ pub struct Measure {
     pub dpc_max: f32,
     /// Średnia moc karty pod obciążeniem (W).
     pub watts: Option<f32>,
+    /// Zacięcia w przebiegu (próg zależny od tempa, jak na stronie FPS).
+    #[serde(default)]
+    pub hitches: u32,
+    /// Wynik procesora (benchmark CPU): jeden wątek i wszystkie wątki.
+    #[serde(default)]
+    pub cpu_single: Option<f64>,
+    #[serde(default)]
+    pub cpu_multi: Option<f64>,
+    /// Łączny czas DPC/ISR od 0,25 ms w przebiegu (ms) - jak w pomiarze FPS.
+    #[serde(default)]
+    pub dpc_total: f32,
+    /// Najdłuższe czekanie wątku testu na procesor (ms) - diagnostyka z pomiaru FPS.
+    #[serde(default)]
+    pub wait_max: f32,
 }
 
 /// Wynik jednego ustawienia.
@@ -141,6 +155,12 @@ pub fn metrics(o: &Outcome) -> Vec<(&'static str, Option<Diff>, bool, &'static s
         (tr("Reakcja systemu (99%)", "System response (99%)"), d(&|m| Some(m.wake_p99), 10.0), false, " ms"),
         (tr("Najdłuższe DPC/ISR", "Longest DPC/ISR"), d(&|m| Some(m.dpc_max).filter(|v| *v > 0.0), 15.0), false, " ms"),
         (tr("Moc karty", "GPU power"), d(&|m| m.watts, 3.0), false, " W"),
+        (tr("Zacięcia", "Hitches"), d(&|m| Some(m.hitches as f32), 25.0), false, ""),
+        (tr("DPC/ISR od 0,25 ms (liczba)", "DPC/ISR over 0.25 ms (count)"), d(&|m| Some(m.dpc_count as f32).filter(|v| *v > 0.0), 15.0), false, ""),
+        (tr("DPC/ISR łącznie", "DPC/ISR total"), d(&|m| Some(m.dpc_total).filter(|v| *v > 0.0), 15.0), false, " ms"),
+        (tr("Czekanie na procesor (najdłuższe)", "Waiting for the CPU (longest)"), d(&|m| Some(m.wait_max).filter(|v| *v > 0.0), 25.0), false, " ms"),
+        (tr("Procesor: 1 wątek", "CPU: 1 thread"), d(&|m| m.cpu_single.map(|v| v as f32), 2.0), true, ""),
+        (tr("Procesor: wszystkie wątki", "CPU: all threads"), d(&|m| m.cpu_multi.map(|v| v as f32), 2.0), true, ""),
     ]
 }
 
@@ -310,6 +330,8 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct Options {
     pub load: bool,
     pub cpu_bound: bool,
+    /// Po Tune Mark także benchmark procesora (test wszystkich ustawień naraz).
+    pub cpu_bench: bool,
 }
 
 /// Jeden przebieg testu z pomiarami w tle.
@@ -342,12 +364,24 @@ fn run_once(opts: Options, stop: &AtomicBool) -> Result<Measure, String> {
         Ran::Crashed => return Err(tr("test zakończył się awarią", "the benchmark crashed").to_owned()),
         Ran::TimedOut => return Err(tr("test się zawiesił", "the benchmark hung").to_owned()),
     };
-    let c = trace.collector.lock().map_err(|_| "trace".to_owned())?;
+    let mut c = trace.collector.lock().map_err(|_| "trace".to_owned())?;
     // Proces testu: najwięcej wyświetlonych klatek.
     let pid = c.counts().into_iter().max_by_key(|(_, n)| *n).map(|(p, _)| p);
     let stats = pid.map(|p| crate::fps::stats(c.frames(p))).unwrap_or_default();
     let latency = pid.and_then(|p| c.context.latency.summary(p)).and_then(|l| l.headline());
     let (dpc_count, dpc_max) = c.context.dpc_summary();
+    let hitches = pid.map(|p| c.hitch_count(p)).unwrap_or(0);
+    let dpc_total = c.context.dpc_total_ms();
+    let wait_max = pid
+        .map(|p| {
+            let owners = crate::fps_watch::thread_owners();
+            let mut s = std::mem::take(&mut c.context.sched);
+            s.resolve(&owners, std::iter::empty());
+            crate::stutter::starved(&s, p, i64::MIN, i64::MAX).map_or(0.0, |w| w.0)
+        })
+        .unwrap_or(0.0);
+    drop(c);
+    let cpu = opts.cpu_bench.then(crate::bench::run_scores);
     Ok(Measure {
         score: r.score,
         fps: r.fps_avg.map(|v| v as f32).unwrap_or(stats.avg),
@@ -361,6 +395,11 @@ fn run_once(opts: Options, stop: &AtomicBool) -> Result<Measure, String> {
         dpc_count,
         dpc_max,
         watts: (!watts.is_empty()).then(|| watts.iter().sum::<f32>() / watts.len() as f32),
+        hitches,
+        cpu_single: cpu.and_then(|s| s.single),
+        cpu_multi: cpu.and_then(|s| s.multi),
+        dpc_total,
+        wait_max,
     })
 }
 
@@ -376,7 +415,28 @@ pub struct Candidate {
     pub name: String,
     pub desc: &'static str,
     pub optimized: bool,
+    /// Test wszystkich ustawień naraz: klucze pozycji ustawionych przez program.
+    pub group: Vec<String>,
+    /// Plan zasilania wariantu z ustawieniami programu (GUID); brak - plan aktywny
+    /// przed testem. `e_unpark` - w tym planie bez parkowania rdzeni E.
+    pub plan_a: Option<String>,
+    pub e_unpark: bool,
 }
+
+/// Klucz testu wszystkich ustawień naraz (Tune Center wobec ustawień Windows).
+pub const ALL: &str = "all";
+/// Jak `ALL`, ale wariant programu na planie „Intel Power Plan” bez parkowania rdzeni E.
+pub const ALL_INTEL: &str = "all_intel";
+/// Ustawienia procesora: podgrupa i minimalna liczba niezaparkowanych rdzeni E (CPMINCORES1).
+const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
+const E_PARKING: &str = "0cc5b647-c1df-4637-891a-dec35c318584";
+
+/// Ustawienia pomijane w teście wszystkich naraz: sieć (zmiana zrywa połączenie)
+/// i usługi Windows.
+const ALL_SKIP: &[&str] = &["nic_power", "nic_moderation", "nic_eee", "fast_startup", "sysmain"];
+
+/// Plan zasilania Zrównoważony (domyślny Windows).
+const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 
 /// Ustawienia, które nie nadają się do testu na teście karty: sieć, mysz,
 /// podświetlenie, start Windows i usługi (zmiana nie działa od razu albo
@@ -395,9 +455,101 @@ pub fn candidates(items: &[crate::tune::Item]) -> Vec<Candidate> {
                 State::Default(_) => false,
                 _ => return None,
             };
-            Some(Candidate { key: i.key.clone(), name: i.name.clone(), desc: i.desc, optimized })
+            Some(Candidate { key: i.key.clone(), name: i.name.clone(), desc: i.desc, optimized, group: Vec::new(), plan_a: None, e_unpark: false })
         })
         .collect()
+}
+
+/// Test wszystkich ustawień naraz: pozycje bez restartu ustawione teraz na
+/// wartość zalecaną. Wariant „ze zmianą” to ustawienia Windows: te pozycje
+/// wracają do wartości sprzed programu, a plan zasilania - do Zrównoważonego.
+pub fn all_candidate(items: &[crate::tune::Item]) -> Option<Candidate> {
+    use crate::tune::State;
+    let group: Vec<String> = items
+        .iter()
+        .filter(|i| !i.restart && matches!(i.state, State::Optimized(_)) && !ALL_SKIP.contains(&i.key.as_str()))
+        .map(|i| i.key.clone())
+        .collect();
+    (!group.is_empty()).then(|| Candidate {
+        key: ALL.into(),
+        name: crate::trf!(
+            "Wszystkie ustawienia Tune Center naraz ({}) wobec ustawień Windows",
+            "All Tune Center settings at once ({}) against Windows settings",
+            group.len()
+        ),
+        desc: crate::i18n::tr(
+            "Porównuje obecny stan komputera z ustawieniami Windows: wszystkie pozycje strony System działające bez restartu, które program ustawił, wracają na czas przebiegu do wartości sprzed programu, a plan zasilania do Zrównoważonego. Ustawienia wymagające restartu (np. Memory Integrity, MSI) i zakładki CPU/GPU zostają bez zmian. Poza Tune Mark mierzy też wynik procesora. Po teście wszystko wraca.",
+            "Compares the computer's current state with Windows settings: every System page item that works without a restart and was set by the program returns to its pre-program value for the run, and the power plan to Balanced. Settings that need a restart (e.g. Memory Integrity, MSI) and the CPU/GPU tabs stay unchanged. Besides Tune Mark it also measures the processor score. Everything returns afterwards.",
+        ),
+        optimized: true,
+        group,
+        plan_a: None,
+        e_unpark: false,
+    })
+}
+
+/// Test wszystkich ustawień naraz z planem „Intel Power Plan” Tune Center bez
+/// parkowania rdzeni E (gdy plan jest zainstalowany).
+pub fn all_intel_candidate(items: &[crate::tune::Item]) -> Option<Candidate> {
+    let plan = crate::tune::power::Guid::parse(crate::tune_plan::INTEL.guid);
+    if crate::tune::power::name(&plan).is_empty() {
+        return None;
+    }
+    let mut c = all_candidate(items)?;
+    c.key = ALL_INTEL.into();
+    c.name = crate::trf!(
+        "Wszystkie ustawienia Tune Center naraz ({}) + Intel Power Plan bez parkowania rdzeni E, wobec ustawień Windows",
+        "All Tune Center settings at once ({}) + Intel Power Plan without E-core parking, against Windows settings",
+        c.group.len()
+    );
+    c.plan_a = Some(crate::tune_plan::INTEL.guid.into());
+    c.e_unpark = true;
+    Some(c)
+}
+
+/// Przełącza testowane ustawienie: pojedyncze albo (test wszystkich naraz)
+/// całą grupę i plan zasilania. `optimized` - stan z ustawieniami programu.
+/// `plan` - plan zasilania z ustawieniami programu (przywracany).
+fn apply(c: &Candidate, optimized: bool, plan: Option<&crate::tune::power::Guid>) -> Result<(), String> {
+    use crate::tune::power::{self, Guid};
+    if c.key != ALL && c.key != ALL_INTEL {
+        return crate::tune::set(&c.key, optimized);
+    }
+    let mut errors = Vec::new();
+    let mut set_group = |on: bool, errors: &mut Vec<String>| {
+        for key in &c.group {
+            if let Err(e) = crate::tune::set(key, on) {
+                errors.push(format!("{key}: {e}"));
+            }
+        }
+    };
+    if optimized {
+        // Ustawienia programu zapisują się w aktywnym planie (Zrównoważony z
+        // wariantu Windows), potem plan wariantu programu.
+        set_group(true, &mut errors);
+        let a_plan = c.plan_a.as_deref().map(Guid::parse).or(plan.copied());
+        if let Some(g) = a_plan {
+            if let Err(e) = power::set_active(&g) {
+                errors.push(e);
+            }
+            if c.e_unpark {
+                if let Err(e) = power::write_ac_in(&g, &Guid::parse(SUB_PROCESSOR), &Guid::parse(E_PARKING), 100) {
+                    errors.push(e);
+                }
+            }
+        }
+    } else {
+        // Najpierw plan Zrównoważony, potem powrót ustawień - zapisują się w nim.
+        if let Err(e) = power::set_active(&Guid::parse(BALANCED)) {
+            errors.push(e);
+        }
+        set_group(false, &mut errors);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -542,6 +694,14 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
         s.phase = phase;
     };
     for c in list {
+        // Plan zasilania z ustawieniami programu (test wszystkich naraz go przełącza).
+        let plan = crate::tune::power::active();
+        let opts = Options { cpu_bench: c.key == ALL || c.key == ALL_INTEL, ..opts };
+        // Wariant programu na innym planie: zapamiętane parkowanie rdzeni E tego planu.
+        let a_plan = c.plan_a.as_deref().map(crate::tune::power::Guid::parse);
+        let e_orig = a_plan.and_then(|g| {
+            crate::tune::power::read_ac_in(&g, &crate::tune::power::Guid::parse(SUB_PROCESSOR), &crate::tune::power::Guid::parse(E_PARKING))
+        });
         let mut o = Outcome {
             key: c.key.clone(),
             name: c.name.clone(),
@@ -551,6 +711,12 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
             cpu_bound: opts.cpu_bound,
             ..Default::default()
         };
+        // Wariant programu z innym planem trzeba włączyć przed pierwszym przebiegiem.
+        if a_plan.is_some() {
+            if let Err(e) = apply(c, true, plan.as_ref()) {
+                o.error = Some(e);
+            }
+        }
         // Rozgrzewka (nie liczy się): pierwszy przebieg wychodzi o kilka %
         // gorzej niż kolejne (zmierzone: ok. 4 % niższy wynik Tune Mark), co
         // zawyżało każdą zmianę testowaną po nim.
@@ -580,7 +746,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
                 }
                 wake();
                 if changed {
-                    if let Err(e) = crate::tune::set(&c.key, !c.optimized) {
+                    if let Err(e) = apply(c, !c.optimized, plan.as_ref()) {
                         o.error = Some(e);
                         break 'runs;
                     }
@@ -589,7 +755,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
                 let r = run_once(opts, stop);
                 if changed {
                     // Powrót do stanu sprzed testu po każdym przebiegu ze zmianą.
-                    if let Err(e) = crate::tune::set(&c.key, c.optimized) {
+                    if let Err(e) = apply(c, c.optimized, plan.as_ref()) {
                         o.error = Some(crate::trf!("nie udało się przywrócić ustawienia: {e}", "could not restore the setting: {e}"));
                         break 'runs;
                     }
@@ -611,6 +777,15 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
                     s.done += 1;
                 }
                 wake();
+            }
+        }
+        // Po teście: plan sprzed testu i parkowanie rdzeni E planu wariantu jak przed nim.
+        if let Some(g) = a_plan {
+            if let Some(p) = plan {
+                let _ = crate::tune::power::set_active(&p);
+            }
+            if let Some(v) = e_orig {
+                let _ = crate::tune::power::write_ac_in(&g, &crate::tune::power::Guid::parse(SUB_PROCESSOR), &crate::tune::power::Guid::parse(E_PARKING), v);
             }
         }
         if let Ok(mut s) = shared.lock() {
@@ -656,8 +831,10 @@ impl Page {
             let items = crate::tune::read_all(false);
             #[cfg(not(windows))]
             let items: Vec<crate::tune::Item> = Vec::new();
+            // Na początku listy: wszystkie ustawienia programu naraz wobec Windows.
+            let list: Vec<Candidate> = all_candidate(&items).into_iter().chain(all_intel_candidate(&items)).chain(candidates(&items)).collect();
             if let Ok(mut s) = slot.lock() {
-                *s = Some(candidates(&items));
+                *s = Some(list);
             }
             ctx.request_repaint();
         });
@@ -824,7 +1001,7 @@ mod tests {
     }
 
     fn m(score: f64, wake_p99: f32, latency: f32) -> Measure {
-        Measure { score, fps: score as f32 / 10.0, low1: 0.0, jitter: 0.0, latency: Some(latency), latency_kind: 2, wake_mean: 0.1, wake_p99, wake_max: 1.0, dpc_count: 0, dpc_max: 0.0, watts: None }
+        Measure { score, fps: score as f32 / 10.0, low1: 0.0, jitter: 0.0, latency: Some(latency), latency_kind: 2, wake_mean: 0.1, wake_p99, wake_max: 1.0, dpc_count: 0, dpc_max: 0.0, watts: None, hitches: 0, cpu_single: None, cpu_multi: None, dpc_total: 0.0, wait_max: 0.0 }
     }
 
     #[test]
@@ -870,6 +1047,23 @@ mod tests {
     }
 
     #[test]
+    fn all_settings_group() {
+        use crate::tune::{Group, Item, State};
+        let item = |key: &str, restart: bool, state: State| Item { key: key.into(), name: key.into(), desc: "", group: Group::Proven, restart, state, warning: None };
+        let items = [
+            item("game_mode", false, State::Optimized(String::new())),
+            item("hvci", true, State::Optimized(String::new())),
+            item("priority", false, State::Default(String::new())),
+            item("nic_power", false, State::Optimized(String::new())),
+            item("cpu_parking_p", false, State::Optimized(String::new())),
+        ];
+        // Tylko ustawione przez program, bez restartu, bez sieci.
+        let c = all_candidate(&items).unwrap();
+        assert_eq!((c.key.as_str(), c.group.clone(), c.optimized), (ALL, vec!["game_mode".to_owned(), "cpu_parking_p".to_owned()], true));
+        assert!(all_candidate(&items[1..4]).is_none());
+    }
+
+    #[test]
     fn time_estimate() {
         assert_eq!(minutes(1), 7);
         assert_eq!(minutes(10), 67);
@@ -886,12 +1080,13 @@ mod live {
     #[ignore]
     fn setting_test_live() {
         let key = std::env::var("TC_KEY").unwrap_or_else(|_| "game_mode".into());
-        let all = candidates(&crate::tune::read_all(false));
+        let items = crate::tune::read_all(false);
+        let all: Vec<Candidate> = all_candidate(&items).into_iter().chain(all_intel_candidate(&items)).chain(candidates(&items)).collect();
         let c = all.iter().find(|c| c.key == key).cloned().expect("candidate");
         eprintln!("candidate {c:?}");
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: std::env::var("TC_CPU").is_ok() };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: std::env::var("TC_CPU").is_ok(), cpu_bench: std::env::var("TC_KEY").is_ok_and(|k| k == ALL || k == ALL_INTEL) };
         let r = work(&shared, &stop, &[c.clone()], opts, &|| {});
         eprintln!("work {r:?}");
         let s = shared.lock().unwrap();
@@ -904,8 +1099,209 @@ mod live {
             eprintln!("{name}: {d:?} higher_better={higher} {unit}");
         }
         eprintln!("verdict {:?}", verdict(o));
-        let after = candidates(&crate::tune::read_all(false)).into_iter().find(|x| x.key == key).map(|x| x.optimized);
-        eprintln!("state restored: {}", after == Some(c.optimized));
+        let items = crate::tune::read_all(false);
+        let restored = if key == ALL || key == ALL_INTEL {
+            all_candidate(&items).is_some_and(|x| x.group == c.group)
+        } else {
+            candidates(&items).into_iter().find(|x| x.key == key).map(|x| x.optimized) == Some(c.optimized)
+        };
+        eprintln!("state restored: {restored}");
+    }
+
+    /// Wynik procesora na 1 wątku z ustawieniem i bez (naprzemiennie, 3 razy),
+    /// dla kluczy z `TC_KEYS` (po przecinku); stan wraca po każdym kluczu:
+    /// `TC_KEYS=cpu_perfcheck,priority cargo test cpu_single_ab_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cpu_single_ab_live() {
+        use crate::tune::State;
+        let keys = std::env::var("TC_KEYS").unwrap_or_default();
+        let items = crate::tune::read_all(false);
+        // Rozgrzewka procesora przed pierwszym pomiarem.
+        let _ = crate::bench::run_scores();
+        for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            let Some(item) = items.iter().find(|i| i.key == key) else {
+                eprintln!("{key}: no such item");
+                continue;
+            };
+            let on = matches!(item.state, State::Optimized(_));
+            let single = || crate::bench::run_single();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for _ in 0..3 {
+                a.push(single());
+                crate::tune::set(key, !on).expect("switch");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                b.push(single());
+                crate::tune::set(key, on).expect("restore");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let (ma, mb) = (mean(&a), mean(&b));
+            eprintln!(
+                "{key}: now ({}) {ma:.0} {a:.0?} | switched {mb:.0} {b:.0?} | switched vs now {:+.1}%",
+                if on { "Tune Center value" } else { "Windows value" },
+                (mb / ma - 1.0) * 100.0
+            );
+        }
+    }
+
+    /// Wartości Win32PrioritySeparation: wynik procesora na 1 wątku (bez
+    /// obciążenia) i reakcja wątku przy zajętych wszystkich rdzeniach (wątek o
+    /// zwykłym priorytecie śpi 1 ms - o ile Windows budzi go później), 3 rundy w
+    /// zmiennej kolejności; wartość sprzed testu wraca na końcu:
+    /// `cargo test priority_values_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn priority_values_live() {
+        use crate::tune::reg;
+        const PATH: &str = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
+        const VALUE: &str = "Win32PrioritySeparation";
+        let original = reg::get_dword(reg::HKLM, PATH, VALUE);
+        let values = [0x2u32, 0x26, 0x2A, 0x28];
+        // Reakcja przy pełnym obciążeniu: (średnio, 99. percentyl, najdłużej) w ms.
+        let response = || -> (f32, f32, f32) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let n = std::thread::available_parallelism().map_or(4, |n| n.get()) * 2;
+            let hogs: Vec<_> = (0..n)
+                .map(|i| {
+                    let s = stop.clone();
+                    std::thread::spawn(move || {
+                        let mut x = 0x9E37_79B9u64 ^ i as u64;
+                        while !s.load(Relaxed) {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            std::hint::black_box(x);
+                        }
+                    })
+                })
+                .collect();
+            let mut late = Vec::new();
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                let t = Instant::now();
+                std::thread::sleep(Duration::from_millis(1));
+                late.push((t.elapsed().as_secs_f32() * 1000.0 - 1.0).max(0.0));
+            }
+            stop.store(true, Relaxed);
+            for h in hogs {
+                let _ = h.join();
+            }
+            late.sort_by(|a, b| a.total_cmp(b));
+            let mean = late.iter().sum::<f32>() / late.len().max(1) as f32;
+            (mean, late[late.len() * 99 / 100], *late.last().unwrap_or(&0.0))
+        };
+        let _ = crate::bench::run_single();
+        let mut results: Vec<(u32, Vec<f64>, Vec<(f32, f32, f32)>)> = values.iter().map(|v| (*v, Vec::new(), Vec::new())).collect();
+        for round in 0..3 {
+            for k in 0..values.len() {
+                let i = (k + round) % values.len();
+                reg::set_dword(reg::HKLM, PATH, VALUE, Some(values[i])).expect("write");
+                std::thread::sleep(Duration::from_secs(1));
+                let single = crate::bench::run_single();
+                let r = response();
+                eprintln!("round {round} 0x{:02X}: single {single:.0}, response mean {:.2} p99 {:.2} max {:.1} ms", values[i], r.0, r.1, r.2);
+                results[i].1.push(single);
+                results[i].2.push(r);
+            }
+        }
+        reg::set_dword(reg::HKLM, PATH, VALUE, original).expect("restore");
+        eprintln!("restored: {:?} (was {:?})", reg::get_dword(reg::HKLM, PATH, VALUE), original);
+        for (v, s, r) in &results {
+            let n = r.len() as f32;
+            eprintln!(
+                "0x{v:02X}: single {:.0} | response mean {:.2} ms, p99 {:.2} ms, max {:.1} ms",
+                s.iter().sum::<f64>() / s.len() as f64,
+                r.iter().map(|x| x.0).sum::<f32>() / n,
+                r.iter().map(|x| x.1).sum::<f32>() / n,
+                r.iter().map(|x| x.2).fold(0.0f32, f32::max)
+            );
+        }
+    }
+
+    /// Rozstrzygający test Win32PrioritySeparation 2 wobec 0x28: Tune Mark na
+    /// pierwszym planie z obciążeniem w tle, sonda o zwykłym priorytecie (śpi
+    /// 1 ms, mierzone spóźnienie) i wynik procesora na 1 wątku; rozgrzewka i 6
+    /// rund w kolejności A-B, B-A...; wartość sprzed testu wraca na końcu:
+    /// `cargo test priority_decisive_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn priority_decisive_live() {
+        use crate::tune::reg;
+        const PATH: &str = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
+        const VALUE: &str = "Win32PrioritySeparation";
+        let original = reg::get_dword(reg::HKLM, PATH, VALUE);
+        let opts = Options { load: true, cpu_bound: true, cpu_bench: false };
+        let stop = AtomicBool::new(false);
+        // Sonda: wątek o zwykłym priorytecie budzony co 1 ms przez cały przebieg.
+        let probed = |v: u32| -> (Measure, f64, f32, f32) {
+            reg::set_dword(reg::HKLM, PATH, VALUE, Some(v)).expect("write");
+            std::thread::sleep(Duration::from_secs(2));
+            let done = Arc::new(AtomicBool::new(false));
+            let d = done.clone();
+            let probe = std::thread::spawn(move || {
+                let mut late = Vec::new();
+                while !d.load(Relaxed) {
+                    let t = Instant::now();
+                    std::thread::sleep(Duration::from_millis(1));
+                    late.push((t.elapsed().as_secs_f32() * 1000.0 - 1.0).max(0.0));
+                }
+                late.sort_by(|a, b| a.total_cmp(b));
+                (late[late.len() * 99 / 100], *late.last().unwrap_or(&0.0))
+            });
+            let m = run_once(opts, &stop).expect("run");
+            done.store(true, Relaxed);
+            let (p99, max) = probe.join().unwrap();
+            let single = crate::bench::run_single();
+            (m, single, p99, max)
+        };
+        let _ = probed(0x28);
+        let mut a: Vec<(Measure, f64, f32, f32)> = Vec::new();
+        let mut b = Vec::new();
+        for round in 0..6 {
+            let order = if round % 2 == 0 { [0x2u32, 0x28] } else { [0x28, 0x2] };
+            for v in order {
+                let r = probed(v);
+                eprintln!(
+                    "round {round} 0x{v:02X}: score {:.0} fps {:.1} low1 {:.1} jitter {:.3} latency {:?} | wake(high) p99 {:.2} | probe(normal) p99 {:.2} max {:.1} ms | single {:.0}",
+                    r.0.score, r.0.fps, r.0.low1, r.0.jitter, r.0.latency, r.0.wake_p99, r.2, r.3, r.1
+                );
+                if v == 0x2 { a.push(r) } else { b.push(r) }
+            }
+        }
+        reg::set_dword(reg::HKLM, PATH, VALUE, original).expect("restore");
+        eprintln!("restored: {:?} (was {:?})", reg::get_dword(reg::HKLM, PATH, VALUE), original);
+        let mean = |v: &[(Measure, f64, f32, f32)], f: &dyn Fn(&(Measure, f64, f32, f32)) -> f64| v.iter().map(f).sum::<f64>() / v.len() as f64;
+        for (name, f) in [
+            ("score", &(|r: &(Measure, f64, f32, f32)| r.0.score) as &dyn Fn(&(Measure, f64, f32, f32)) -> f64),
+            ("fps", &|r| r.0.fps as f64),
+            ("1% low", &|r| r.0.low1 as f64),
+            ("jitter ms", &|r| r.0.jitter as f64),
+            ("latency ms", &|r| r.0.latency.unwrap_or(0.0) as f64),
+            ("wake(high) p99 ms", &|r| r.0.wake_p99 as f64),
+            ("probe(normal) p99 ms", &|r| r.2 as f64),
+            ("probe(normal) max ms", &|r| r.3 as f64),
+            ("cpu single", &|r| r.1),
+        ] {
+            let (x, y) = (mean(&a, f), mean(&b, f));
+            let spread = |v: &[(Measure, f64, f32, f32)]| {
+                let vals: Vec<f64> = v.iter().map(f).collect();
+                vals.iter().cloned().fold(f64::MIN, f64::max) - vals.iter().cloned().fold(f64::MAX, f64::min)
+            };
+            eprintln!("{name}: 0x02 {x:.3} (spread {:.3}) | 0x28 {y:.3} (spread {:.3}) | 0x28 vs 0x02 {:+.1}%", spread(&a), spread(&b), (y / x - 1.0) * 100.0);
+        }
+    }
+
+    /// Stan po teście wszystkich ustawień: grupa ustawionych pozycji i plan zasilania:
+    /// `cargo test all_state_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn all_state_live() {
+        let items = crate::tune::read_all(false);
+        eprintln!("group: {:?}", all_candidate(&items).map(|c| c.group));
+        eprintln!("active plan: {:?}", crate::tune::power::active().map(|g| g.text()));
+        let intel = crate::tune::power::Guid::parse(crate::tune_plan::INTEL.guid);
+        eprintln!("Intel plan E-core parking: {:?}", crate::tune::power::read_ac_in(&intel, &crate::tune::power::Guid::parse(SUB_PROCESSOR), &crate::tune::power::Guid::parse(E_PARKING)));
     }
 
     /// Przebieg Tune Mark z próbkami procesora: (pomiar, opis temperatur/mocy/zegarów).
@@ -1030,7 +1426,7 @@ mod live {
         }
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1117,7 +1513,7 @@ mod live {
         }
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1191,7 +1587,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1240,7 +1636,7 @@ mod live {
         };
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: false };
+        let opts = Options { load: false, cpu_bound: false, cpu_bench: false };
         let order: Vec<i32> = list.iter().chain(list.iter().rev()).copied().collect();
         let mut results: Vec<(i32, Measure)> = Vec::new();
         for mhz in order {
@@ -1357,7 +1753,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             let (flag, handles) = start_load(b);
@@ -1410,7 +1806,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             write(&key, &name, if b { value } else { base });
@@ -1473,7 +1869,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             write(if b { &set } else { &base });
@@ -1525,7 +1921,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             set(if b { [epp, epp] } else { base });
@@ -1569,7 +1965,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module.clone());
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             if b {
@@ -1613,6 +2009,10 @@ mod live {
 
 /// Zdjęcie i przywrócenie limitu FPS sterownika (bez testu Tune Mark):
 /// `cargo test cap_lift_live -- --ignored --nocapture`.
+#[cfg(all(test, windows))]
+#[path = "ms_ab_test.rs"]
+mod ms_ab;
+
 #[cfg(all(test, windows))]
 mod cap_live {
     use super::*;

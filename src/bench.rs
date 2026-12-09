@@ -206,6 +206,26 @@ impl Drop for Bench {
     }
 }
 
+/// Jednorazowy pomiar wyniku procesora (1 wątek i wszystkie wątki), bez
+/// okna - do testów ustawień. Trwa ok. 2 × (rozgrzewka + BENCH_TIME).
+pub fn run_scores() -> Scores {
+    let state = Arc::new(Mutex::new(State::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(|| {});
+    let single = measure(1, performance_mask(), &state, &stop, false, &wake);
+    let multi = measure(threads(), 0, &state, &stop, true, &wake);
+    Scores { single, multi }
+}
+
+/// Wynik procesora na jednym wątku (rdzenie wydajne), bez okna.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn run_single() -> f64 {
+    let state = Arc::new(Mutex::new(State::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(|| {});
+    measure(1, performance_mask(), &state, &stop, false, &wake).unwrap_or(0.0)
+}
+
 /// Pomiar: `n` wątków przez rozgrzewkę + BENCH_TIME; wynik w punktach.
 fn measure(
     n: usize,

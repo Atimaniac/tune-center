@@ -71,6 +71,31 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     response
 }
 
+/// Gwiazdka (rysowana - czcionka Inter nie ma znaku ★): pozycja ważna i
+/// przetestowana.
+pub fn star(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let points: Vec<egui::Pos2> = (0..10)
+        .map(|i| {
+            let r = if i % 2 == 0 { 7.5 } else { 3.2 };
+            let a = std::f32::consts::PI * (i as f32 / 5.0) - std::f32::consts::FRAC_PI_2;
+            c + Vec2::new(a.cos(), a.sin()) * r
+        })
+        .collect();
+    // Wielokąt wklęsły: wypełnienie trójkątami od środka.
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(c, color);
+    for p in &points {
+        mesh.colored_vertex(*p, color);
+    }
+    for i in 0..10u32 {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 10);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    response
+}
+
 /// Zmiana z ostatnich 5 s: trójkąt (rysowany - domyślna czcionka nie ma
 /// znaków ▲▼) i wartość. Wzrost pomarańczowy, spadek zielony.
 pub fn delta(ui: &mut egui::Ui, delta: f32, unit: &str, decimals: usize) {
