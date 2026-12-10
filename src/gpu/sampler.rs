@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use super::backend::{Backend, Demo, Monitor};
 
+/// Ostatnie użycie karty w % (u32::MAX - brak odczytu); czyta je pomiar FPS.
+pub static USAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// Liczba pamiętanych odczytów (sekund) do wykresów.
 pub const HISTORY: usize = 120;
 
@@ -64,6 +67,7 @@ impl Sampler {
                         .unwrap_or(true);
                     backend.set_detail(want);
                     let m = backend.monitor(index);
+                    USAGE.store(m.usage_pct.unwrap_or(u32::MAX), Ordering::Relaxed);
                     {
                         let mut s = s.lock().unwrap();
                         if index != current {

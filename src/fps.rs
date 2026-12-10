@@ -908,6 +908,16 @@ pub fn pick(counts: &[(u32, usize)], names: &HashMap<u32, String>, game_pids: &[
         .or_else(|| best(&mut counts.iter().filter(|(pid, _)| names.get(pid).is_some_and(|n| !is_system(n)))))
 }
 
+/// Proponowany limit FPS, gdy karta pracowała na granicy, a gra nie używa
+/// NVIDIA Reflex: przy karcie obciążonej w pełni klatki czekają w kolejce i
+/// opóźnienie rośnie (pomiar LDAT: 165 FPS z limitem dało do 7 ms mniej niż
+/// 236 FPS przy pełnym obciążeniu). Limit kilka procent poniżej średniej
+/// zostawia karcie zapas. `None` - nie ma czego doradzać.
+pub fn cap_advice(gpu_load: Option<f32>, reflex: bool, avg_fps: f32) -> Option<u32> {
+    let load = gpu_load?;
+    (load >= 95.0 && !reflex && avg_fps >= 30.0).then(|| (avg_fps * 0.95).floor() as u32)
+}
+
 /// Jeden zapisany pomiar.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -955,6 +965,9 @@ pub struct Run {
     /// Opóźnienie: PC Latency (gry z NVIDIA Reflex) i Present → ekran.
     #[serde(default)]
     pub latency: Option<crate::latency::Summary>,
+    /// Średnie użycie karty graficznej w trakcie pomiaru (%).
+    #[serde(default)]
+    pub gpu_load: Option<f32>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     #[serde(default)]
     pub background: Vec<BackgroundApp>,
@@ -1731,6 +1744,8 @@ pub struct Meter {
     pub error: Option<String>,
     /// Okres odświeżania głównego ekranu (ms), odczytany przy Start.
     refresh_ms: Option<f32>,
+    /// Użycie karty w trakcie pomiaru: suma odczytów, ich liczba i chwila ostatniego.
+    gpu_load: (f64, u32, Option<Instant>),
 }
 
 /// Co wczytała mierzona gra: nakładki z jej listy bibliotek i tryb Steam
@@ -1784,6 +1799,7 @@ impl Default for Meter {
             history: History::load(),
             error: None,
             refresh_ms: None,
+            gpu_load: (0.0, 0, None),
         }
     }
 }
@@ -1843,6 +1859,7 @@ impl Meter {
         match Trace::start() {
             Ok(t) => {
                 self.trace = Some(t);
+                self.gpu_load = (0.0, 0, None);
                 self.started = Some(Instant::now());
                 self.refresh_ms = crate::stutter::refresh_period_ms();
                 self.error = None;
@@ -1881,6 +1898,15 @@ impl Meter {
     fn refresh(&mut self) {
         let (Some(trace), Some(started)) = (&self.trace, self.started) else { return };
         self.ticked = Some(Instant::now());
+        // Użycie karty raz na sekundę (odczyt z wątku czujników karty).
+        if self.gpu_load.2.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
+            self.gpu_load.2 = Some(Instant::now());
+            let usage = crate::gpu::GPU_USAGE.load(std::sync::atomic::Ordering::Relaxed);
+            if usage <= 100 {
+                self.gpu_load.0 += usage as f64;
+                self.gpu_load.1 += 1;
+            }
+        }
         let names = process_names();
         let games = self.games.lock().map(|g| g.clone()).unwrap_or_default();
         let processes = crate::game_watch::process_list();
@@ -2049,6 +2075,7 @@ impl Meter {
             unsigned: live.unsigned,
             display: live.display,
             latency: live.latency,
+            gpu_load: (self.gpu_load.1 >= 5).then(|| (self.gpu_load.0 / self.gpu_load.1 as f64) as f32),
             background: live.background,
             diag: live.diag,
         };
@@ -2847,5 +2874,20 @@ mod context_live {
         assert!(!c.context.io.is_empty(), "no file events");
         assert!(own_read as usize >= bytes / 2, "own read not seen");
         assert!(!c.context.dpcs.is_empty(), "no DPC events - kernel session not running");
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    #[test]
+    fn cap_advice_rules() {
+        use super::cap_advice;
+        // Karta na granicy bez Reflex: limit 5 % poniżej średniej.
+        assert_eq!(cap_advice(Some(98.0), false, 200.0), Some(190));
+        // Z Reflex, przy zapasie karty, bez odczytu karty albo przy bardzo niskim FPS - nic.
+        assert_eq!(cap_advice(Some(98.0), true, 200.0), None);
+        assert_eq!(cap_advice(Some(80.0), false, 200.0), None);
+        assert_eq!(cap_advice(None, false, 200.0), None);
+        assert_eq!(cap_advice(Some(99.0), false, 20.0), None);
     }
 }

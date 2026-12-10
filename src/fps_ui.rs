@@ -36,15 +36,15 @@ fn display_warn(m: &Modes) -> bool {
 
 fn display_hint(m: &Modes) -> String {
     let mut text = vec![tr(
-        "Jak klatki gry trafiały na ekran (dane Windows o ramkach pulpitu):\n- bezpośrednio (flip niezależny): z pominięciem kompozycji pulpitu - najmniejsze opóźnienie, działa G-SYNC / FreeSync; tak powinno być w grze na pełnym ekranie i w oknie bez ramek,\n- pełny ekran wyłączny: gra sama przełącza obraz, też bez kompozycji,\n- przez kompozycję pulpitu: Windows (DWM) składa klatkę gry z resztą pulpitu - zwykle o jedną klatkę większe opóźnienie i często bez G-SYNC,\n- kopia przez pulpit: starszy model wyświetlania - klatka jest kopiowana, największe opóźnienie.\nOdrzucone klatki gra wyrenderowała, ale nie zostały pokazane (zastąpiła je nowsza klatka przed odświeżeniem ekranu) - przy wyłączonej synchronizacji to normalne.",
-        "How the game's frames reached the screen (Windows data about desktop frames):\n- directly (independent flip): bypassing desktop composition - the lowest latency, G-SYNC / FreeSync work; this is what a game in full screen or a borderless window should get,\n- exclusive full screen: the game flips the picture itself, also without composition,\n- through desktop composition: Windows (DWM) puts the game's frame together with the rest of the desktop - usually one frame more latency and often no G-SYNC,\n- copied through the desktop: an older presentation model - the frame is copied, the highest latency.\nDropped frames were rendered by the game but never shown (a newer frame replaced them before the screen refreshed) - normal with sync turned off.",
+        "Jak klatki gry trafiały na ekran (dane Windows o ramkach pulpitu):\n- bezpośrednio (flip niezależny): z pominięciem kompozycji pulpitu - najmniejsze opóźnienie, działa G-SYNC / FreeSync; tak powinno być w grze na pełnym ekranie i w oknie bez ramek,\n- pełny ekran wyłączny: gra sama przełącza obraz, też bez kompozycji,\n- przez kompozycję pulpitu: Windows (DWM) składa klatkę gry z resztą pulpitu - zwykle o jedną klatkę większe opóźnienie i często bez G-SYNC (w pomiarze analizatorem Reflex: 30,5 ms zamiast 20,2 ms i 15 % mniej FPS),\n- kopia przez pulpit: starszy model wyświetlania - klatka jest kopiowana, największe opóźnienie.\nOdrzucone klatki gra wyrenderowała, ale nie zostały pokazane (zastąpiła je nowsza klatka przed odświeżeniem ekranu) - przy wyłączonej synchronizacji to normalne.",
+        "How the game's frames reached the screen (Windows data about desktop frames):\n- directly (independent flip): bypassing desktop composition - the lowest latency, G-SYNC / FreeSync work; this is what a game in full screen or a borderless window should get,\n- exclusive full screen: the game flips the picture itself, also without composition,\n- through desktop composition: Windows (DWM) puts the game's frame together with the rest of the desktop - usually one frame more latency and often no G-SYNC (measured with a Reflex analyzer: 30.5 ms instead of 20.2 ms and 15 % fewer FPS),\n- copied through the desktop: an older presentation model - the frame is copied, the highest latency.\nDropped frames were rendered by the game but never shown (a newer frame replaced them before the screen refreshed) - normal with sync turned off.",
     )
     .to_owned()];
     if display_warn(m) {
         text.push(
             tr(
-                "Większość klatek szła przez pulpit. Pomaga: pełny ekran albo okno bez ramek zamiast okna z ramką, zamknięcie nakładek rysowanych nad grą (Discord, Steam, nagrywanie, liczniki FPS), wyłączenie powiadomień i okien na wierzchu, a dla starszych gier DirectX 11 - opcja „Optymalizacje dla okien” w Ustawieniach Windows (Ekran > Grafika).",
-                "Most frames went through the desktop. What helps: full screen or a borderless window instead of a window with a frame, closing overlays drawn over the game (Discord, Steam, recording, FPS counters), turning off notifications and windows on top, and for older DirectX 11 games the \"Optimizations for windowed games\" option in Windows Settings (Display > Graphics).",
+                "Większość klatek szła przez pulpit. Pomaga: pełny ekran albo okno bez ramek zamiast okna z ramką, zamknięcie nakładek rysowanych nad grą (Discord, Steam, nagrywanie, liczniki FPS), wyłączenie powiadomień i okien na wierzchu, włączenie MPO, jeśli zostało wyłączone (TUNE > System), a dla starszych gier DirectX 11 - opcja „Optymalizacje dla okien” w Ustawieniach Windows (Ekran > Grafika).",
+                "Most frames went through the desktop. What helps: full screen or a borderless window instead of a window with a frame, closing overlays drawn over the game (Discord, Steam, recording, FPS counters), turning off notifications and windows on top, turning MPO back on if it was turned off (TUNE > System), and for older DirectX 11 games the \"Optimizations for windowed games\" option in Windows Settings (Display > Graphics).",
             )
             .to_owned(),
         );
@@ -674,6 +674,22 @@ impl Meter {
         if self.history.runs.is_empty() {
             ui.label(RichText::new(tr("Brak pomiarów.", "No measurements yet.")).color(theme::muted()));
             return;
+        }
+        // Ostatni pomiar: karta na granicy bez Reflex - podpowiedź limitu FPS.
+        if let Some(r) = self.history.runs.first() {
+            let reflex = r.latency.as_ref().is_some_and(|l| l.reflex);
+            if let (Some(cap), Some(load)) = (crate::fps::cap_advice(r.gpu_load, reflex, r.stats.avg), r.gpu_load) {
+                ui.label(
+                    RichText::new(crate::trf!(
+                        "Ostatni pomiar ({}): karta pracowała średnio na {load:.0} %, a gra nie używa NVIDIA Reflex. Przy karcie obciążonej w pełni klatki czekają w kolejce i opóźnienie rośnie. Włącz Reflex w grze, jeśli go ma, albo ustaw limit ok. {cap} FPS (NVIDIA > Ustawienia 3D albo w grze) i porównaj opóźnienie w kolejnym pomiarze.",
+                        "Last measurement ({}): the card ran at {load:.0} % on average and the game does not use NVIDIA Reflex. With the card fully loaded frames wait in a queue and latency rises. Turn on Reflex in the game if it has it, or set a limit of about {cap} FPS (NVIDIA > 3D settings or in the game) and compare latency in the next measurement.",
+                        r.game
+                    ))
+                    .size(12.5)
+                    .color(theme::warn()),
+                );
+                ui.add_space(4.0);
+            }
         }
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {

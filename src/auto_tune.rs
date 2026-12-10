@@ -487,6 +487,7 @@ mod tests {
             background: Vec::new(),
             display: None,
             latency: None,
+            gpu_load: None,
             diag: None,
         }
     }

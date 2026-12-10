@@ -7,6 +7,7 @@ mod curve_editor;
 mod nvapi;
 pub(crate) mod nvml;
 mod sampler;
+pub use sampler::USAGE as GPU_USAGE;
 mod sensors_view;
 mod undervolt;
 

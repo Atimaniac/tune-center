@@ -2142,8 +2142,8 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
         key: t.key.into(),
         name: text("Memory Integrity (integralność pamięci) wyłączona", "Memory Integrity turned off"),
         desc: crate::i18n::tr(
-            "Microsoft: wyłączenie podnosi wydajność w grach o kilka % kosztem ochrony przed wstrzykiwaniem kodu do jądra. Zalecane wyłączać na czas grania.",
-            "Microsoft: turning it off gains a few % in games at the cost of protection against code injection into the kernel. Recommended to turn off while gaming.",
+            "Microsoft: wyłączenie podnosi wydajność w grach o kilka % kosztem ochrony przed wstrzykiwaniem kodu do jądra. Zalecane wyłączać na czas grania. Uwaga: część systemów anti-cheat (Vanguard, FACEIT) może wymagać włączonej integralności pamięci - wtedy gra się nie uruchomi.",
+            "Microsoft: turning it off gains a few % in games at the cost of protection against code injection into the kernel. Recommended to turn off while gaming. Note: some anti-cheat systems (Vanguard, FACEIT) may require Memory Integrity to be on - the game will not start without it.",
         ),
         group: Group::Proven,
         restart: true,
@@ -2172,8 +2172,8 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             (
                 text("Karta sieciowa: Interrupt Moderation wyłączone", "Network adapter: Interrupt Moderation off"),
                 crate::i18n::tr(
-                    "Intel / Microsoft: pakiety obsługiwane od razu, bez grupowania przerwań - mniejsze opóźnienie kosztem większego obciążenia CPU. Karta restartuje się na 2-3 s.",
-                    "Intel / Microsoft: packets are handled immediately without interrupt batching - lower latency at the cost of more CPU load. The adapter restarts for 2-3 s.",
+                    "Intel / Microsoft: pakiety obsługiwane od razu, bez grupowania przerwań - mniejsze opóźnienie kosztem większego obciążenia CPU. Przy ruchu gry koszt jest pomijalny; przy pobieraniu z pełną prędkością łącza przerwań jest kilkanaście razy więcej, więc duże pobieranie w tle w trakcie gry będzie bardziej odczuwalne. Karta restartuje się na 2-3 s.",
+                    "Intel / Microsoft: packets are handled immediately without interrupt batching - lower latency at the cost of more CPU load. At game traffic rates the cost is negligible; when downloading at full link speed there are over ten times more interrupts, so a big background download during a game will be felt more. The adapter restarts for 2-3 s.",
                 ),
             )
         } else {
@@ -2342,7 +2342,14 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             group: if matches!(*key, "cpu_perfcheck" | "cpu_incpol" | "cpu_headroom" | "cpu_min100") { Group::Test } else { Group::Proven },
             restart: false,
             state,
-            warning: None,
+            // Ryzen X3D z dwoma blokami rdzeni: optymalizator AMD działa przez
+            // parkowanie bloku bez 3D V-Cache - wyłączenie parkowania go psuje.
+            warning: (cpu_x3d && key.starts_with("cpu_parking")).then(|| {
+                text(
+                    "Ryzen X3D: na procesorach z dwoma blokami rdzeni (np. 7950X3D, 9950X3D) sterownik AMD kieruje grę na rdzenie z 3D V-Cache, parkując pozostałe. Wyłączenie parkowania psuje ten mechanizm - zostaw je włączone i trzymaj włączony Tryb gry.",
+                    "Ryzen X3D: on processors with two core blocks (e.g. 7950X3D, 9950X3D) the AMD driver steers the game to the 3D V-Cache cores by parking the others. Turning parking off breaks that mechanism - leave it on and keep Game Mode on.",
+                )
+            }),
         });
     }
     items.push(Item {
@@ -2686,8 +2693,8 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
         restart: true,
         state: reg_state(t, t.path),
         warning: Some(text(
-            "Nieoficjalne ustawienie Microsoftu - nowsze wersje Windows 11 mogą je ignorować. Bez problemów z obrazem lepiej zostawić MPO włączone (mniejsze obciążenie karty).",
-            "Not an official Microsoft setting - newer Windows 11 builds may ignore it. Without display problems it is better to keep MPO on (less GPU load).",
+            "Nieoficjalne ustawienie Microsoftu - nowsze wersje Windows 11 mogą je ignorować. Bez problemów z obrazem lepiej zostawić MPO włączone: bez niego gra w oknie bez ramek, której okno nie pokrywa dokładnie ekranu, wraca do kompozycji pulpitu (w pomiarze ok. 10 ms większe opóźnienie i 15 % mniej FPS).",
+            "Not an official Microsoft setting - newer Windows 11 builds may ignore it. Without display problems it is better to keep MPO on: without it a borderless game whose window does not cover the screen exactly falls back to desktop composition (about 10 ms more latency and 15 % fewer FPS in a measurement).",
         )),
     });
     items.retain(|i| !user_registry_item(&i.key) && !RETIRED.contains(&i.key.as_str()));

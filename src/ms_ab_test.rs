@@ -428,8 +428,27 @@ const HINTS: &[(&str, u32)] = &[
     ("616cdaa5-695e-4545-97ad-97dc2d1bdd89", 100),
 ];
 
+/// Najgłębszy dozwolony stan bezczynności (IDLESTATEMAX): 1 = tylko najpłytszy.
+const IDLEMAX: &[(&str, u32)] = &[("9943e905-9a30-4ec1-9b99-44dd3b76f7a2", 1)];
+/// Wyłączenie bezczynności (IDLEDISABLE): rdzenie kręcą pętlę zamiast zasypiać.
+const IDLEOFF: &[(&str, u32)] = &[("5d76a2ca-e8c0-402f-a133-2158492d58ad", 1)];
+/// Odstęp sprawdzania wydajności: domyślne 30 ms zamiast 1 ms z programu.
+const PERFCHECK: &[(&str, u32)] = &[("4d2b0152-7d5c-498b-88e2-34345392a2c5", 30)];
+
+/// Ustawienia spoza podgrupy procesora: (podgrupa, ustawienie, wartość B).
+/// `intsteer`: tryb sterowania przerwaniami 4 = zablokuj trasowanie przerwań.
+fn other_values(part: &str) -> &'static [(&'static str, &'static str, u32)] {
+    match part {
+        "intsteer" => &[("48672f38-7a9a-4bb2-8bf8-3d85be19de4e", "2bfc24f9-5ea2-4801-8213-3dbae01aa39d", 4)],
+        _ => &[],
+    }
+}
+
 fn plan_values(part: &str) -> &'static [(&'static str, u32)] {
     match part {
+        "idlemax" => IDLEMAX,
+        "idleoff" => IDLEOFF,
+        "perfcheck" => PERFCHECK,
         "ppm" => PPM,
         "sched" => SCHED,
         "hints" => HINTS,
@@ -475,10 +494,68 @@ impl Drop for TimerGuard {
     }
 }
 
+/// Przypisuje procesy Tune Mark do rdzeni P (zestawy procesorów): wszystkie
+/// wątki rdzeni P albo jeden wątek na rdzeń (bez drugiego wątku HT).
+struct CpuSetGuard {
+    stop: Arc<AtomicBool>,
+    done: Arc<Mutex<Vec<u32>>>,
+    ids: usize,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CpuSetGuard {
+    fn start(one_per_core: bool) -> Self {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn SetProcessDefaultCpuSets(process: isize, ids: *const u32, count: u32) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        let all: Vec<u32> = crate::irq::game_cores().map(|g| g.0.to_vec()).unwrap_or_default();
+        // Wątki HT jednego rdzenia mają sąsiednie identyfikatory.
+        let ids: Vec<u32> = if one_per_core { all.iter().step_by(2).copied().collect() } else { all };
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let (s, d, count) = (stop.clone(), done.clone(), ids.len());
+        let handle = std::thread::spawn(move || {
+            while !s.load(Relaxed) {
+                for (pid, name) in crate::fps_watch::process_names() {
+                    if name.to_ascii_lowercase().starts_with("tunemark") && !d.lock().unwrap().contains(&pid) {
+                        // SAFETY: uchwyt zamykany od razu; tablica identyfikatorów żyje dłużej.
+                        unsafe {
+                            let h = OpenProcess(0x2000, 0, pid);
+                            if h != 0 {
+                                if SetProcessDefaultCpuSets(h, ids.as_ptr(), ids.len() as u32) != 0 {
+                                    d.lock().unwrap().push(pid);
+                                }
+                                CloseHandle(h);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        Self { stop, done, ids: count, handle: Some(handle) }
+    }
+}
+
+impl Drop for CpuSetGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        eprintln!("  zestawy procesorów ({} wątków) dla procesów: {:?}", self.ids, self.done.lock().unwrap());
+    }
+}
+
 #[derive(Default)]
 struct Undo {
     drr: Option<Vec<bool>>,
     ppm: Vec<(&'static str, u32)>,
+    other: Vec<(&'static str, &'static str, u32)>,
+    cpu_sets: Option<CpuSetGuard>,
     procs: Vec<procs::Saved>,
     timer: Option<TimerGuard>,
 }
@@ -510,8 +587,21 @@ fn apply_b(parts: &[&str]) -> Undo {
             None => eprintln!("  {g}: brak w planie"),
         }
     }
+    for (sub, g, v) in parts.iter().flat_map(|p| other_values(p)) {
+        match crate::tune::power::read_ac_in(&plan, &guid(sub), &guid(g)) {
+            Some(old) => match crate::tune::power::write_ac_in(&plan, &guid(sub), &guid(g), *v) {
+                Ok(()) => u.other.push((sub, g, old)),
+                Err(e) => eprintln!("  {g}: {e}"),
+            },
+            None => eprintln!("  {g}: brak w planie"),
+        }
+    }
     if parts.contains(&"timer") {
         u.timer = Some(TimerGuard::start());
+    }
+    // Tune Mark na rdzeniach P: wszystkie wątki (pcores) albo jeden na rdzeń (pcore1).
+    if parts.contains(&"pcores") || parts.contains(&"pcore1") {
+        u.cpu_sets = Some(CpuSetGuard::start(parts.contains(&"pcore1")));
     }
     let (eco, gpu) = (parts.contains(&"bg"), parts.contains(&"gpu"));
     if eco || gpu {
@@ -531,6 +621,12 @@ fn undo(u: Undo) {
         let plan = crate::tune::power::active().expect("plan");
         for (g, v) in u.ppm {
             let _ = crate::tune::power::write_ac_in(&plan, &guid(SUB_PROCESSOR), &guid(g), v);
+        }
+    }
+    if !u.other.is_empty() {
+        let plan = crate::tune::power::active().expect("plan");
+        for (sub, g, v) in u.other {
+            let _ = crate::tune::power::write_ac_in(&plan, &guid(sub), &guid(g), v);
         }
     }
     procs::restore(u.procs);
@@ -577,7 +673,8 @@ fn ms_ab_live() {
     eprintln!("najlepsza konfiguracja: {best}, obciążenie w tle: {}", helper.is_some());
     std::thread::sleep(Duration::from_secs(5));
     let stop = AtomicBool::new(false);
-    let opts = Options { load: false, cpu_bound: best, cpu_bench: true };
+    // TC_MS_CPU: tryb ograniczony przez procesor także bez najlepszej konfiguracji.
+    let opts = Options { load: false, cpu_bound: best || std::env::var("TC_MS_CPU").is_ok(), cpu_bench: true };
     eprintln!("rozgrzewka: {:?}", run_once(opts, &stop).map(|m| m.score));
     let mut o = Outcome::default();
     for (i, b) in [false, true, true, false].into_iter().enumerate() {

@@ -35,6 +35,7 @@ mod companion;
 mod config;
 mod cpu;
 mod cpu_profiles;
+mod chain_check;
 mod cpu_tab;
 mod crash;
 mod curve;
@@ -390,6 +391,8 @@ struct App {
     /// Drugi ekran: serwer odczytów dla tabletu po USB.
     companion: companion::Companion,
     repair: repair::Panel,
+    /// Sprzęt i połączenia a opóźnienie (pady, ekran, dźwięk, tryb zasilania).
+    chain_check: chain_check::Panel,
     auto_tune: auto_tune::AutoTune,
     /// TUNE > Test ustawień (Tune Mark, przebiegi ABAB).
     setting_test: setting_test::Page,
@@ -564,6 +567,7 @@ impl App {
             fps: fps::Meter::default(),
             whea: whea::Panel::default(),
             repair: Default::default(),
+            chain_check: Default::default(),
             auto_tune: Default::default(),
             setting_test: Default::default(),
             osd: {
@@ -1911,6 +1915,7 @@ impl eframe::App for App {
                             let irq_panel = &mut self.dpc.irq;
                             let whea = &mut self.whea;
                             let repair = &mut self.repair;
+                            let chain_check = &mut self.chain_check;
                             self.tune.ui(ui, elevated, &mut |ui| {
                                 // Rdzeń obsługujący kartę graficzną nie zasypia w trakcie gry.
                                 let (game, cpu, error) = plan.awake();
@@ -2048,6 +2053,8 @@ impl eframe::App for App {
                                 whea.ui(ui);
                                 // Ustawienia zmienione przez cudze paczki poprawek.
                                 repair.ui(ui, elevated);
+                                // Sprzęt i połączenia: pad, ekran, dźwięk, tryb zasilania.
+                                chain_check.ui(ui);
                                 ui.add_space(6.0);
                             });
                         }

@@ -215,6 +215,17 @@ pub fn round_trip() -> Result<f32, String> {
     sys::round_trip()
 }
 
+/// Domyślne wyjście dźwięku: (nazwa, szyna - np. USB, HDAUDIO, BTHENUM).
+#[cfg(windows)]
+pub fn default_output_bus() -> Option<(String, String)> {
+    sys::default_output_bus()
+}
+
+#[cfg(not(windows))]
+pub fn default_output_bus() -> Option<(String, String)> {
+    None
+}
+
 /// Aktywne urządzenia dźwięku (wyjścia i mikrofony) z okresami silnika.
 pub fn endpoints() -> Vec<Endpoint> {
     sys::endpoints()
@@ -233,6 +244,25 @@ mod sys {
     /// Nazwa urządzenia w Ustawieniach (PKEY_Device_FriendlyName).
     const FRIENDLY_NAME: PROPERTYKEY =
         PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+
+    /// PKEY_Device_EnumeratorName: szyna urządzenia (USB, HDAUDIO, BTHENUM...).
+    const ENUMERATOR_NAME: PROPERTYKEY =
+        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 24 };
+
+    /// Domyślne wyjście dźwięku: (nazwa, szyna).
+    pub fn default_output_bus() -> Option<(String, String)> {
+        let e = enumerator().ok()?;
+        // SAFETY: zwykłe wywołania COM.
+        unsafe {
+            let dev = e.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+            let value = store.GetValue(&ENUMERATOR_NAME).ok()?;
+            let text = PropVariantToStringAlloc(&value).ok()?;
+            let bus = text.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(text.0 as _));
+            Some((name_of(&dev), bus))
+        }
+    }
 
     /// Urządzenia, na których program trzyma krótszy okres: domyślne wyjście,
     /// wyjście do komunikacji (słuchawki do rozmów) i domyślny mikrofon.

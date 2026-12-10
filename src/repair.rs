@@ -79,6 +79,11 @@ mod sys {
     const PRIORITY: &str = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
     const MEMORY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
     const TCPIP6: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
+    const KERNEL: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
+    const CI_CONFIG: &str = r"SYSTEM\CurrentControlSet\Control\CI\Config";
+    /// Podgrupa procesora i ustawienie „wyłącz bezczynność procesora” (IDLEDISABLE).
+    const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
+    const IDLE_DISABLE: &str = "5d76a2ca-e8c0-402f-a133-2158492d58ad";
 
     /// Uruchamia program systemowy bez okna konsoli i zwraca jego wynik.
     fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -192,6 +197,75 @@ mod sys {
             ),
             true,
         ));
+        out.extend(dword(
+            "blocklist",
+            tr("Lista zablokowanych sterowników Windows", "Windows vulnerable driver blocklist"),
+            CI_CONFIG,
+            "VulnerableDriverBlocklistEnable",
+            |v| v == 0,
+            Some(1),
+            tr(
+                "Windows blokuje sterowniki ze znanymi lukami, przez które inny program może przejąć jądro systemu. Poradniki wyłączają tę listę, żeby działały narzędzia zapisujące wprost do sprzętu (np. zmiana moderacji przerwań USB). Dla opóźnień w grach nie ma to znaczenia, a obniża bezpieczeństwo. Po włączeniu starsze narzędzia używające takich sterowników (np. WinRing0) mogą przestać działać.",
+                "Windows blocks drivers with known holes through which another program can take over the system kernel. Guides turn this list off so that tools writing straight to hardware work (e.g. changing USB interrupt moderation). It does not matter for latency in games and it lowers security. After turning it on, older tools that use such drivers (e.g. WinRing0) may stop working.",
+            ),
+            true,
+        ));
+        out.extend(dword(
+            "paging_executive",
+            "DisablePagingExecutive",
+            MEMORY,
+            "DisablePagingExecutive",
+            |v| v == 1,
+            Some(0),
+            tr(
+                "Zabrania przenoszenia kodu jądra do pliku stronicowania. Ustawienie z czasów Windows Server 2003; przy dzisiejszej ilości pamięci nic nie zmienia i nie ma pomiarów korzyści.",
+                "Forbids moving kernel code to the page file. A setting from the Windows Server 2003 era; with today's amounts of memory it changes nothing and there are no measurements of a benefit.",
+            ),
+            true,
+        ));
+        out.extend(dword(
+            "global_timer",
+            "GlobalTimerResolutionRequests",
+            KERNEL,
+            "GlobalTimerResolutionRequests",
+            |v| v == 1,
+            None,
+            tr(
+                "Przywraca stare zachowanie, w którym jeden program podnosi dokładność zegara wszystkim. Poprawia tylko dokładność usypiania wątków; pomiarów lepszych czasów klatek nie ma, a autorzy narzędzia i badacze zegara Windows odradzają to poza testami. Gry same proszą o dokładny zegar.",
+                "Restores the old behaviour in which one program raises the timer resolution for everyone. It only improves thread sleep precision; there are no measurements of better frame times, and the tool's authors and Windows timer researchers advise against it outside testing. Games ask for a precise timer themselves.",
+            ),
+            true,
+        ));
+        out.extend(dword(
+            "thread_dpc",
+            "ThreadDpcEnable",
+            KERNEL,
+            "ThreadDpcEnable",
+            |v| v == 0,
+            None,
+            tr(
+                "Wyłącza wątkowe procedury DPC. Microsoft opisuje to jako opcję do debugowania: wątkowe DPC istnieją po to, żeby zmniejszać opóźnienia, a sterowniki sieci i USB i tak ich nie używają.",
+                "Turns off threaded DPCs. Microsoft describes this as a debugging option: threaded DPCs exist to reduce latency, and network and USB drivers do not use them anyway.",
+            ),
+            true,
+        ));
+        // Wyłączona bezczynność procesora zostawiona na stałe w planie zasilania.
+        {
+            use crate::tune::power::{self, Guid};
+            if power::read_ac(&Guid::parse(SUB_PROCESSOR), &Guid::parse(IDLE_DISABLE)) == Some(1) {
+                out.push(Finding {
+                    key: "idle_disable",
+                    name: tr("Wyłączona bezczynność procesora (IDLEDISABLE)", "Processor idle disabled (IDLEDISABLE)").to_owned(),
+                    current: tr("włączone w aktywnym planie zasilania", "on in the active power plan").to_owned(),
+                    default: tr("przywróci stany bezczynności w aktywnym planie", "restores idle states in the active plan").to_owned(),
+                    why: tr(
+                        "Każdy rdzeń kręci pustą pętlę zamiast zasypiać: procesor stale pobiera pełną moc, grzeje się i traci taktowanie turbo. Jedyny kontrolowany test w grach nie pokazał różnicy w czasach klatek.",
+                        "Every core spins an empty loop instead of sleeping: the processor draws full power all the time, runs hot and loses turbo clock speed. The only controlled test in games showed no difference in frame times.",
+                    ),
+                    restart: false,
+                });
+            }
+        }
         // Automatyczne strojenie okna TCP: nazwy poziomów nie są tłumaczone.
         if let Ok(level) = crate::tune::powershell("(Get-NetTCPSetting -SettingName Internet -ErrorAction Stop).AutoTuningLevelLocal") {
             let level = level.trim().to_owned();
@@ -239,6 +313,14 @@ mod sys {
             "mitigations" => reg::set_dword(HKLM, MEMORY, "FeatureSettingsOverride", None),
             "mitigations_mask" => reg::set_dword(HKLM, MEMORY, "FeatureSettingsOverrideMask", None),
             "ipv6" => reg::set_dword(HKLM, TCPIP6, "DisabledComponents", None),
+            "blocklist" => reg::set_dword(HKLM, CI_CONFIG, "VulnerableDriverBlocklistEnable", Some(1)),
+            "paging_executive" => reg::set_dword(HKLM, MEMORY, "DisablePagingExecutive", Some(0)),
+            "global_timer" => reg::set_dword(HKLM, KERNEL, "GlobalTimerResolutionRequests", None),
+            "thread_dpc" => reg::set_dword(HKLM, KERNEL, "ThreadDpcEnable", None),
+            "idle_disable" => {
+                use crate::tune::power::{self, Guid};
+                power::write_ac(&Guid::parse(SUB_PROCESSOR), &Guid::parse(IDLE_DISABLE), 0)
+            }
             "autotuning" => run("netsh", &["interface", "tcp", "set", "global", "autotuninglevel=normal"]).map(|_| ()),
             option if BCD_OPTIONS.contains(&option) => run("bcdedit", &["/deletevalue", "{current}", option]).map(|_| ()),
             other => Err(format!("{other}?")),
@@ -308,8 +390,8 @@ impl Panel {
         ui.label(RichText::new(tr("Naprawa po programach do \"optymalizacji\"", "Repair after \"optimizer\" programs")).strong().color(accent()));
         ui.label(
             RichText::new(tr(
-                "Sprawdza ustawienia Windows, które zmieniają popularne paczki poprawek, a które według dokumentacji Microsoftu szkodzą, nic nie robią albo służą tylko do debugowania: opcje rozruchu zegara, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, wyłączone zabezpieczenia procesora, wyłączone IPv6 i strojenie TCP. Niczego nie zmienia, dopóki nie klikniesz przywrócenia; poprzednie wartości zapisuje w pliku repair-backup.json obok programu.",
-                "Checks the Windows settings that popular tweak packs change and that, according to Microsoft's documentation, do harm, do nothing or are meant for debugging only: clock boot options, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, disabled processor protections, disabled IPv6 and TCP tuning. Nothing is changed until you click restore; the previous values are saved to repair-backup.json next to the program.",
+                "Sprawdza ustawienia Windows, które zmieniają popularne paczki poprawek, a które według dokumentacji Microsoftu szkodzą, nic nie robią albo służą tylko do debugowania: opcje rozruchu zegara, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, wyłączone zabezpieczenia procesora, wyłączona lista zablokowanych sterowników, globalny zegar, wyłączona bezczynność procesora, wyłączone IPv6 i strojenie TCP. Niczego nie zmienia, dopóki nie klikniesz przywrócenia; poprzednie wartości zapisuje w pliku repair-backup.json obok programu.",
+                "Checks the Windows settings that popular tweak packs change and that, according to Microsoft's documentation, do harm, do nothing or are meant for debugging only: clock boot options, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, disabled processor protections, the disabled vulnerable driver blocklist, the global timer, disabled processor idle, disabled IPv6 and TCP tuning. Nothing is changed until you click restore; the previous values are saved to repair-backup.json next to the program.",
             ))
             .small()
             .color(muted()),
