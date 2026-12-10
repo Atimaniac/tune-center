@@ -1627,12 +1627,17 @@ mod sys {
 
         /// Lekki pomiar dla OSD: tylko zdarzenia o wyświetlonych klatkach i
         /// pamięć na ostatnie kilka minut gry. Działa obok pełnego pomiaru.
-        pub fn start_light() -> Result<Self, String> {
+        /// `reflex` - także znaczniki NVIDIA Reflex (dla OSD).
+        pub fn start_light(reflex: bool) -> Result<Self, String> {
             let mut freq = 0i64;
             unsafe { QueryPerformanceFrequency(&mut freq) };
             let collector = Arc::new(Mutex::new(Collector::with_cap(1000.0 / freq.max(1) as f64, 2 * super::BRIEF_FRAMES)));
             let mut trace = Self { collector, sessions: Vec::new(), watch: None };
             let (handle, consumer) = open(LIGHT, &trace.collector)?;
+            if reflex {
+                // SAFETY: uchwyt działającej sesji; niepowodzenie zostawia sam pomiar klatek.
+                let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, u64::MAX, 0, 0, None) };
+            }
             trace.sessions.push((LIGHT, handle, consumer));
             Ok(trace)
         }
@@ -1707,6 +1712,11 @@ pub fn brief_of(c: &Collector, pids: &[u32]) -> Option<Brief> {
     let frames = c.frames(pid);
     let tail = &frames[frames.len().saturating_sub(BRIEF_FRAMES)..];
     Some(Brief { fps: c.recent_fps(pid, 1000.0), low1: stats(tail).low1, hitches: c.hitch_count(pid) })
+}
+
+/// Znaczniki NVIDIA Reflex procesów `pids` od startu pomiaru: (wszystkie, Frame Warp).
+pub fn reflex_of(c: &Collector, pids: &[u32]) -> (u64, u64) {
+    pids.iter().map(|pid| c.context.latency.marker_counts(*pid)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
 /// Odczyt dla OSD.
@@ -2042,6 +2052,13 @@ impl Meter {
         brief_of(&c, pids)
     }
 
+    /// Znaczniki NVIDIA Reflex procesów `pids` w trwającym pomiarze.
+    pub fn reflex(&self, pids: &[u32]) -> Option<(u64, u64)> {
+        let trace = self.trace.as_ref()?;
+        let c = trace.collector.lock().ok()?;
+        Some(reflex_of(&c, pids))
+    }
+
     /// Kończy pomiar i zapisuje go w historii (gdy zebrano klatki).
     /// `setup` - opis włączonych opcji programu, do porównań.
     pub fn stop(&mut self, setup: &str) -> Option<Run> {
@@ -2146,7 +2163,7 @@ mod tests {
     #[test]
     #[ignore]
     fn fps_light_live() {
-        let light = Trace::start_light().expect("light trace");
+        let light = Trace::start_light(false).expect("light trace");
         let full = Trace::start().expect("full trace next to the light one");
         std::thread::sleep(std::time::Duration::from_secs(3));
         let counts = |t: &Trace| t.collector.lock().unwrap().counts().iter().map(|(_, n)| *n).sum::<usize>();
@@ -2157,7 +2174,7 @@ mod tests {
         drop(full);
         drop(light);
         // Ponowny start działa, czyli sesja została zamknięta.
-        drop(Trace::start_light().expect("restart"));
+        drop(Trace::start_light(true).expect("restart"));
     }
 
     #[test]

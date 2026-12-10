@@ -133,11 +133,13 @@ pub struct Items {
     pub gpu_mem: bool,
     pub cpu_temp: bool,
     pub dlss: bool,
+    /// NVIDIA Reflex: czy gra wysyła jego znaczniki i czy pracuje Frame Warp.
+    pub reflex: bool,
 }
 
 impl Default for Items {
     fn default() -> Self {
-        Self { fps: true, low: true, hitches: true, gpu_usage: true, gpu_temp: true, gpu_mem: true, cpu_temp: true, dlss: true }
+        Self { fps: true, low: true, hitches: true, gpu_usage: true, gpu_temp: true, gpu_mem: true, cpu_temp: true, dlss: true, reflex: true }
     }
 }
 
@@ -185,6 +187,96 @@ pub struct Data {
     /// generowanie klatek, Ray Reconstruction, Neural Rendering (np. "4.5" /
     /// "310.5.0", "FG 4" / "310.4.0"); pusto - gra go nie używa.
     pub dlss: Vec<Dlss>,
+    /// NVIDIA Reflex w grze i wersja jego biblioteki (np. "SL 2.14.1").
+    pub reflex: Reflex,
+    pub reflex_lib: Option<String>,
+}
+
+/// NVIDIA Reflex w grze, rozpoznany po znacznikach, które gra wysyła do
+/// systemu (te same, z których liczone jest PC Latency).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reflex {
+    /// Brak odczytu (pomiar nie działa albo dopiero ruszył).
+    #[default]
+    Unknown,
+    /// Gra nie wysyła znaczników.
+    Absent,
+    /// Znaczniki Reflex bez Frame Warp.
+    Present,
+    /// Reflex 2: znaczniki Frame Warp w ostatnich sekundach.
+    FrameWarp,
+}
+
+/// Wartości grupy REFLEX: wersja ("1", "2 Frame Warp", "brak", "--") i -
+/// gdy gra go ma - wersja biblioteki.
+pub fn reflex_values(state: Reflex, lib: Option<&str>) -> Vec<String> {
+    let mut out = vec![match state {
+        Reflex::Unknown => "--".to_owned(),
+        Reflex::Absent => tr("brak", "none").to_owned(),
+        Reflex::Present => "1".to_owned(),
+        Reflex::FrameWarp => "2 Frame Warp".to_owned(),
+    }];
+    if matches!(state, Reflex::Present | Reflex::FrameWarp) {
+        out.extend(lib.map(str::to_owned));
+    }
+    out
+}
+
+/// Stan Reflex z liczników znaczników. `markers` i `warp` - ile sekund temu
+/// przyszedł ostatni znacznik (dowolny i Frame Warp), `watched` - od ilu
+/// sekund trwa odczyt. Znaczniki liczą się przez 3 s; "brak" dopiero po 5 s
+/// odczytu bez żadnego znacznika.
+pub fn reflex_state(markers: Option<f32>, warp: Option<f32>, watched: Option<f32>) -> Reflex {
+    const FRESH: f32 = 3.0;
+    let Some(watched) = watched else { return Reflex::Unknown };
+    if warp.is_some_and(|s| s <= FRESH) {
+        Reflex::FrameWarp
+    } else if markers.is_some_and(|s| s <= FRESH) {
+        Reflex::Present
+    } else if watched >= 5.0 {
+        Reflex::Absent
+    } else {
+        Reflex::Unknown
+    }
+}
+
+/// Biblioteka Reflex ze Streamline: 0 - `sl.reflex.dll`, 1 - `sl.pcl.dll`; po
+/// nazwie pliku albo - dla nowszej kopii pobranej przez sterownik NVIDIA - po
+/// folderze w `NVIDIA\NGX\models` (`sl_reflex_0`, `sl_pcl_0`).
+fn reflex_lib_kind(path: &str) -> Option<u8> {
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    match lower.rsplit('\\').next() {
+        Some("sl.reflex.dll") => return Some(0),
+        Some("sl.pcl.dll") => return Some(1),
+        _ => {}
+    }
+    let rest = &lower[lower.find("\\ngx\\models\\")? + "\\ngx\\models\\".len()..];
+    let folder = rest.split('\\').next()?;
+    if folder.starts_with("sl_reflex") {
+        Some(0)
+    } else if folder.starts_with("sl_pcl") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn is_reflex_lib(path: &str) -> bool {
+    reflex_lib_kind(path).is_some()
+}
+
+/// Wersja biblioteki Reflex wczytanej przez grę: Streamline (`sl.reflex.dll`,
+/// w nowszych wydaniach znaczniki wysyła `sl.pcl.dll`) jako "SL 2.14.1";
+/// przy kilku kopiach (plik gry i nowsza pobrana przez sterownik) - najnowsza;
+/// `None` - gra nie używa Streamline albo plik nie podaje wersji.
+pub fn reflex_lib(modules: &[String], version: &dyn Fn(&str) -> Option<[u16; 4]>) -> Option<String> {
+    for wanted in [0u8, 1] {
+        let found = modules.iter().filter(|m| reflex_lib_kind(m) == Some(wanted)).filter_map(|m| version(m)).max();
+        if let Some(v) = found {
+            return Some(format!("SL {}.{}.{}", v[0], v[1], v[2]));
+        }
+    }
+    None
 }
 
 /// Odczyty czujników przekazywane z programu.
@@ -239,6 +331,9 @@ pub fn groups(items: &Items, d: &Data) -> Vec<Group> {
     }
     if items.dlss {
         add("DLSS", d.dlss.iter().map(|v| v.shown.clone()).collect());
+    }
+    if items.reflex {
+        add("REFLEX", reflex_values(d.reflex, d.reflex_lib.as_deref()));
     }
     out
 }
@@ -340,6 +435,8 @@ struct Game {
     pids: Vec<u32>,
     /// DLSS używany przez grę (wartości grupy DLSS na nakładce).
     dlss: Vec<Dlss>,
+    /// Wersja biblioteki Reflex wczytanej przez grę.
+    reflex_lib: Option<String>,
 }
 
 #[derive(Default)]
@@ -453,17 +550,17 @@ fn dlss_now(
     dir: &std::path::Path,
     versions: &mut std::collections::HashMap<String, Option<[u16; 4]>>,
     folder: &mut Option<Vec<Dlss>>,
-) -> Vec<Dlss> {
+) -> (Vec<Dlss>, Option<String>) {
     let mut modules = Vec::new();
     let mut readable = false;
     for pid in pids {
         if let Some(list) = crate::hitch_apps::sys::modules(*pid) {
             readable = true;
-            modules.extend(list.into_iter().filter(|m| dlss_kind(m).is_some()));
+            modules.extend(list.into_iter().filter(|m| dlss_kind(m).is_some() || is_reflex_lib(m)));
         }
     }
     if !readable {
-        return folder.get_or_insert_with(|| dlss_in_folder(dir)).clone();
+        return (folder.get_or_insert_with(|| dlss_in_folder(dir)).clone(), None);
     }
     for m in &modules {
         if !versions.contains_key(m) {
@@ -471,7 +568,8 @@ fn dlss_now(
             versions.insert(m.clone(), v);
         }
     }
-    dlss_values(&modules, &|m| versions.get(m).copied().flatten())
+    let version = |m: &str| versions.get(m).copied().flatten();
+    (dlss_values(&modules, &version), reflex_lib(&modules, &version))
 }
 
 /// Gra spoza bibliotek sklepów, rozpoznana po oknie na pierwszym planie.
@@ -595,8 +693,8 @@ fn watch(shared: &Mutex<Shared>) {
             }
             // DLSS sprawdzany przy każdym obiegu: gra wczytuje go dopiero
             // po włączeniu w ustawieniach.
-            let dlss = dlss_now(&pids, dir, &mut versions, &mut folder);
-            Game { name: name.clone(), pids, dlss }
+            let (dlss, reflex_lib) = dlss_now(&pids, dir, &mut versions, &mut folder);
+            Game { name: name.clone(), pids, dlss, reflex_lib }
         });
         if game.is_none() {
             // Po zamknięciu gry wszystko jest czytane od nowa (biblioteka
@@ -620,6 +718,13 @@ pub struct Osd {
     trace: Option<crate::fps::Trace>,
     /// Kiedy wolno ponowić nieudane uruchomienie pomiaru.
     trace_retry: Option<Instant>,
+    /// Własny pomiar czyta też znaczniki NVIDIA Reflex.
+    trace_reflex: bool,
+    /// Reflex: liczniki znaczników z poprzedniego odczytu, chwile ostatniego
+    /// znacznika (dowolnego i Frame Warp) i początek odczytu tej gry.
+    reflex_counts: (u64, u64),
+    reflex_at: (Option<Instant>, Option<Instant>),
+    reflex_since: Option<(Vec<u32>, Instant)>,
     ticked: Option<Instant>,
     /// Kiedy ostatnio rysowano stronę OSD (porzucone wybieranie skrótu).
     ui_seen: Option<Instant>,
@@ -649,6 +754,8 @@ fn sample() -> Data {
         gpu_mem_mb: Some(7372),
         cpu_temp: Some(71.0),
         dlss: vec![Dlss::new(upscalers::Kind::Dlss, "", Some([310, 5, 0, 0])), Dlss::new(upscalers::Kind::DlssFg, "FG ", Some([310, 6, 0, 0]))],
+        reflex: Reflex::Present,
+        reflex_lib: Some("SL 2.14.1".to_owned()),
     }
 }
 
@@ -666,7 +773,7 @@ impl Osd {
         crate::spawn("osd-window", move || sys::run(&window, &repaint));
         let watcher = shared.clone();
         crate::spawn("osd-games", move || watch(&watcher));
-        Self { shared, capturing: false, note: None, trace: None, trace_retry: None, ticked: None, ui_seen: None, indicator: None, dirty: false, preview: None, disabled, remote: false, live: None }
+        Self { shared, capturing: false, note: None, trace: None, trace_retry: None, trace_reflex: false, reflex_counts: (0, 0), reflex_at: (None, None), reflex_since: None, ticked: None, ui_seen: None, indicator: None, dirty: false, preview: None, disabled, remote: false, live: None }
     }
 
     /// Drugi ekran odbiera (`true`) albo przestał odbierać odczyty.
@@ -712,12 +819,18 @@ impl Osd {
         }
         // Klatki: z pomiaru strony FPS, gdy działa; inaczej własny lekki
         // pomiar samych klatek, tylko na czas gry.
-        let own = game.is_some() && wants_frames && elevated && !meter.running();
-        if !own {
+        let wants_reflex = s.enabled && s.items.reflex;
+        let own = game.is_some() && (wants_frames || wants_reflex) && elevated && !meter.running();
+        // Zmiana wyboru Reflex: pomiar rusza od nowa z właściwym zestawem źródeł.
+        if !own || (self.trace.is_some() && self.trace_reflex != wants_reflex) {
             self.trace = None;
-        } else if self.trace.is_none() && self.trace_retry.is_none_or(|at| Instant::now() >= at) {
-            match crate::fps::Trace::start_light() {
-                Ok(t) => self.trace = Some(t),
+        }
+        if own && self.trace.is_none() && self.trace_retry.is_none_or(|at| Instant::now() >= at) {
+            match crate::fps::Trace::start_light(wants_reflex) {
+                Ok(t) => {
+                    self.trace = Some(t);
+                    self.trace_reflex = wants_reflex;
+                }
                 // Nieudany start ponawiany co pół minuty, nie co odświeżenie.
                 Err(_) => self.trace_retry = Some(Instant::now() + Duration::from_secs(30)),
             }
@@ -729,6 +842,12 @@ impl Osd {
                     None => meter.brief(&g.pids),
                 }
                 .filter(|_| wants_frames);
+                let counts = match &self.trace {
+                    Some(t) => t.collector.lock().ok().map(|c| crate::fps::reflex_of(&c, &g.pids)),
+                    None => meter.reflex(&g.pids),
+                }
+                .filter(|_| wants_reflex);
+                let reflex = self.reflex_now(&g.pids, counts);
                 Some(Data {
                     fps: brief.map(|b| b.fps),
                     low: brief.map(|b| b.low1).filter(|v| *v > 0.0),
@@ -738,6 +857,8 @@ impl Osd {
                     gpu_mem_mb: sensors.gpu_mem_mb,
                     cpu_temp: sensors.cpu_temp,
                     dlss: g.dlss.clone(),
+                    reflex,
+                    reflex_lib: g.reflex_lib.clone(),
                 })
             }
             None => None,
@@ -767,6 +888,31 @@ impl Osd {
             }
         }
         toggled
+    }
+
+    /// Stan Reflex gry `pids` z liczników znaczników trwającego pomiaru
+    /// (`None` - pomiar ich nie czyta).
+    fn reflex_now(&mut self, pids: &[u32], counts: Option<(u64, u64)>) -> Reflex {
+        let Some((markers, warp)) = counts else {
+            self.reflex_since = None;
+            return Reflex::Unknown;
+        };
+        let now = Instant::now();
+        // Inna gra albo pomiar uruchomiony od nowa (liczniki spadły): odczyt od zera.
+        if self.reflex_since.as_ref().is_none_or(|(p, _)| p.as_slice() != pids) || markers < self.reflex_counts.0 {
+            self.reflex_since = Some((pids.to_vec(), now));
+            self.reflex_counts = (0, 0);
+            self.reflex_at = (None, None);
+        }
+        if markers > self.reflex_counts.0 {
+            self.reflex_at.0 = Some(now);
+        }
+        if warp > self.reflex_counts.1 {
+            self.reflex_at.1 = Some(now);
+        }
+        self.reflex_counts = (markers, warp);
+        let ago = |t: Option<Instant>| t.map(|t| now.duration_since(t).as_secs_f32());
+        reflex_state(ago(self.reflex_at.0), ago(self.reflex_at.1), ago(self.reflex_since.as_ref().map(|(_, t)| *t)))
     }
 
     /// Wiersz skrótu; `true`, gdy skrót się zmienił.
@@ -900,6 +1046,10 @@ impl Osd {
             ui.checkbox(&mut s.items.dlss, "DLSS").on_hover_text(tr(
                 "Pokazuje się sam, gdy gra używa DLSS - bez żadnego skrótu: generacja DLSS (np. 4, 4.5) według wersji biblioteki, którą gra faktycznie wczytała (także nowszej, podmienionej przez sterownik NVIDIA), a obok FG (generowanie klatek), RR (Ray Reconstruction) i NR (DLSS 5 Neural Rendering), gdy są włączone. Dokładne wersje plików są na drugim ekranie i w tabeli bibliotek skalowania. Gra wczytuje DLSS po włączeniu go w swoich ustawieniach. Gry z anti-cheatem ukrywają listę bibliotek - wtedy to wersja z pliku w folderze gry.",
                 "Appears by itself when the game uses DLSS - no shortcut needed: the DLSS generation (e.g. 4, 4.5) from the version of the library the game actually loaded (also a newer one swapped in by the NVIDIA driver), plus FG (frame generation), RR (Ray Reconstruction) and NR (DLSS 5 Neural Rendering) when they are on. The exact file versions are on the second screen and in the upscaler library table. A game loads DLSS once it is turned on in its settings. Games with anti-cheat hide their library list - then it is the version of the file in the game folder.",
+            ));
+            ui.checkbox(&mut s.items.reflex, "Reflex").on_hover_text(tr(
+                "NVIDIA Reflex w grze, rozpoznany po znacznikach, które gra wysyła do systemu: „1” - zwykły Reflex, „2 Frame Warp” - Reflex 2 z przesuwaniem klatki tuż przed wyświetleniem (pokazywany tylko wtedy, gdy Frame Warp faktycznie pracuje), „brak” - gra ich nie wysyła. Obok wersja biblioteki Streamline, jeśli gra jej używa. Gra wysyła znaczniki także wtedy, gdy Reflex jest wyłączony w jej ustawieniach, więc „1” znaczy „gra ma Reflex” - włącz go w opcjach gry. Do gry nic nie jest wstrzykiwane. Wymaga uprawnień administratora.",
+                "NVIDIA Reflex in the game, recognised by the markers the game sends to the system: \"1\" - regular Reflex, \"2 Frame Warp\" - Reflex 2 moving the frame right before display (shown only while Frame Warp is actually working), \"none\" - the game sends none. Next to it the Streamline library version, if the game uses it. A game sends the markers also when Reflex is turned off in its settings, so \"1\" means \"the game has Reflex\" - turn it on in the game options. Nothing is injected into the game. Needs administrator rights.",
             ));
         });
 
@@ -1437,7 +1587,7 @@ mod tests {
         if let Some(o) = other_game(&processes, &mut None, &mut std::collections::HashMap::new()) {
             let (mut versions, mut folder) = (std::collections::HashMap::new(), None);
             let values = dlss_now(&[o.pid], &o.dir, &mut versions, &mut folder);
-            eprintln!("outside stores: {o:?}, DLSS {values:?} = {}", dlss_text(&values));
+            eprintln!("outside stores: {o:?}, DLSS {values:?} = {}", dlss_text(&values.0));
         }
     }
 
@@ -1451,7 +1601,81 @@ mod tests {
             gpu_mem_mb: Some(7372),
             cpu_temp: Some(71.0),
             dlss: vec![Dlss::new(upscalers::Kind::Dlss, "", Some([310, 4, 0, 0])), Dlss::new(upscalers::Kind::DlssFg, "FG ", Some([310, 4, 0, 0]))],
+            reflex: Reflex::FrameWarp,
+            reflex_lib: Some("SL 2.14.1".to_owned()),
         }
+    }
+
+    /// Reflex działającej gry: `TC_REFLEX_EXE=nazwa cargo test osd_reflex_live -- --ignored --nocapture`
+    /// (administrator; gra musi już działać).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn osd_reflex_live() {
+        let want = std::env::var("TC_REFLEX_EXE").unwrap_or_default().to_lowercase();
+        let pids: Vec<u32> = crate::game_watch::process_list().into_iter().filter(|(_, p)| !want.is_empty() && p.to_lowercase().contains(&want)).map(|(pid, _)| pid).collect();
+        eprintln!("procesy: {pids:?}");
+        let mut versions = std::collections::HashMap::new();
+        let mut folder = None;
+        let (dlss, lib) = dlss_now(&pids, std::path::Path::new("."), &mut versions, &mut folder);
+        eprintln!("DLSS {dlss:?}, biblioteka Reflex {lib:?}");
+        let trace = crate::fps::Trace::start_light(true).expect("trace");
+        let mut osd = Osd::start(None, || {});
+        let cpu_ms = || {
+            use windows::Win32::Foundation::FILETIME;
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            // SAFETY: wskaźniki na zmienne lokalne.
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) }.ok();
+            let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+            t(k) + t(u)
+        };
+        let cpu_start = cpu_ms();
+        for i in 0..12 {
+            std::thread::sleep(Duration::from_secs(1));
+            let counts = trace.collector.lock().ok().map(|c| crate::fps::reflex_of(&c, &pids));
+            let state = osd.reflex_now(&pids, counts);
+            eprintln!("{i}: znaczniki {counts:?} -> {state:?} {:?}", reflex_values(state, lib.as_deref()));
+        }
+        eprintln!("procesor przez 12 s: {:.0} ms", cpu_ms() - cpu_start);
+    }
+
+    #[test]
+    fn reflex_from_markers() {
+        // Pomiar nie czyta znaczników albo dopiero ruszył: brak odczytu.
+        assert_eq!(reflex_state(None, None, None), Reflex::Unknown);
+        assert_eq!(reflex_state(None, None, Some(2.0)), Reflex::Unknown);
+        // 5 s odczytu bez znacznika: gra nie ma Reflex.
+        assert_eq!(reflex_state(None, None, Some(6.0)), Reflex::Absent);
+        // Świeże znaczniki: Reflex; świeże znaczniki Frame Warp: Reflex 2.
+        assert_eq!(reflex_state(Some(0.4), None, Some(1.0)), Reflex::Present);
+        assert_eq!(reflex_state(Some(0.1), Some(0.2), Some(30.0)), Reflex::FrameWarp);
+        // Frame Warp wyłączony w grze: po 3 s wraca zwykły Reflex.
+        assert_eq!(reflex_state(Some(0.1), Some(8.0), Some(30.0)), Reflex::Present);
+        // Znaczniki ustały (menu, gra zamknęła Reflex): brak.
+        assert_eq!(reflex_state(Some(9.0), Some(20.0), Some(60.0)), Reflex::Absent);
+    }
+
+    #[test]
+    fn reflex_text_and_library() {
+        assert_eq!(reflex_values(Reflex::Unknown, Some("SL 2.14.1")), vec!["--"]);
+        assert_eq!(reflex_values(Reflex::Present, None), vec!["1"]);
+        assert_eq!(reflex_values(Reflex::FrameWarp, Some("SL 2.14.1")), vec!["2 Frame Warp", "SL 2.14.1"]);
+        assert_eq!(reflex_values(Reflex::Absent, Some("SL 2.14.1")).len(), 1);
+        let modules = vec![r"D:\Gra\Engine\sl.interposer.dll".to_owned(), r"D:\Gra\Engine\SL.Reflex.dll".to_owned(), r"D:\Gra\Engine\sl.pcl.dll".to_owned()];
+        let version = |m: &str| if m.to_lowercase().ends_with("sl.reflex.dll") { Some([2, 7, 30, 0]) } else { Some([2, 14, 1, 0]) };
+        assert_eq!(reflex_lib(&modules, &version), Some("SL 2.7.30".to_owned()));
+        assert_eq!(reflex_lib(&modules[2..], &version), Some("SL 2.14.1".to_owned()));
+        assert_eq!(reflex_lib(&modules[..1], &version), None);
+        assert!(is_reflex_lib("C:/x/sl.pcl.dll") && !is_reflex_lib("C:/x/nvngx_dlss.dll"));
+        // Kopia pobrana przez sterownik: rozpoznana po folderze, nowsza wygrywa z plikiem gry.
+        let ota = r"C:\ProgramData\NVIDIA\NGX\models\sl_reflex_0\versions\134672\files\1B0_E658703.dll".to_owned();
+        assert_eq!(reflex_lib_kind(&ota), Some(0));
+        assert_eq!(reflex_lib_kind(r"C:\ProgramData\NVIDIA\NGX\models\sl_pcl_0\versions\1\files\a.dll"), Some(1));
+        assert_eq!(reflex_lib_kind(r"C:\ProgramData\NVIDIA\NGX\models\sl_dlss_g_0\versions\1\files\a.dll"), None);
+        let both = vec![modules[1].clone(), ota.clone()];
+        let v = |m: &str| if m == ota { Some([2, 14, 16, 0]) } else { Some([2, 7, 3, 0]) };
+        assert_eq!(reflex_lib(&both, &v), Some("SL 2.14.16".to_owned()));
     }
 
     #[test]
@@ -1464,6 +1688,7 @@ mod tests {
         assert_eq!(flat[3], ("GPU".into(), "97 %|64 °C|7.2 GB".into()));
         assert_eq!(flat[4], ("CPU".into(), "71 °C".into()));
         assert_eq!(flat[5], ("DLSS".into(), "4|FG 4".into()));
+        assert_eq!(flat[6], ("REFLEX".into(), "2 Frame Warp|SL 2.14.1".into()));
     }
 
     #[test]
@@ -1471,10 +1696,13 @@ mod tests {
         // Wyłączone pozycje znikają; grupa GPU bez pozycji też.
         let items = Items { low: false, hitches: false, gpu_usage: false, gpu_temp: false, gpu_mem: false, ..Items::default() };
         let labels: Vec<String> = groups(&items, &data()).into_iter().map(|g| g.label).collect();
-        assert_eq!(labels, vec!["FPS", "CPU", "DLSS"]);
+        assert_eq!(labels, vec!["FPS", "CPU", "DLSS", "REFLEX"]);
         // Brak odczytu to "--"; gra bez DLSS nie ma wiersza DLSS.
         let g = groups(&Items::default(), &Data::default());
         assert!(g.iter().all(|g| g.label != "DLSS"));
+        // Reflex bez odczytu to "--"; wyłączony w ustawieniach znika.
+        assert_eq!(g.last().map(|g| (g.label.as_str(), g.values.clone())), Some(("REFLEX", vec!["--".to_owned()])));
+        assert!(groups(&Items { reflex: false, ..Items::default() }, &data()).iter().all(|g| g.label != "REFLEX"));
         assert_eq!(g[0].values, vec!["--"]);
         assert_eq!(g[3].values, vec!["--", "--", "--"]);
     }
@@ -1485,9 +1713,9 @@ mod tests {
         // Każdy znak ma 10 pikseli szerokości.
         let measure = |t: &str| t.chars().count() as i32 * 10;
         let (texts, (w, h)) = place(&g, Layout::Column, 20, &measure);
-        // Sześć wierszy, nazwy w jednej kolumnie, wartości w drugiej.
-        assert_eq!(texts.len(), 12);
-        assert_eq!(h, 20 + 6 * 25);
+        // Siedem wierszy, nazwy w jednej kolumnie, wartości w drugiej.
+        assert_eq!(texts.len(), 14);
+        assert_eq!(h, 20 + 7 * 25);
         let labels: Vec<&Placed> = texts.iter().filter(|t| t.label).collect();
         let values: Vec<&Placed> = texts.iter().filter(|t| !t.label).collect();
         assert!(labels.iter().all(|t| t.x == 10));

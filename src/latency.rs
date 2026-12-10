@@ -29,6 +29,10 @@ use serde::{Deserialize, Serialize};
 pub const SIMULATION_START: u64 = 0;
 pub const PRESENT_END: u64 = 5;
 pub const PC_LATENCY_PING: u64 = 8;
+/// Znaczniki Reflex 2 Frame Warp (nagłówek NVIDIA `sl_pcl.h`): Present i wysyłka
+/// klatki przesuniętej tuż przed wyświetleniem. Gra wysyła je tylko, gdy Frame
+/// Warp faktycznie pracuje.
+pub const LATE_WARP: [u64; 4] = [15, 16, 18, 19];
 
 /// Klatka czekająca na wyświetlenie dłużej niż tyle jest uznana za
 /// niewyświetloną (zastąpioną nowszą albo bez śledzenia ekranu).
@@ -80,6 +84,9 @@ struct Proc {
     interval_count: u32,
     /// Proces wysłał choć jeden znacznik PCL.
     reflex: bool,
+    /// Liczba wszystkich znaczników i znaczników Frame Warp (dla OSD).
+    markers: u64,
+    warp: u64,
 }
 
 /// Zbieranie znaczników; czasy w taktach licznika (QPC), `ms_per_tick`
@@ -114,6 +121,10 @@ impl Tracker {
         let wait = (DISPLAY_WAIT_MS / ms_per_tick.max(1e-9)) as i64;
         let p = self.procs.entry(pid).or_default();
         p.reflex = true;
+        p.markers += 1;
+        if LATE_WARP.contains(&kind) {
+            p.warp += 1;
+        }
         match kind {
             SIMULATION_START => {
                 if let Some(prev) = p.last_start.filter(|prev| at > *prev) {
@@ -235,6 +246,11 @@ impl Tracker {
                 p.samples.push(sample);
             }
         }
+    }
+
+    /// Liczba znaczników procesu od startu pomiaru: (wszystkie, Frame Warp).
+    pub fn marker_counts(&self, pid: u32) -> (u64, u64) {
+        self.procs.get(&pid).map_or((0, 0), |p| (p.markers, p.warp))
     }
 
     /// Wyniki procesu.
@@ -471,5 +487,29 @@ mod tests {
     fn percentile_of_samples() {
         assert_eq!(percentile(vec![1.0, 2.0, 3.0, 4.0, 100.0], 0.95), Some(100.0));
         assert_eq!(percentile(vec![], 0.5), None);
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn marker_counts_separate_frame_warp() {
+        let mut t = Tracker::default();
+        t.set_tick(0.0001);
+        assert_eq!(t.marker_counts(7), (0, 0));
+        for (i, kind) in [SIMULATION_START, 2, 3, 4, PRESENT_END].into_iter().enumerate() {
+            t.marker(7, 1, kind, 1000 + i as i64);
+        }
+        assert_eq!(t.marker_counts(7), (5, 0));
+        // Znaczniki Frame Warp: Present i wysyłka przesuniętej klatki.
+        for kind in LATE_WARP {
+            t.marker(7, 1, kind, 2000);
+        }
+        // Zbudowanie kamery (17) to nie praca Frame Warp.
+        t.marker(7, 1, 17, 2001);
+        assert_eq!(t.marker_counts(7), (10, 4));
+        assert_eq!(t.marker_counts(8), (0, 0));
     }
 }
