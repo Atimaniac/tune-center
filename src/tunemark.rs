@@ -496,17 +496,43 @@ fn sha256_file(path: &Path, stop: &AtomicBool) -> Result<String, String> {
 pub struct TuneMark {
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
+    /// Wersja z opisu najnowszego wydania (sprawdzana raz na uruchomienie programu).
+    latest: Arc<Mutex<Option<String>>>,
+    checked: Arc<AtomicBool>,
 }
 
 impl TuneMark {
     pub fn new() -> Self {
         let version = installed().map(|(i, _)| i.version);
         let phase = if version.is_some() { Phase::Ready } else { Phase::Missing };
-        Self { state: Arc::new(Mutex::new(State { phase, version, ..Default::default() })), stop: Arc::default() }
+        Self { state: Arc::new(Mutex::new(State { phase, version, ..Default::default() })), stop: Arc::default(), latest: Arc::default(), checked: Arc::default() }
     }
 
     pub fn state(&self) -> State {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Sprawdza w tle wersję najnowszego wydania testu - raz na uruchomienie programu.
+    pub fn check_latest(&self, wake: impl Fn() + Send + Sync + 'static) {
+        if self.checked.swap(true, Relaxed) {
+            return;
+        }
+        let latest = self.latest.clone();
+        std::thread::spawn(move || {
+            if let Ok(m) = fetch_manifest() {
+                if let Ok(mut l) = latest.lock() {
+                    *l = Some(m.version);
+                }
+                wake();
+            }
+        });
+    }
+
+    /// Nowsza wersja testu do pobrania (gdy zainstalowana jest starsza).
+    pub fn update_available(&self) -> Option<String> {
+        let installed = self.state.lock().ok()?.version.clone()?;
+        let latest = self.latest.lock().ok()?.clone()?;
+        newer(&installed, &latest).then_some(latest)
     }
 
     /// Przerywa pobieranie albo zamyka test.
@@ -831,6 +857,14 @@ pub fn is_installed() -> bool {
     installed().is_some()
 }
 
+/// Czy wersja `latest` jest nowsza od `installed`.
+pub fn newer(installed: &str, latest: &str) -> bool {
+    match (crate::update::parse_version(installed), crate::update::parse_version(latest)) {
+        (Some(a), Some(b)) => b > a,
+        _ => false,
+    }
+}
+
 /// Wersja zainstalowanego testu.
 pub fn installed_version() -> Option<String> {
     installed().map(|(info, _)| info.version)
@@ -909,6 +943,12 @@ mod tests {
     }
 
     /// Opis wydania Tune Mark 1.1 tak, jak został opublikowany.
+    #[test]
+    fn newer_version_offers_an_update() {
+        assert!(newer("1.1", "1.3") && newer("1.2", "1.2.1") && newer("1.9", "1.10"));
+        assert!(!newer("1.3", "1.3") && !newer("1.3", "1.2") && !newer("x", "1.3") && !newer("1.3", ""));
+    }
+
     #[test]
     fn reads_the_published_1_1_manifest() {
         let json = r#"{

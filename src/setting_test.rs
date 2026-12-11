@@ -900,6 +900,16 @@ impl Page {
             if !installed {
                 ui.label(RichText::new(tr("Potrzebny jest test Tune Mark - pobierz go w zakładce BENCH.", "The Tune Mark benchmark is needed - download it in the BENCH tab.")).color(warn()));
             }
+            if tunemark::installed_version().is_some_and(|v| !has_reflex(&v)) {
+                ui.label(
+                    RichText::new(tr(
+                        "Test NVIDIA Reflex wymaga Tune Mark 1.2 lub nowszego - zaktualizuj test w zakładce BENCH.",
+                        "The NVIDIA Reflex test needs Tune Mark 1.2 or newer - update the benchmark in the BENCH tab.",
+                    ))
+                    .small()
+                    .color(muted()),
+                );
+            }
             let list = self.list.lock().ok().and_then(|l| l.clone());
             let Some(list) = list else {
                 self.load_list(ui.ctx());

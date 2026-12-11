@@ -311,6 +311,23 @@ impl BenchTab {
                         self.gpu_saved = false;
                         self.gpu.run(move || ctx.request_repaint());
                     }
+                    // Nowsza wersja testu w wydaniach: pobranie zastępuje zainstalowaną.
+                    let wake = ui.ctx().clone();
+                    self.gpu.check_latest(move || wake.request_repaint());
+                    if let Some(v) = self.gpu.update_available() {
+                        ui.add_space(6.0);
+                        let wake = ui.ctx().clone();
+                        if ui
+                            .button(crate::trf!("Aktualizuj Tune Mark do {v}", "Update Tune Mark to {v}"))
+                            .on_hover_text(tr(
+                                "Pobiera nową wersję testu (około 8 GB; na czas instalacji potrzeba około 16 GB wolnego miejsca) i zastępuje nią zainstalowaną. Wyniki zapisane w historii zostają.",
+                                "Downloads the new benchmark version (about 8 GB; about 16 GB of free space is needed while it installs) and replaces the installed one. Results saved in the history stay.",
+                            ))
+                            .clicked()
+                        {
+                            self.gpu.download(move || wake.request_repaint());
+                        }
+                    }
                 } else if theme::primary_button(ui, Some(Icon::Download), tr("Pobierz test GPU", "Download GPU test"), true).clicked() {
                     self.gpu.download(move || ctx.request_repaint());
                 }

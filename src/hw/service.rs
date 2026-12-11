@@ -229,6 +229,53 @@ mod live {
         }
         println!("usb {:?}", s.usb.describe());
     }
+
+    /// Temperatury układu Super I/O pod obciążeniem procesora i po nim - do rozpoznania,
+    /// który czujnik płyty to sekcja zasilania (VRM): `cargo test superio_load_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn superio_load_live() {
+        std::env::set_var("TC_MODULES", r"D:\tune-center-main\dist\modules");
+        let service = Service::open();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sample = |label: &str| {
+            let mut s = service.lock().unwrap();
+            let snap = s.read();
+            let row: Vec<String> = snap.temps.iter().filter(|t| t.id.starts_with("/lpc/") || t.name == "CPU Package").map(|t| format!("{:.1}", t.value.unwrap_or(f32::NAN))).collect();
+            let watts: Vec<String> = snap.powers.iter().map(|p| format!("{:.0}W", p.value.unwrap_or(0.0))).collect();
+            println!("{label} {} | {}", row.join(" "), watts.join(" "));
+        };
+        for i in 0..3 {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            sample(&format!("idle {i}"));
+        }
+        let threads: Vec<_> = (0..std::thread::available_parallelism().map_or(8, |n| n.get()))
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 1.0001f64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        for _ in 0..100_000 {
+                            x = (x * 1.000_001).sqrt() + 0.5;
+                        }
+                    }
+                    std::hint::black_box(x);
+                })
+            })
+            .collect();
+        for i in 0..24 {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            sample(&format!("load {:3}s", (i + 1) * 10));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in threads {
+            let _ = t.join();
+        }
+        for i in 0..15 {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            sample(&format!("cool {:3}s", (i + 1) * 10));
+        }
+    }
 }
 
 #[cfg(test)]
