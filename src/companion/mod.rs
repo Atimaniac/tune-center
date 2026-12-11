@@ -91,6 +91,14 @@ pub fn readings(input: &Input, seen: &mut HashSet<String>) -> Vec<(Metric, Value
         Metric::text("game.dlss", "DLSS", fps),
         d.filter(|d| !d.dlss.is_empty()).map(|d| json!(crate::osd::dlss_text(&d.dlss))).unwrap_or(Value::Null),
     );
+    // NVIDIA Reflex gry: "1", "2 Frame Warp" albo "brak", z wersją biblioteki; bez odczytu - null.
+    always(
+        &mut out,
+        Metric::text("game.reflex", "Reflex", fps),
+        d.filter(|d| d.reflex != crate::osd::Reflex::Unknown)
+            .map(|d| json!(crate::osd::reflex_values(d.reflex, d.reflex_lib.as_deref()).join(" · ")))
+            .unwrap_or(Value::Null),
+    );
 
     // Karta graficzna (wprost ze sterownika).
     let g = input.gpu;
@@ -480,6 +488,11 @@ mod tests {
         let value = |list: &[(Metric, Value)], id: &str| list.iter().find(|(m, _)| m.id == id).map(|(_, v)| v.clone());
         assert_eq!(value(&second, "fps.avg"), Some(json!(144.0)));
         assert_eq!(value(&second, "game.dlss"), Some(json!("4.5 (310.5.0) · FG 4 (310.4.0)")));
+        // Reflex bez odczytu to null; z odczytem - wersja i biblioteka.
+        assert_eq!(value(&second, "game.reflex"), Some(Value::Null));
+        let with_reflex = crate::osd::Data { reflex: crate::osd::Reflex::FrameWarp, reflex_lib: Some("SL 2.14.16".into()), ..data.clone() };
+        let fourth = readings(&input(&gpu, Some(Game { name: "Test", data: &with_reflex }), &temps), &mut seen);
+        assert_eq!(value(&fourth, "game.reflex"), Some(json!("2 Frame Warp · SL 2.14.16")));
         assert_eq!(value(&second, "gpu.hotspot"), Some(json!(80.0)));
 
         // Hotspot znika na chwilę - zostaje w katalogu z wartością null.

@@ -819,7 +819,8 @@ impl Osd {
         }
         // Klatki: z pomiaru strony FPS, gdy działa; inaczej własny lekki
         // pomiar samych klatek, tylko na czas gry.
-        let wants_reflex = s.enabled && s.items.reflex;
+        // Znaczniki Reflex czyta nakładka z włączoną pozycją Reflex albo drugi ekran.
+        let wants_reflex = (s.enabled && s.items.reflex) || self.remote;
         let own = game.is_some() && (wants_frames || wants_reflex) && elevated && !meter.running();
         // Zmiana wyboru Reflex: pomiar rusza od nowa z właściwym zestawem źródeł.
         if !own || (self.trace.is_some() && self.trace_reflex != wants_reflex) {
@@ -1603,6 +1604,29 @@ mod tests {
             dlss: vec![Dlss::new(upscalers::Kind::Dlss, "", Some([310, 4, 0, 0])), Dlss::new(upscalers::Kind::DlssFg, "FG ", Some([310, 4, 0, 0]))],
             reflex: Reflex::FrameWarp,
             reflex_lib: Some("SL 2.14.1".to_owned()),
+        }
+    }
+
+    /// Drugi ekran przy wyłączonej nakładce: czy odczyt Reflex gry dociera do `live`
+    /// (administrator; gra musi już działać na pierwszym planie albo być na liście gier).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn osd_remote_reflex_live() {
+        let mut s = Settings::default();
+        assert!(!s.enabled);
+        let mut osd = Osd::start(Some(s), || {});
+        osd.set_remote(true);
+        let meter = crate::fps::Meter::default();
+        for i in 0..50 {
+            std::thread::sleep(Duration::from_millis(600));
+            osd.tick(&mut s, &meter, Sensors::default(), true);
+            if i % 7 == 6 {
+                match osd.live() {
+                    Some((name, d)) => eprintln!("live: {name} | FPS {:?} | Reflex {:?}", d.fps, reflex_values(d.reflex, d.reflex_lib.as_deref())),
+                    None => eprintln!("live: brak gry"),
+                }
+            }
         }
     }
 

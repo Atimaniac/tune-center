@@ -16,7 +16,7 @@ final class Prefs {
 
     /** Odczyty pokazywane, dopóki użytkownik nic nie wybierze. */
     static final List<String> DEFAULT_IDS = Arrays.asList(
-            "fps.avg", "fps.low1", "gpu.temp", "gpu.usage", "gpu.power", "cpu.temp", "cpu.power", "game.dlss");
+            "fps.avg", "fps.low1", "gpu.temp", "gpu.usage", "gpu.power", "cpu.temp", "cpu.power", "game.dlss", "game.reflex");
 
     private final SharedPreferences p;
 

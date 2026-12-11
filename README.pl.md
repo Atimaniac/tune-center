@@ -1358,7 +1358,7 @@ pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
   administratora; gra może odczytywać to ustawienie tylko przy uruchomieniu -
   wtedy zmiana jest widoczna po ponownym uruchomieniu gry.
 - **Drugi ekran - tablet lub telefon po USB** (na dole strony OSD, domyślnie
-  wyłączony): program udostępnia swoje odczyty (FPS, 1% low, zacięcia, DLSS,
+  wyłączony): program udostępnia swoje odczyty (FPS, 1% low, zacięcia, DLSS, Reflex,
   temperatury, moc, zegary, wentylatory) urządzeniu z Androidem podłączonemu
   kablem. Serwer słucha tylko na tym komputerze (127.0.0.1); program sam
   ustawia na podłączonych urządzeniach `adb reverse`, więc nie trzeba Wi-Fi.

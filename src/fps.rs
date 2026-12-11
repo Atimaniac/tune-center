@@ -1199,7 +1199,12 @@ mod sys {
     const KERNEL: Session =
         Session { name: "TuneCenterFpsKernel", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654361), kernel: true };
     /// Sesja OSD: same klatki, bez plików, DPC i pozostałych źródeł.
-    const LIGHT: Session = Session { name: "TuneCenterOsd", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654362), kernel: false };
+    /// Testy mają własną sesję, żeby nie zabierać jej działającemu programowi.
+    const LIGHT: Session = if cfg!(test) {
+        Session { name: "TuneCenterOsdTest", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654363), kernel: false }
+    } else {
+        Session { name: "TuneCenterOsd", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654362), kernel: false }
+    };
     /// Słowa kluczowe DxgKrnl potrzebne do samych klatek.
     const DXGKRNL_PRESENT_KEYWORDS: u64 = 0x0800_0000 | 0x1;
     /// Milisekundy na takt licznika (bity f64) - do odrzucania krótkich DPC
