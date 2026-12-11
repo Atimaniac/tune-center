@@ -332,6 +332,9 @@ pub struct Options {
     pub cpu_bound: bool,
     /// Po Tune Mark także benchmark procesora (test wszystkich ustawień naraz).
     pub cpu_bench: bool,
+    /// NVIDIA Reflex w Tune Mark (argument `-TCBenchReflex`): 0 - same znaczniki
+    /// opóźnienia, 1 - tryb niskiego opóźnienia; `None` - test bez Reflex.
+    pub reflex: Option<u8>,
 }
 
 /// Jeden przebieg testu z pomiarami w tle.
@@ -343,7 +346,8 @@ fn run_once(opts: Options, stop: &AtomicBool) -> Result<Measure, String> {
     let mut backend = crate::gpu::load_drivers();
     let mut watts = Vec::new();
     let mut last = Instant::now();
-    let args: Vec<String> = if opts.cpu_bound { vec!["-ResX=640".into(), "-ResY=360".into(), "-windowed".into()] } else { Vec::new() };
+    let mut args: Vec<String> = if opts.cpu_bound { vec!["-ResX=640".into(), "-ResY=360".into(), "-windowed".into()] } else { Vec::new() };
+    args.extend(opts.reflex.map(|mode| format!("-TCBenchReflex={mode}")));
     let ran = tunemark::run_blocking_with(stop, RUN_TIMEOUT, &args, || {
         if last.elapsed() < Duration::from_secs(1) {
             return;
@@ -425,6 +429,33 @@ pub struct Candidate {
 
 /// Klucz testu wszystkich ustawień naraz (Tune Center wobec ustawień Windows).
 pub const ALL: &str = "all";
+/// Klucz testu NVIDIA Reflex w Tune Mark: to ustawienie samego testu, w systemie nic się nie zmienia.
+pub const REFLEX: &str = "reflex";
+/// Pierwsza wersja Tune Mark z argumentem `-TCBenchReflex`.
+const REFLEX_SINCE: [u32; 2] = [1, 2];
+
+/// Czy wersja Tune Mark ma Reflex.
+pub fn has_reflex(version: &str) -> bool {
+    crate::update::parse_version(version).is_some_and(|v| v.as_slice() >= REFLEX_SINCE.as_slice())
+}
+
+/// Test Reflex: przebiegi „bez zmiany” wysyłają same znaczniki opóźnienia (Reflex
+/// wyłączony), przebiegi „ze zmianą” włączają tryb niskiego opóźnienia. Dostępny
+/// z Tune Mark od 1.2 na karcie NVIDIA.
+pub fn reflex_candidate(tunemark_version: Option<&str>, nvidia: bool) -> Option<Candidate> {
+    (nvidia && tunemark_version.is_some_and(has_reflex)).then(|| Candidate {
+        key: REFLEX.to_owned(),
+        name: tr("NVIDIA Reflex w Tune Mark (wyłączony wobec włączonego)", "NVIDIA Reflex in Tune Mark (off versus on)").to_owned(),
+        desc: tr(
+            "Mierzy, ile na tym komputerze daje NVIDIA Reflex. Tune Mark biegnie na zmianę z Reflex wyłączonym i włączonym; w obu wariantach wysyła znaczniki, więc porównywane jest opóźnienie od początku klatki do obrazu na ekranie, a nie sam odcinek Present → ekran. To ustawienie samego testu - w systemie i sterowniku nic się nie zmienia. Największą różnicę widać, gdy kartę graficzną ogranicza obciążenie (bez trybu „Ograniczenie przez procesor”).",
+            "Measures what NVIDIA Reflex gives on this computer. Tune Mark runs in turns with Reflex off and on; both variants send the markers, so the latency from the start of a frame to the picture on screen is compared, not just the Present → screen part. It is a setting of the benchmark itself - nothing changes in the system or the driver. The difference is largest when the graphics card is the limit (without the \"CPU-bound\" mode).",
+        ),
+        optimized: false,
+        group: Vec::new(),
+        plan_a: None,
+        e_unpark: false,
+    })
+}
 /// Jak `ALL`, ale wariant programu na planie „Intel Power Plan” bez parkowania rdzeni E.
 pub const ALL_INTEL: &str = "all_intel";
 /// Ustawienia procesora: podgrupa i minimalna liczba niezaparkowanych rdzeni E (CPMINCORES1).
@@ -512,6 +543,10 @@ pub fn all_intel_candidate(items: &[crate::tune::Item]) -> Option<Candidate> {
 /// `plan` - plan zasilania z ustawieniami programu (przywracany).
 fn apply(c: &Candidate, optimized: bool, plan: Option<&crate::tune::power::Guid>) -> Result<(), String> {
     use crate::tune::power::{self, Guid};
+    // Reflex to argument testu, nie ustawienie systemu.
+    if c.key == REFLEX {
+        return Ok(());
+    }
     if c.key != ALL && c.key != ALL_INTEL {
         return crate::tune::set(&c.key, optimized);
     }
@@ -696,7 +731,9 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
     for c in list {
         // Plan zasilania z ustawieniami programu (test wszystkich naraz go przełącza).
         let plan = crate::tune::power::active();
-        let opts = Options { cpu_bench: c.key == ALL || c.key == ALL_INTEL, ..opts };
+        let reflex = c.key == REFLEX;
+        // Test Reflex: rozgrzewka i przebiegi „bez zmiany” z samymi znacznikami.
+        let opts = Options { cpu_bench: c.key == ALL || c.key == ALL_INTEL, reflex: reflex.then_some(0), ..opts };
         // Wariant programu na innym planie: zapamiętane parkowanie rdzeni E tego planu.
         let a_plan = c.plan_a.as_deref().map(crate::tune::power::Guid::parse);
         let e_orig = a_plan.and_then(|g| {
@@ -752,7 +789,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
                     }
                     std::thread::sleep(Duration::from_secs(2));
                 }
-                let r = run_once(opts, stop);
+                let r = run_once(Options { reflex: reflex.then_some(changed as u8), ..opts }, stop);
                 if changed {
                     // Powrót do stanu sprzed testu po każdym przebiegu ze zmianą.
                     if let Err(e) = apply(c, c.optimized, plan.as_ref()) {
@@ -832,7 +869,9 @@ impl Page {
             #[cfg(not(windows))]
             let items: Vec<crate::tune::Item> = Vec::new();
             // Na początku listy: wszystkie ustawienia programu naraz wobec Windows.
-            let list: Vec<Candidate> = all_candidate(&items).into_iter().chain(all_intel_candidate(&items)).chain(candidates(&items)).collect();
+            let nvidia = crate::shaders::pick_adapter().is_ok_and(|a| a.1 == crate::shaders::Vendor::Nvidia);
+            let reflex = reflex_candidate(tunemark::installed_version().as_deref(), nvidia);
+            let list: Vec<Candidate> = all_candidate(&items).into_iter().chain(all_intel_candidate(&items)).chain(reflex).chain(candidates(&items)).collect();
             if let Ok(mut s) = slot.lock() {
                 *s = Some(list);
             }
@@ -888,7 +927,9 @@ impl Page {
                                 self.chosen.remove(&c.key);
                             }
                         }
-                        let state = if c.optimized { tr("teraz: zalecane - test sprawdzi powrót do oryginału", "now: recommended - the test checks going back to the original") } else { tr("teraz: oryginał - test sprawdzi zalecane", "now: original - the test checks the recommended value") };
+                        let state = if c.key == REFLEX {
+                            tr("ustawienie samego testu: Reflex wyłączony wobec włączonego - w systemie nic się nie zmienia", "a setting of the benchmark itself: Reflex off versus on - nothing changes in the system")
+                        } else if c.optimized { tr("teraz: zalecane - test sprawdzi powrót do oryginału", "now: recommended - the test checks going back to the original") } else { tr("teraz: oryginał - test sprawdzi zalecane", "now: original - the test checks the recommended value") };
                         ui.label(RichText::new(state).small().color(muted()));
                         ui.end_row();
                     }
@@ -988,6 +1029,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reflex_test_needs_tune_mark_1_2_and_nvidia() {
+        assert!(!has_reflex("1.1") && has_reflex("1.2") && has_reflex("1.2.1") && has_reflex("2.0") && !has_reflex("x"));
+        assert!(reflex_candidate(Some("1.1"), true).is_none());
+        assert!(reflex_candidate(Some("1.2"), false).is_none());
+        assert!(reflex_candidate(None, true).is_none());
+        let c = reflex_candidate(Some("1.2"), true).unwrap();
+        // Zmiana to włączenie Reflex; w systemie nic nie jest ustawiane.
+        assert_eq!((c.key.as_str(), c.optimized), (REFLEX, false));
+        assert_eq!(apply(&c, true, None), Ok(()));
+    }
+
+    #[test]
     fn diff_needs_more_than_threshold_and_spread() {
         // Rozrzut 1 %, zmiana 5 % - wyraźna.
         let d = diff(&[100.0, 101.0], &[105.0, 106.0], 2.0).unwrap();
@@ -1081,12 +1134,12 @@ mod live {
     fn setting_test_live() {
         let key = std::env::var("TC_KEY").unwrap_or_else(|_| "game_mode".into());
         let items = crate::tune::read_all(false);
-        let all: Vec<Candidate> = all_candidate(&items).into_iter().chain(all_intel_candidate(&items)).chain(candidates(&items)).collect();
+        let all: Vec<Candidate> = all_candidate(&items).into_iter().chain(all_intel_candidate(&items)).chain(reflex_candidate(tunemark::installed_version().as_deref(), true)).chain(candidates(&items)).collect();
         let c = all.iter().find(|c| c.key == key).cloned().expect("candidate");
         eprintln!("candidate {c:?}");
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: std::env::var("TC_CPU").is_ok(), cpu_bench: std::env::var("TC_KEY").is_ok_and(|k| k == ALL || k == ALL_INTEL) };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: std::env::var("TC_CPU").is_ok(), cpu_bench: std::env::var("TC_KEY").is_ok_and(|k| k == ALL || k == ALL_INTEL), reflex: None };
         let r = work(&shared, &stop, &[c.clone()], opts, &|| {});
         eprintln!("work {r:?}");
         let s = shared.lock().unwrap();
@@ -1100,7 +1153,9 @@ mod live {
         }
         eprintln!("verdict {:?}", verdict(o));
         let items = crate::tune::read_all(false);
-        let restored = if key == ALL || key == ALL_INTEL {
+        let restored = if key == REFLEX {
+            true
+        } else if key == ALL || key == ALL_INTEL {
             all_candidate(&items).is_some_and(|x| x.group == c.group)
         } else {
             candidates(&items).into_iter().find(|x| x.key == key).map(|x| x.optimized) == Some(c.optimized)
@@ -1231,7 +1286,7 @@ mod live {
         const PATH: &str = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
         const VALUE: &str = "Win32PrioritySeparation";
         let original = reg::get_dword(reg::HKLM, PATH, VALUE);
-        let opts = Options { load: true, cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: true, cpu_bound: true, cpu_bench: false, reflex: None };
         let stop = AtomicBool::new(false);
         // Sonda: wątek o zwykłym priorytecie budzony co 1 ms przez cały przebieg.
         let probed = |v: u32| -> (Measure, f64, f32, f32) {
@@ -1426,7 +1481,7 @@ mod live {
         }
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1513,7 +1568,7 @@ mod live {
         }
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1587,7 +1642,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1636,7 +1691,7 @@ mod live {
         };
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: false, cpu_bench: false };
+        let opts = Options { load: false, cpu_bound: false, cpu_bench: false, reflex: None };
         let order: Vec<i32> = list.iter().chain(list.iter().rev()).copied().collect();
         let mut results: Vec<(i32, Measure)> = Vec::new();
         for mhz in order {
@@ -1753,7 +1808,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             let (flag, handles) = start_load(b);
@@ -1806,7 +1861,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             write(&key, &name, if b { value } else { base });
@@ -1869,7 +1924,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             write(if b { &set } else { &base });
@@ -1921,7 +1976,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             set(if b { [epp, epp] } else { base });
@@ -1965,7 +2020,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module.clone());
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             if b {

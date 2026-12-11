@@ -831,6 +831,11 @@ pub fn is_installed() -> bool {
     installed().is_some()
 }
 
+/// Wersja zainstalowanego testu.
+pub fn installed_version() -> Option<String> {
+    installed().map(|(info, _)| info.version)
+}
+
 /// Uruchamia zainstalowany test i czeka na koniec w wywołującym wątku.
 /// `tick` jest wołane co 250 ms (odczyty karty w trakcie testu).
 pub fn run_blocking(stop: &AtomicBool, timeout: Duration, tick: impl FnMut()) -> Result<Ran, String> {
