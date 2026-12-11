@@ -20,6 +20,47 @@ Test A/B w Tune Mark (tryb procesorowy): 1 przebieg rozgrzewkowy, potem po 2 prz
 
 A = ustawienia Tune Center + Intel Power Plan bez parkowania rdzeni E. B = ustawienia Windows (plan Zrównoważony, ustawienia sprzed Tune Center). W każdym wierszu mniej = lepiej; „clear” = różnica większa niż próg i niż rozrzut między przebiegami.
 
+## Pomiar: priorytet GPU dla programów w tle podczas gry
+
+**Co to robi.** Gdy działa wykryta gra, Tune Center nadaje wszystkim programom w tle najniższy priorytet karty graficznej w harmonogramie GPU systemu Windows (udokumentowane wywołanie `D3DKMTSetProcessSchedulingPriorityClass`). Gra dostaje wtedy kartę jako pierwsza, ilekroć chce jej coś innego: przeglądarka z filmem, animowana tapeta, launcher, okno komunikatora. Nic nie jest wstrzykiwane ani zamykane; programy działają dalej, tylko czekają na kartę. Po zamknięciu gry każdy priorytet wraca do poprzedniej wartości.
+
+- **Gdzie:** TUNE > System, „W trakcie gry: najniższy priorytet karty graficznej dla programów w tle”.
+- **Wymaga:** włączonego sprzętowo przyspieszonego planowania GPU (HAGS); strona mówi o tym, gdy jest wyłączone.
+- **Nie rusza:** samego Windows, powłoki, dźwięku oraz programów nagrywających i nakładek (OBS, nakładka NVIDIA, Game Bar, RTSS, Steam), które z niższym priorytetem gubiłyby klatki.
+
+Test A/B w Tune Mark 1.3 i Tune Center 0.75.9: 1 przebieg rozgrzewkowy, potem po 2 przebiegi naprzemiennie dla każdego wariantu. W obu wariantach w tle działało to samo obciążenie (8 wątków procesora i praca na karcie graficznej w rytmie 4 ms pracy, 4 ms przerwy).
+
+**Ogranicza karta, 2560×1440**
+
+```text
++---------------------------------+-----------+-----------+--------------+
+| Metric                          | A: off    | B: on     | Difference   |
++---------------------------------+-----------+-----------+--------------+
+| Tune Mark score                 |     2,465 |     3,575 | +45% (clear) |
+| Average FPS                     |      27.1 |      39.1 | +45% (clear) |
+| 1% low                          |  17.4 FPS |  25.6 FPS | +47% (clear) |
+| Smoothness (frame-time jitter)  |   2.84 ms |   1.32 ms | -53% (clear) |
+| Latency                         |   16.4 ms |    8.9 ms | -46% (clear) |
+| Hitches                         |       197 |       111 | -44% (clear) |
++---------------------------------+-----------+-----------+--------------+
+```
+
+**Ogranicza procesor, najlepsza konfiguracja (ustawienia Tune Center + Intel Power Plan, okno 640×360)**
+
+```text
++---------------------------------+-----------+-----------+--------------+
+| Metric                          | A: off    | B: on     | Difference   |
++---------------------------------+-----------+-----------+--------------+
+| Tune Mark score                 |     7,166 |     9,606 | +34% (clear) |
+| Average FPS                     |      78.2 |     106.2 | +36% (clear) |
+| 1% low                          |  51.9 FPS |  65.7 FPS | +27% (clear) |
+| Smoothness (frame-time jitter)  |   2.37 ms |   1.36 ms | -43% (clear) |
+| Latency                         |   5.23 ms |   6.01 ms | +15% (clear) |
++---------------------------------+-----------+-----------+--------------+
+```
+
+Pierwszy pomiar tej funkcji (Tune Center 0.75.0) dał +44,9% i +34,3%, więc wynik się powtarza. Zysk istnieje tylko wtedy, gdy coś w tle obciąża kartę graficzną; przy bezczynnym tle nie ma czego odzyskiwać. W przebiegu ograniczonym przez procesor opóźnienie z włączoną funkcją jest o 0,8 ms wyższe, a benchmark rysuje wtedy o 36% więcej klatek.
+
 Jedno okno z ośmioma zakładkami (Windows 10/11, 64-bit). Zakładki
 przełącza się przyciskami w nagłówku, obok logo:
 
@@ -875,6 +916,10 @@ ok. 5-6 minut. Globalny limit FPS sterownika NVIDIA (Max Frame Rate) jest na
 czas testu zdejmowany i potem przywracany, także po przerwaniu - chyba że
 testowany jest właśnie ten limit.
 
+### Test NVIDIA Reflex
+
+Na karcie NVIDIA z Tune Mark 1.2 lub nowszym lista testu ma pozycję „NVIDIA Reflex w Tune Mark (wyłączony wobec włączonego)”. Benchmark biegnie na zmianę z Reflex wyłączonym i włączonym; w obu wariantach wysyła znaczniki opóźnienia, więc porównywany jest czas od początku klatki do obrazu na ekranie. To ustawienie samego testu; w systemie nic się nie zmienia. Zmierzone na RTX 5070 w 2560×1440: opóźnienie 79,1 → 34,7 ms (−56%), wahania czasu klatki −55%, średni FPS −6%.
+
 ## TUNE - System (opóźnienia i DPC)
 
 Ustawienia Windows, które wpływają na opóźnienie wejścia i czasy DPC. Każda
@@ -933,6 +978,14 @@ Do przetestowania na własnym sprzęcie (porównaj LatencyMon przed i po):
 Celowo pominięte: `bcdedit useplatformclock/disabledynamictick` (sprzeczne
 wyniki, problemy z myszą) i `NetworkThrottlingIndex` (więcej przerwań).
 Większość pozycji wymaga uprawnień administratora.
+### Priorytet GPU dla programów w tle podczas gry
+
+Opcja na stronie System, oznaczona jako przetestowana: „W trakcie gry: najniższy priorytet karty graficznej dla programów w tle”. Gdy działa gra, każdy program w tle dostaje najniższy priorytet karty w harmonogramie GPU systemu Windows, więc gra dostaje kartę jako pierwsza; po zamknięciu gry priorytety wracają. Wymaga włączonego HAGS; Windows, dźwięk oraz programy nagrywające i nakładki nie są ruszane. Zmierzone w Tune Mark z obciążeniem karty w tle: wynik +45% przy karcie jako ograniczeniu i +34% przy procesorze jako ograniczeniu (tabele na początku tej strony).
+
+### Sprzęt i połączenia a opóźnienie
+
+Odczyt na stronie System, który niczego nie zmienia. Uruchamia się przy otwarciu strony i zgłasza tylko to, co znajdzie, każdą uwagę z opublikowanym pomiarem: DualSense albo DualShock 4 na kablu USB (odpytywany 250 razy na sekundę: 11,3 ms wobec 6,0 ms przez Bluetooth), pad Xbox przez Bluetooth (12,2 ms wobec 6,5 ms po kablu), ekran podłączony do karty zintegrowanej, gdy gry rysuje karta dedykowana (ok. +2,5 ms i 14–19% mniej FPS), dźwięk przez Bluetooth (ok. 150–200 ms opóźnienia dźwięku) oraz laptop na zasilaczu poza trybem „Najlepsza wydajność”.
+
 ### Podtrzymywanie rdzenia karty graficznej
 
 Opcja na stronie System: "W trakcie gry podtrzymuj rdzeń procesora obsługujący
@@ -1092,6 +1145,10 @@ połowa klatek szła przez pulpit, wiersz jest wyróżniony, a podpowiedź mówi
 co pomaga (pełny ekran albo okno bez ramek, zamknięcie nakładek rysowanych
 nad grą, „Optymalizacje dla okien” dla starszych gier DirectX 11). W historii
 ma kolumnę "Obraz".
+
+### Podpowiedź limitu FPS
+
+Każdy pomiar zapisuje też średnie obciążenie karty graficznej. Gdy karta pracowała na 95% lub więcej, a gra nie używa NVIDIA Reflex, nad historią pojawia się rada: włącz Reflex w grze albo ustaw limit ok. 5% poniżej średniego FPS. Przy karcie obciążonej w pełni klatki czekają w kolejce i opóźnienie rośnie.
 
 ### Przyczyny zacięć
 
@@ -1262,6 +1319,10 @@ na procesorze trwa tyle samo, więc na szybkim NVMe zysk jest mały, a
 największy na SATA i HDD. Gry z DirectStorage albo odczytem niebuforowanym
 omijają pamięć podręczną Windows i nie zyskują.
 
+### Dodawanie gry plikiem .exe
+
+Przycisk „Dodaj grę” przyjmuje plik .exe gry, której nie ma na liście (gra spoza sklepów, mod z własnym plikiem, wersja z płyty). Program ustala folder gry tak samo jak Shader compilation i dopisuje grę do listy; dalej można wczytać cały folder albo zapisać, co gra czyta. Gry dodane ręcznie mają przycisk „Usuń”, a lista jest wspólna z Shader compilation.
+
 ## TUNE - OSD
 
 Własna nakładka z odczytami na ekranie gry. Pokazuje się sama, gdy działa gra
@@ -1307,6 +1368,10 @@ pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
   przeglądarka pod adresem `http://localhost:47800/`. Co pokazać, wybiera się
   na urządzeniu. Klatki są mierzone także bez nakładki, tylko gdy urządzenie
   jest połączone.
+
+### NVIDIA Reflex w OSD
+
+Wiersz REFLEX, rozpoznawany po znacznikach, które gra wysyła do systemu (do gry nic nie jest wstrzykiwane): `1` to zwykły Reflex, `2 Frame Warp` pokazuje się tylko wtedy, gdy Reflex 2 Frame Warp faktycznie pracuje, `brak` - gra nie wysyła znaczników. Obok jest wersja biblioteki Streamline, którą gra naprawdę uruchamia. Gra wysyła znaczniki także przy Reflex wyłączonym w jej opcjach, więc `1` znaczy, że gra ma Reflex.
 
 ## TUNE - Power plan
 
@@ -1361,7 +1426,7 @@ i uprawnień administratora.
 - **GPU Benchmark (Tune Mark)**: test karty graficznej to osobny program
   w Unreal Engine 5 ([TuneMark](https://github.com/Atimaniac/tunemark)) i nie
   jest dołączony do Tune Center. Przycisk "Pobierz test GPU" pobiera jego
-  najnowsze wydanie (około 8 GB w czterech częściach; na czas instalacji
+  najnowsze wydanie (około 8 GB w kilku częściach; na czas instalacji
   potrzeba około 16 GB wolnego miejsca) tylko przez HTTPS i tylko z tego
   repozytorium, sprawdza sumę SHA-256 każdej części i całego archiwum, i
   rozpakowuje je do `%LOCALAPPDATA%\TuneCenter\TuneMark`. Przerwane
@@ -1378,6 +1443,8 @@ i uprawnień administratora.
 
 OPTIONS i ABOUT otwierają się przyciskami w prawym dolnym rogu, obok
 UPDATE.
+
+- **Aktualizacja Tune Mark**: gdy test jest zainstalowany, zakładka BENCH raz na uruchomienie sprawdza jego najnowsze wydanie i pokazuje przycisk „Aktualizuj Tune Mark do ...”, gdy jest nowsze; pobranie zastępuje zainstalowany test, a zapisane wyniki zostają. Tune Mark 1.3 dodaje NVIDIA Reflex i NVIDIA DLSS na życzenie (`-TCBenchReflex`, `-TCBenchDLSS`); przebieg domyślny się nie zmienił, więc wcześniejsze wyniki pozostają porównywalne.
 
 ## Minimalizowanie do zasobnika
 
