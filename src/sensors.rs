@@ -126,6 +126,21 @@ pub struct Tile {
     pub title: &'static str,
     pub hw: String,
     pub value: f32,
+    /// Który czujnik podzespołu pokazuje kafelek (płyta główna ma ich kilka); pusty - bez dopisku.
+    pub note: String,
+}
+
+/// Tytuł kafelka płyty głównej (klucz tłumaczenia).
+const BOARD_TITLE: &str = "Płyta główna";
+
+/// Dopisek kafelka płyty: nazwa pokazywanego czujnika. Czujnik przy procesorze
+/// i sekcji zasilania ma opis w języku programu.
+pub fn board_note(sensor: &str) -> String {
+    if sensor.to_lowercase().contains("vrm area") {
+        crate::i18n::tr("czujnik przy procesorze i sekcji VRM", "sensor by the CPU and VRM section").to_owned()
+    } else {
+        sensor.to_owned()
+    }
 }
 
 /// Tytuł kafelka dysku (klucz tłumaczenia).
@@ -144,6 +159,7 @@ pub fn tiles(temps: &[Temp], gpu: Option<(&str, f32)>, disks: &[Disk]) -> Vec<Ti
             title,
             hw: t.hw.clone(),
             value: t.value.unwrap_or(0.0),
+            note: if title == BOARD_TITLE { board_note(&t.name) } else { String::new() },
         })
         .collect();
 
@@ -152,6 +168,7 @@ pub fn tiles(temps: &[Temp], gpu: Option<(&str, f32)>, disks: &[Disk]) -> Vec<Ti
             title: GPU_TITLE,
             hw: name.to_owned(),
             value,
+            note: String::new(),
         };
         match out.iter().position(|t| t.title == GPU_TITLE) {
             Some(i) => out[i] = tile,
@@ -182,6 +199,7 @@ pub fn tiles(temps: &[Temp], gpu: Option<(&str, f32)>, disks: &[Disk]) -> Vec<Ti
                     title: DISK_TITLE,
                     hw: d.name.clone(),
                     value: d.temp_c,
+                    note: String::new(),
                 },
             );
         }
@@ -286,7 +304,8 @@ fn temp_tile(ui: &mut egui::Ui, tile: &Tile, series: Option<&VecDeque<f32>>, inn
                     history::badge(ui, state_text, state_color);
                 });
             });
-            ui.add(egui::Label::new(RichText::new(&tile.hw).size(11.5).color(muted())).truncate());
+            let hw = if tile.note.is_empty() { tile.hw.clone() } else { format!("{} · {}", tile.hw, tile.note) };
+            ui.add(egui::Label::new(RichText::new(hw).size(11.5).color(muted())).truncate());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -333,6 +352,24 @@ mod tests {
             kind: kind.to_owned(),
             value: Some(value),
         }
+    }
+
+    #[test]
+    fn board_tile_shows_the_board_sensor_and_says_which() {
+        let temps = [
+            temp("CPU Core", "Nuvoton NCT6796D-R", "SuperIO", 41.0),
+            temp("Motherboard (CPU / VRM area)", "Nuvoton NCT6796D-R", "SuperIO", 39.0),
+            temp("Temperature #2", "Nuvoton NCT6796D-R", "SuperIO", 40.0),
+            temp("CPU Package", "Intel Core i7", "Cpu", 45.0),
+        ];
+        let t = tiles(&temps, None, &[]);
+        let board = t.iter().find(|t| t.title == "Płyta główna").unwrap();
+        // Czujnik płyty, nie temperatura procesora odczytana przez układ płyty.
+        assert_eq!(board.value, 39.0);
+        assert!(board.note.contains("VRM"));
+        // Inne kafelki bez dopisku; zwykła nazwa czujnika płyty zostaje bez zmian.
+        assert!(t.iter().find(|t| t.title == "Procesor").unwrap().note.is_empty());
+        assert_eq!(super::board_note("System"), "System");
     }
 
     #[test]

@@ -467,7 +467,7 @@ mod tests {
     fn catalog_is_stable_and_sticky() {
         let mut seen = HashSet::new();
         let mut gpu = crate::gpu::backend::Monitor::default();
-        let temps = [crate::sensors::Tile { title: "Pamięć RAM", hw: "DDR5".into(), value: 41.0 }];
+        let temps = [crate::sensors::Tile { title: "Pamięć RAM", hw: "DDR5".into(), value: 41.0, note: String::new() }];
         let first = readings(&input(&gpu, None, &temps), &mut seen);
         let ids: Vec<&str> = first.iter().map(|(m, _)| m.id.as_str()).collect();
         assert!(ids.contains(&"fps.avg") && ids.contains(&"cpu.temp") && ids.contains(&"temp.pamiec_ram_ddr5"));
