@@ -81,6 +81,8 @@ pub struct ShaderTab {
     confirm_clean: Option<String>,
     /// Zapisane wyniki kompilacji (`shader-state.json`).
     saved: state::Saved,
+    /// Numer zmiany listy gier dodanych ręcznie, przy którym `saved` było aktualne.
+    added_rev: u64,
     /// Kompilacje w toku: gra → dane do zapisania po zakończeniu.
     tracking: std::collections::HashMap<String, Track>,
     /// Kolejka gier do kompilacji (identyfikatory, po kolei).
@@ -436,6 +438,7 @@ impl ShaderTab {
             cleans: Default::default(),
             confirm_clean: None,
             saved: state::load(),
+            added_rev: state::added_rev(),
             tracking: Default::default(),
             queue: Default::default(),
             queue_note: None,
@@ -533,6 +536,16 @@ impl ShaderTab {
     /// kompilacja po nowym sterowniku.
     pub fn tick(&mut self, driver: Option<&str>, ctx: &egui::Context) {
         self.driver = driver.map(state::short_driver);
+
+        // Fast Load dodał albo usunął grę: lista z pliku i ponowne skanowanie.
+        if state::added_rev() != self.added_rev {
+            self.added_rev = state::added_rev();
+            let disk = state::load();
+            self.saved.added = disk.added;
+            self.saved.game_api = disk.game_api;
+            let wake = ctx.clone();
+            self.rescan(move || wake.request_repaint());
+        }
 
         // Zakończone kompilacje → zapis wyniku i pomiar pamięci podręcznej gry.
         let finished: Vec<(String, warm::Progress)> = self
@@ -697,6 +710,7 @@ impl ShaderTab {
         if !self.saved.added.iter().any(|a| games::same_path(&a.dir, &added.dir)) {
             self.saved.added.push(added);
             state::save(&self.saved);
+            self.added_rev = state::bump_added();
         }
         self.selected = Some(id);
         let ctx = ctx.clone();
@@ -718,6 +732,7 @@ impl ShaderTab {
                 }
             }
             Change::Rename(id, name) => {
+                self.added_rev = state::bump_added();
                 if let Some(a) = self.saved.added.iter_mut().find(|a| games::added_id(&a.dir) == id) {
                     a.name = name.clone();
                 }
@@ -727,6 +742,7 @@ impl ShaderTab {
             }
             Change::Remove(id) => {
                 self.saved.added.retain(|a| games::added_id(&a.dir) != id);
+                self.added_rev = state::bump_added();
                 self.saved.game_api.remove(&id);
                 entries.retain(|e| e.game.id != id);
                 self.selected = None;

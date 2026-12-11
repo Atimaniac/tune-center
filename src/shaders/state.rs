@@ -64,6 +64,46 @@ pub struct Saved {
     pub aes: BTreeMap<String, String>,
 }
 
+/// Numer zmiany listy gier dodanych ręcznie. Listę zmieniają dwie strony programu
+/// (Shader compilation i Fast Load); każda po zmianie numeru czyta ją od nowa.
+static ADDED_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn added_rev() -> u64 {
+    ADDED_REV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Zgłasza zmianę listy gier dodanych ręcznie; zwraca nowy numer.
+pub fn bump_added() -> u64 {
+    ADDED_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Dopisuje grę do listy dodanych ręcznie (stan czytany z pliku od nowa, żeby
+/// nie zgubić zmian drugiej strony). `false` - gra z tym folderem już jest.
+pub fn add_game(added: Added) -> bool {
+    let mut s = load();
+    if s.added.iter().any(|a| super::games::same_path(&a.dir, &added.dir)) {
+        return false;
+    }
+    s.added.push(added);
+    save(&s);
+    bump_added();
+    true
+}
+
+/// Usuwa grę dodaną ręcznie (po identyfikatorze `added:<folder>`).
+pub fn remove_game(id: &str) -> bool {
+    let mut s = load();
+    let before = s.added.len();
+    s.added.retain(|a| super::games::added_id(&a.dir) != id);
+    if s.added.len() == before {
+        return false;
+    }
+    s.game_api.remove(id);
+    save(&s);
+    bump_added();
+    true
+}
+
 /// Gra dodana ręcznie: nazwa, folder gry (wyliczony z pliku .exe) i plik .exe.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Added {

@@ -183,6 +183,7 @@ impl FastLoad {
     /// zapisania w ustawieniach). Nauka profilu wymaga administratora.
     pub fn ui(&mut self, ui: &mut egui::Ui, auto: &mut Vec<String>, pin: &mut bool, elevated: bool) -> bool {
         self.ensure_scanned();
+        self.sync_added();
         let snap = self.snapshot();
         let limit = budget(snap.ram_total, snap.ram_avail);
         let busy = snap.games.iter().any(|g| matches!(g.load, Load::Queued | Load::Running { .. }));
@@ -222,6 +223,26 @@ impl FastLoad {
             if theme::primary_button(ui, Some(Icon::Refresh), refresh, !snap.scanning && !busy).clicked() {
                 self.rescan();
             }
+            // Gra spoza sklepów: wskazany plik .exe, folder gry jak w Shader compilation.
+            if theme::primary_button(ui, None, tr("Dodaj grę", "Add game"), !snap.scanning)
+                .on_hover_text(tr(
+                    "Wskaż plik .exe gry, której nie ma na liście (gra spoza sklepów, mod z własnym plikiem, wersja z płyty). Program rozpozna folder gry i doda ją do listy - potem możesz wczytać cały folder albo zapisać, co gra czyta, i wczytywać tylko to. Ta sama gra pojawi się też w Shader compilation.",
+                    "Point to the .exe of a game that is not on the list (a game from outside the stores, a mod with its own file, a disc version). The program finds the game folder and adds it to the list - then you can load the whole folder, or record what the game reads and load only that. The same game also appears in Shader compilation.",
+                ))
+                .clicked()
+            {
+                let picked = crate::file_dialog::FileDialog::new()
+                    .set_title(tr("Wybierz plik .exe gry", "Choose the game's .exe file"))
+                    .add_filter(tr("Program", "Program"), &["exe"])
+                    .pick_file();
+                if let Some(exe) = picked {
+                    self.added_note = match self.add_game(&exe) {
+                        Some((name, true)) => Some(crate::trf!("Dodano: {name}.", "Added: {name}.")),
+                        Some((name, false)) => Some(crate::trf!("Gra {name} jest już na liście.", "{name} is already on the list.")),
+                        None => Some(tr("Nie udało się odczytać folderu tego pliku.", "Could not read this file's folder.").to_owned()),
+                    };
+                }
+            }
             if theme::primary_button(ui, None, tr("Zatrzymaj wczytywanie", "Stop loading"), busy).clicked() {
                 self.stop();
             }
@@ -246,6 +267,9 @@ impl FastLoad {
         if let Some(msg) = &snap.message {
             ui.label(RichText::new(msg).color(theme::warn()));
         }
+        if let Some(note) = &self.added_note {
+            ui.label(RichText::new(note).color(theme::muted()));
+        }
         ui.add_space(8.0);
 
         if snap.scanned && snap.games.is_empty() {
@@ -256,6 +280,7 @@ impl FastLoad {
             return changed;
         }
 
+        let mut remove: Option<String> = None;
         egui::ScrollArea::both().id_salt("fastload_scroll").auto_shrink([false, false]).show(ui, |ui| {
             // Nazwy gier w jednym wierszu - kolumna dopasowuje się do najdłuższej.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -278,7 +303,21 @@ impl FastLoad {
                     // Gra i sklep.
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&g.name).strong());
-                        ui.label(RichText::new(g.store).size(11.5).color(theme::muted()));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(g.store).size(11.5).color(theme::muted()));
+                            // Gra dodana ręcznie: można ją zdjąć z listy.
+                            if g.id.starts_with("added:")
+                                && ui
+                                    .add_enabled(!matches!(g.load, Load::Queued | Load::Running { .. }), egui::Button::new(RichText::new(tr("Usuń", "Remove")).size(11.5)).small())
+                                    .on_hover_text(tr(
+                                        "Zdejmuje grę z listy (także w Shader compilation). Pliki gry zostają nietknięte; zapisany profil odczytów jest usuwany.",
+                                        "Takes the game off the list (in Shader compilation too). The game's files are not touched; its saved read profile is deleted.",
+                                    ))
+                                    .clicked()
+                            {
+                                remove = Some(g.id.clone());
+                            }
+                        });
                     })
                     .response
                     .on_hover_text(g.dir.display().to_string());
@@ -351,6 +390,14 @@ impl FastLoad {
                 }
             });
         });
+        if let Some(id) = remove {
+            self.remove_game(&id);
+            self.added_note = None;
+            if auto.iter().any(|a| a == &id) {
+                auto.retain(|a| a != &id);
+                changed = true;
+            }
+        }
         changed
     }
 }

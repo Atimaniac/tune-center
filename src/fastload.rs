@@ -619,6 +619,10 @@ pub struct FastLoad {
     shared: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
     started: bool,
+    /// Numer zmiany listy gier dodanych ręcznie, przy którym lista była skanowana.
+    added_rev: u64,
+    /// Wynik ostatniego „Dodaj grę” do pokazania pod przyciskami.
+    pub added_note: Option<String>,
 }
 
 impl FastLoad {
@@ -628,7 +632,7 @@ impl FastLoad {
         let stop = Arc::new(AtomicBool::new(false));
         let (s, st) = (shared.clone(), stop.clone());
         crate::spawn("fastload", move || Worker::new(s, st, Box::new(repaint)).run(rx));
-        Self { tx, shared, stop, started: false }
+        Self { tx, shared, stop, started: false, added_rev: crate::shaders::state::added_rev(), added_note: None }
     }
 
     /// Pierwsze wyszukanie gier dopiero przy otwarciu strony.
@@ -644,6 +648,37 @@ impl FastLoad {
             s.scanning = true;
         }
         let _ = self.tx.send(Cmd::Scan);
+    }
+
+    /// Lista gier dodanych ręcznie zmieniła się (tutaj albo w Shader compilation):
+    /// ponowne wyszukanie gier.
+    pub fn sync_added(&mut self) {
+        let rev = crate::shaders::state::added_rev();
+        if rev != self.added_rev {
+            self.added_rev = rev;
+            if self.started {
+                self.rescan();
+            }
+        }
+    }
+
+    /// Dodaje grę wskazaną plikiem .exe: folder gry jest wyliczany jak w Shader
+    /// compilation (silnik rozpoznany nad plikiem, inaczej folder pliku). Zwraca
+    /// nazwę gry i czy została dopisana (`false` - ten folder już jest na liście).
+    pub fn add_game(&mut self, exe: &Path) -> Option<(String, bool)> {
+        let added = crate::shaders::games::added_from_exe(exe)?;
+        let name = added.name.clone();
+        let new = crate::shaders::state::add_game(added);
+        self.sync_added();
+        Some((name, new))
+    }
+
+    /// Usuwa z listy grę dodaną ręcznie; jej dane trzymane w pamięci są zwalniane.
+    pub fn remove_game(&mut self, id: &str) {
+        self.release(id);
+        self.forget(id);
+        crate::shaders::state::remove_game(id);
+        self.sync_added();
     }
 
     /// Dodaje grę do kolejki wczytywania; `pin` - trzymać potem w pamięci.
@@ -1178,5 +1213,45 @@ impl Drop for FastLoad {
         // Zamknięcie programu w trakcie nauki: sesja śledzenia plików nie może zostać.
         self.stop();
         crate::fastload_trace::stop_stale();
+    }
+}
+
+/// Dodanie gry plikiem .exe na żywo (dopisuje i usuwa wpis w stanie programu):
+/// `TC_FL_EXE=<plik.exe> cargo test fastload_add_live -- --ignored --nocapture`.
+#[cfg(all(test, windows))]
+mod add_live {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn fastload_add_live() {
+        let exe = PathBuf::from(std::env::var("TC_FL_EXE").expect("TC_FL_EXE"));
+        let mut f = FastLoad::new(|| {});
+        f.ensure_scanned();
+        let wait = |f: &FastLoad| {
+            for _ in 0..120 {
+                std::thread::sleep(Duration::from_millis(500));
+                let s = f.snapshot();
+                if s.scanned && !s.scanning && s.games.iter().all(|g| g.size.is_some()) {
+                    break;
+                }
+            }
+        };
+        wait(&f);
+        let before = f.snapshot().games.len();
+        let (name, new) = f.add_game(&exe).expect("folder");
+        eprintln!("dodano {name:?}, nowa: {new}");
+        wait(&f);
+        let snap = f.snapshot();
+        let entry = snap.games.iter().find(|g| g.id.starts_with("added:") && g.name == name).expect("gra na liście");
+        eprintln!("{} | {} | {} | {:?} bajtów | {:?}", entry.id, entry.store, entry.dir.display(), entry.size, entry.drive.kind);
+        // Drugi raz ten sam plik: bez duplikatu.
+        assert_eq!(f.add_game(&exe).map(|r| r.1), Some(false));
+        let id = entry.id.clone();
+        f.remove_game(&id);
+        wait(&f);
+        let after = f.snapshot();
+        assert!(after.games.iter().all(|g| g.id != id));
+        eprintln!("gier przed {before}, z dodaną {}, po usunięciu {}", snap.games.len(), after.games.len());
     }
 }
