@@ -12,7 +12,7 @@ use crate::theme::{self, muted};
 
 const CPU_PREFS: &[&str] = &["package", "tctl", "tdie", "core max", "core average"];
 const GPU_PREFS: &[&str] = &["gpu core", "core"];
-const BOARD_PREFS: &[&str] = &["system", "motherboard", "mainboard"];
+const BOARD_PREFS: &[&str] = &["system", "motherboard", "mainboard", "pch", "chipset"];
 const DISK_PREFS: &[&str] = &["composite", "temperature"];
 const NO_PREFS: &[&str] = &[];
 
@@ -133,11 +133,11 @@ pub struct Tile {
 /// Tytuł kafelka płyty głównej (klucz tłumaczenia).
 const BOARD_TITLE: &str = "Płyta główna";
 
-/// Dopisek kafelka płyty: nazwa pokazywanego czujnika. Czujnik przy procesorze
-/// i sekcji zasilania ma opis w języku programu.
+/// Dopisek kafelka płyty: nazwa pokazywanego czujnika. Czujnik chipsetu ma opis
+/// w języku programu.
 pub fn board_note(sensor: &str) -> String {
-    if sensor.to_lowercase().contains("vrm area") {
-        crate::i18n::tr("czujnik przy procesorze i sekcji VRM", "sensor by the CPU and VRM section").to_owned()
+    if sensor.eq_ignore_ascii_case("pch") {
+        crate::i18n::tr("chipset (PCH)", "chipset (PCH)").to_owned()
     } else {
         sensor.to_owned()
     }
@@ -358,7 +358,7 @@ mod tests {
     fn board_tile_shows_the_board_sensor_and_says_which() {
         let temps = [
             temp("CPU Core", "Nuvoton NCT6796D-R", "SuperIO", 41.0),
-            temp("Motherboard (CPU / VRM area)", "Nuvoton NCT6796D-R", "SuperIO", 39.0),
+            temp("PCH", "Nuvoton NCT6796D-R", "SuperIO", 39.0),
             temp("Temperature #2", "Nuvoton NCT6796D-R", "SuperIO", 40.0),
             temp("CPU Package", "Intel Core i7", "Cpu", 45.0),
         ];
@@ -366,7 +366,7 @@ mod tests {
         let board = t.iter().find(|t| t.title == "Płyta główna").unwrap();
         // Czujnik płyty, nie temperatura procesora odczytana przez układ płyty.
         assert_eq!(board.value, 39.0);
-        assert!(board.note.contains("VRM"));
+        assert!(board.note.contains("PCH"));
         // Inne kafelki bez dopisku; zwykła nazwa czujnika płyty zostaje bez zmian.
         assert!(t.iter().find(|t| t.title == "Procesor").unwrap().note.is_empty());
         assert_eq!(super::board_note("System"), "System");

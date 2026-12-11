@@ -1,6 +1,6 @@
 [package]
 name = "tunecenter"
-version = "0.75.8"
+version = "0.75.9"
 edition = "2021"
 authors = ["Atimaniac"]
 license = "GPL-3.0-or-later"

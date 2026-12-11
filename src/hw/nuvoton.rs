@@ -1797,9 +1797,9 @@ mod tests {
         let n = names(Nct6796DR, &board("SOME MAKER", "SOME BOARD"));
         assert_eq!(n.temps[0], (0, "CPU Core".to_string()));
         assert_eq!(n.temps[1], (1, "Temperature #1".to_string()));
-        // Płyta programisty (lista własna, spoza LHM): czujnik płyty ma nazwę.
+        // Płyta programisty (lista własna, spoza LHM): czujnik chipsetu ma nazwę.
         let own = names(Nct6796DR, &board("JGINYUE", "B760I GAMING"));
-        assert_eq!(own.temps[1], (1, "Motherboard (CPU / VRM area)".to_string()));
+        assert_eq!(own.temps[1], (1, "PCH".to_string()));
         assert_eq!(n.fans[0], (0, "Fan #1".to_string()));
         assert_eq!(n.controls.len(), 7);
         // Listy przeniesione do boards.rs.

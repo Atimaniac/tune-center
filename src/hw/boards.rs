@@ -1862,16 +1862,16 @@ static CONFIGS: &[Cfg] = &[
         &["Z77Pro4M"],
         &[T(0, "CPU Core"), T(1, "CPU"), T(2, "Auxiliary"), T(3, "Motherboard"), FL(0, "Fan #", 1), CL(0, "Fan #", 1)],
     ),
-    // JGINYUE B760I GAMING (spoza LHM, sprawdzone na płycie): jedyne wejście, które rośnie
-    // pod obciążeniem procesora (37,5 -> 44 °C przy 90 W przez 4 minuty) i wolno stygnie, leży
-    // przy gnieździe i sekcji zasilania. Płyta nie ma osobnego czujnika VRM; wejście 6 jest puste.
+    // JGINYUE B760I GAMING (spoza LHM): wejście 1 to temperatura chipsetu (PCH) - tak je
+    // rozpoznał właściciel płyty; pod obciążeniem procesora rośnie wolno (37,5 -> 44 °C przy 90 W
+    // przez 4 minuty). Płyta nie ma czujnika VRM; wejście 6 jest puste.
     c(
         NuvD,
         Jginyue,
         &["B760I_GAMING"],
         &[
             T(0, "CPU Core"),
-            T(1, "Motherboard (CPU / VRM area)"),
+            T(1, "PCH"),
             T(2, "Temperature #2"),
             T(3, "Temperature #3"),
             T(4, "Temperature #4"),
@@ -3746,9 +3746,9 @@ mod tests {
     }
 
     #[test]
-    fn jginyue_b760i_names_the_board_sensor_and_hides_the_empty_input() {
+    fn jginyue_b760i_names_the_pch_sensor_and_hides_the_empty_input() {
         let b = names("NCT6796DR", "JGINYUE", "B760I GAMING", 0, n(26, 7, 7)).unwrap();
-        assert_eq!(b.temps[1], (1, "Motherboard (CPU / VRM area)".to_string()));
+        assert_eq!(b.temps[1], (1, "PCH".to_string()));
         // Puste wejście 6 (odczyt -35 °C) nie jest pokazywane.
         assert_eq!(b.temps.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
         assert_eq!((b.fans.len(), b.controls.len()), (7, 7));
