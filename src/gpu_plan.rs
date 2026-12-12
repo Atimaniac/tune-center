@@ -7,12 +7,18 @@
 //! 2542 MHz, a wpis zrobiony 3 s po starcie nic już nie zmienił. Dlatego
 //! `power_plan` przy włączonym planie karty szuka nowej gry co 0,2 s.
 //!
+//! Plan Eco (tylko po grze) to domyślny tryb sterownika i dodatkowo blokada
+//! niskich zegarów poza grą - patrz `gpu::eco`.
+//!
 //! AMD: gotowe ustawienia strojenia z AMD Software (ADLX, interfejs
 //! `IADLXGPUPresetTuning`: Power Saver ... Rage). Własne strojenie użytkownika
 //! i gotowe ustawienie wykluczają się, więc przy własnym strojeniu program
 //! niczego nie zmienia. Nie było sprawdzone na karcie AMD.
 
 use crate::i18n::tr;
+
+/// Plan Eco karty NVIDIA (numer poza wartościami sterownika).
+pub const ECO: u32 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Maker {
@@ -43,8 +49,17 @@ pub fn plans(maker: Maker) -> Vec<(u32, &'static str)> {
     }
 }
 
+/// Plany do wyboru na czas po grze: jak w grze i plan Eco.
+pub fn idle_plans(maker: Maker) -> Vec<(u32, &'static str)> {
+    let mut out = plans(maker);
+    if maker == Maker::Nvidia {
+        out.push((ECO, tr("Eco (niskie zegary)", "Eco (low clocks)")));
+    }
+    out
+}
+
 pub fn name(maker: Maker, plan: u32) -> &'static str {
-    plans(maker).into_iter().find(|p| p.0 == plan).map_or("?", |p| p.1)
+    idle_plans(maker).into_iter().find(|p| p.0 == plan).map_or("?", |p| p.1)
 }
 
 /// Plan na czas gry: wybrany albo domyślny. Rage podkręca kartę, więc nie
@@ -59,7 +74,7 @@ pub fn game_plan(maker: Maker, chosen: Option<u32>) -> u32 {
 /// Plan po grze: wybrany, a bez wyboru obecny (gdy nie jest planem gry) albo
 /// domyślny sterownika.
 pub fn idle_plan(maker: Maker, chosen: Option<u32>, current: Option<u32>, game: u32) -> u32 {
-    let known = |c: &u32| plans(maker).iter().any(|p| p.0 == *c);
+    let known = |c: &u32| idle_plans(maker).iter().any(|p| p.0 == *c);
     chosen.filter(known).or(current.filter(known).filter(|c| *c != game)).unwrap_or(match maker {
         Maker::Nvidia => 5,
         Maker::Amd => 2,
@@ -101,6 +116,8 @@ impl Control {
     }
 
     pub fn set(&self, plan: u32) -> Result<(), String> {
+        // Eco: w sterowniku zostaje tryb domyślny, zegary blokuje `gpu::eco`.
+        let plan = if plan == ECO { 5 } else { plan };
         if !plans(self.maker).iter().any(|p| p.0 == plan) {
             return Err(format!("plan {plan}?"));
         }
@@ -176,6 +193,10 @@ mod tests {
         assert_eq!(idle_plan(Nvidia, None, Some(0), 1), 0);
         assert_eq!(idle_plan(Nvidia, None, Some(1), 1), 5);
         assert_eq!(idle_plan(Amd, None, None, 3), 2);
+        // Eco tylko po grze i tylko na karcie NVIDIA.
+        assert_eq!(idle_plan(Nvidia, Some(ECO), None, 1), ECO);
+        assert_eq!(game_plan(Nvidia, Some(ECO)), 1);
+        assert_eq!(idle_plan(Amd, Some(ECO), None, 3), 2);
         for maker in [Nvidia, Amd] {
             assert!(plans(maker).iter().any(|p| p.0 == game_plan(maker, None)));
         }

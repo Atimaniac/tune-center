@@ -4,6 +4,7 @@
 mod amd;
 pub mod backend;
 mod curve_editor;
+pub mod eco;
 mod nvapi;
 pub(crate) mod nvml;
 mod sampler;

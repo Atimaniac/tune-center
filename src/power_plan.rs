@@ -167,6 +167,11 @@ struct Shared {
     gpu_error: Option<String>,
     /// Kiedy ostatnio rysowano stronę (tylko wtedy czytany jest obecny plan).
     gpu_looked: Option<Instant>,
+    /// Plan Eco karty: stan i błąd.
+    gpu_eco: (crate::gpu::eco::Stage, Option<String>),
+    /// Użytkownik wybrał inny plan po grze, gdy żadna gra nie działa: włączyć
+    /// go od razu (procesor, karta).
+    apply_idle: (bool, bool),
     quit: bool,
 }
 
@@ -573,6 +578,12 @@ impl PowerPlan {
             let mut tick = 0u32;
             let mut gpu: Option<Result<crate::gpu_plan::Control, String>> = None;
             let mut gpu_tried = false;
+            // Plan Eco karty; blokada zegarów mogła zostać po awarii programu.
+            let mut eco = crate::gpu::eco::Control::new();
+            let eco_allowed = !dry;
+            if !dry {
+                crate::gpu::eco::recover();
+            }
             let mut started = false;
             let mut seen = std::collections::HashSet::new();
             loop {
@@ -603,6 +614,22 @@ impl PowerPlan {
                 };
                 let game_pids: Vec<u32> = found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
                 let now = found.map(|f| f.0);
+                // Eco karty: poza grą; zdjęte, zanim gra zacznie rysować.
+                let eco_changed = {
+                    let maker = eco_allowed.then(crate::gpu_plan::maker).flatten();
+                    let chosen = maker.is_some_and(|m| gpu_idle(m, &settings) == crate::gpu_plan::ECO);
+                    let stage = match eco.step(settings.gpu_plan && settings.gpu_restore && chosen && now.is_none()) {
+                        Ok(stage) => (stage, None),
+                        Err(e) => (crate::gpu::eco::Stage::Off, Some(e)),
+                    };
+                    match s.lock() {
+                        Ok(mut g) if g.gpu_eco != stage => {
+                            g.gpu_eco = stage;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
                 // Plan karty: najpierw, bo sterownik czyta go przy starcie gry.
                 if now.is_none() {
                     gpu_tried = false;
@@ -612,9 +639,13 @@ impl PowerPlan {
                 if (settings.gpu_plan || gpu_switched || looked) && gpu.is_none() {
                     gpu = Some(crate::gpu_plan::Control::open());
                 }
-                let mut gpu_changed = false;
+                let mut gpu_changed = eco_changed;
                 if let Some(control) = &gpu {
-                    let step = decide(settings.gpu_plan, now.is_some(), gpu_switched, gpu_tried, true);
+                    let chosen = now.is_none() && s.lock().map(|mut g| std::mem::take(&mut g.apply_idle.1)).unwrap_or(false);
+                    let step = match decide(settings.gpu_plan, now.is_some(), gpu_switched, gpu_tried, true) {
+                        Step::Nothing if chosen && settings.gpu_plan => Step::Idle,
+                        step => step,
+                    };
                     let result = match (step, control) {
                         (Step::Nothing, _) => None,
                         (_, Err(e)) => Some(Err(e.clone())),
@@ -749,7 +780,11 @@ impl PowerPlan {
                     plan_tried = false;
                 }
                 let switched = s.lock().map(|g| g.switched).unwrap_or(false);
-                let step = decide(settings.enabled, now.is_some(), switched, plan_tried, !settings.game.is_empty());
+                let chosen = now.is_none() && s.lock().map(|mut g| std::mem::take(&mut g.apply_idle.0)).unwrap_or(false);
+                let step = match decide(settings.enabled, now.is_some(), switched, plan_tried, !settings.game.is_empty()) {
+                    Step::Nothing if chosen && settings.enabled => Step::Idle,
+                    step => step,
+                };
                 let result = match step {
                     Step::Game => {
                         plan_tried = true;
@@ -860,6 +895,12 @@ impl PowerPlan {
             settings.gpu_plan = false;
         }
         if let Ok(mut s) = self.shared.lock() {
+            if settings.idle != s.settings.idle {
+                s.apply_idle.0 = true;
+            }
+            if settings.gpu_idle != s.settings.gpu_idle && s.settings.gpu_plan {
+                s.apply_idle.1 = true;
+            }
             s.settings = settings;
         }
     }
@@ -877,6 +918,7 @@ impl Drop for PowerPlan {
             {
                 s.gpu_bg = None;
             }
+            crate::gpu::eco::release();
             if s.switched && !s.settings.idle.is_empty() {
                 let _ = sys::set_active(&s.settings.idle);
             }
@@ -964,5 +1006,29 @@ mod tests {
         }
         drop(plan);
         assert_eq!(control.active().unwrap(), Some(before));
+    }
+
+    /// Plan Eco karty na żywo przez `TC_SECS` sekund: wypisuje zmiany stanu.
+    /// Grę uruchamia wywołujący - z `TC_GAME_DIR` jest znana od startu, bez
+    /// niego Eco ma się wstrzymać po obciążeniu:
+    /// `cargo test gpu_eco_game_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn gpu_eco_game_live() {
+        let settings = Settings { gpu_plan: true, gpu_game: Some(1), gpu_idle: Some(crate::gpu_plan::ECO), gpu_restore: true, ..Default::default() };
+        let before = crate::gpu_plan::Control::open().unwrap().active().unwrap().unwrap();
+        let plan = PowerPlan::start(settings, false, || {});
+        let (start, mut last) = (Instant::now(), (crate::gpu::eco::Stage::Off, None));
+        let secs = std::env::var("TC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        while start.elapsed() < Duration::from_secs(secs) {
+            let now = plan.shared.lock().unwrap().gpu_eco.clone();
+            if now != last {
+                println!("ECO {:.1} s: {now:?}", start.elapsed().as_secs_f32());
+                last = now;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(plan);
+        crate::gpu_plan::Control::open().unwrap().set(before).unwrap();
     }
 }

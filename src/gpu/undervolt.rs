@@ -562,7 +562,10 @@ impl Search {
         self.stop.store(false, Relaxed);
         let (shared, stop) = (self.shared.clone(), self.stop.clone());
         crate::spawn("gpu-undervolt", move || {
+            // Pomiary potrzebują pełnych zegarów - bez planu Eco.
+            let full = super::eco::Hold::new();
             let result = work(&shared, &stop, gpu, &wake);
+            drop(full);
             if let Ok(mut s) = shared.lock() {
                 s.running = false;
                 s.changed = true;

@@ -1431,6 +1431,22 @@ ustawienia strojenia z AMD Software (Power Saver, Quiet, Balanced, Turbo, Rage),
 a przy własnym strojeniu niczego nie zmienia. Część AMD nie była sprawdzona na
 sprzęcie AMD. Karty Intel Arc nie mają planów do przełączania.
 
+**Plany Eco na czas poza grą** (strona Power plan, do wyboru jako „Plan po
+zakończeniu gry”) - mniejszy pobór przy przeglądaniu i filmach, a pulpit dalej
+działa płynnie. Zmierzone na i7-13850HX z RTX 5070 (1440p 280 Hz, A/B/A/B wobec
+planu Zrównoważony, procesor i karta razem): przewijanie strony 57,9 -> 40,8 W
+przy tych samych 280 FPS, YouTube 4K60 44,0 -> 38,2 W bez dodatkowych
+zgubionych klatek. Koszt: przebudowa ciężkiej strony trwa 107 zamiast 74 ms,
+Speedometer 3 spada o 22 %, a długa praca pod pełnym obciążeniem zużywa o 8 %
+więcej energii, bo trwa dłużej. W spoczynku różnicy nie było.
+
+- **Eco Power Plan** (procesor): Zrównoważony z limitem 3,5 GHz dla szybkich
+  rdzeni i łagodniejszym podnoszeniem zegarów. Dodaje go instalator; nie był
+  sprawdzony na procesorze AMD.
+- **Eco (niskie zegary)** (karty NVIDIA): rdzeń do 900 MHz i niski tryb pamięci.
+  Gra zdejmuje limit od razu, a inne duże obciążenie karty w kilka sekund;
+  podkręcenie pamięci wraca razem z pełnymi zegarami.
+
 **Prefetchery L2 rdzeni E wyłączone w trakcie gry** (strona Power plan,
 Intel Core 12.-14. generacji z rdzeniami E Gracemont, domyślnie wyłączone):
 rdzenie E same wczytują dane "na zapas" do wspólnej pamięci L3 i RAM,

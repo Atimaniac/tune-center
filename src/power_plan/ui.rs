@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind};
 
 use super::{active, plans, PowerPlan, Settings};
+use crate::gpu::eco::Stage;
 use crate::gpu_plan::{self, Maker};
 use crate::i18n::tr;
 use crate::icons::{self, Icon};
@@ -270,7 +271,10 @@ impl PowerPlan {
         // "AMD Power Plan"): instalowany razem z programem; bez wybranego planu
         // gry program podpowiada ten plan.
         let own = crate::tune_plan::for_this_cpu();
-        let installed = self.plans.iter().any(|p| p.id.eq_ignore_ascii_case(own.guid));
+        let has = |guid: &str| self.plans.iter().any(|p| p.id.eq_ignore_ascii_case(guid));
+        let installed = has(own.guid);
+        // Brakujące plany Tune Center (na czas gry i Eco).
+        let missing: Vec<&str> = [own, &crate::tune_plan::ECO].iter().filter(|p| !has(p.guid)).map(|p| p.name).collect();
         let before = settings.clone();
         if installed && settings.game.is_empty() {
             settings.game = own.guid.to_owned();
@@ -316,7 +320,7 @@ impl PowerPlan {
             let origin = ui.cursor().left_top() + vec2(EDGE, EDGE);
             let first = Rect::from_min_size(origin, vec2(w, h));
             let second = first.translate(if two { vec2(w + GAP, 0.0) } else { vec2(0.0, h + GAP) });
-            let cpu = self.cpu_card(ui, first, &art[0], settings, installed, own.name);
+            let cpu = self.cpu_card(ui, first, &art[0], settings, &missing.join(", "));
             let needed = cpu.max(self.gpu_card(ui, second, &art[1], settings));
             let all = Rect::from_min_max(origin - vec2(EDGE, EDGE), second.right_bottom() + vec2(EDGE, EDGE));
             ui.advance_cursor_after_rect(all);
@@ -333,7 +337,7 @@ impl PowerPlan {
         changed
     }
 
-    fn cpu_card(&mut self, ui: &mut egui::Ui, rect: Rect, art: &egui::TextureHandle, settings: &mut Settings, installed: bool, own: &str) -> f32 {
+    fn cpu_card(&mut self, ui: &mut egui::Ui, rect: Rect, art: &egui::TextureHandle, settings: &mut Settings, missing: &str) -> f32 {
         let color = theme::glow();
         let (running, error) = self.shared.lock().map(|s| (s.running.clone(), s.error.clone())).unwrap_or_default();
         // Rdzenie dla gry: rdzenie P (procesor hybrydowy) albo pierwszy blok
@@ -413,9 +417,9 @@ impl PowerPlan {
             });
             divider(ui, color);
 
-            if !installed {
+            if !missing.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(crate::trf!("Brak planu \"{}\" na czas gry.", "The \"{}\" plan for gaming is missing.", own)).color(theme::muted()));
+                    ui.label(RichText::new(crate::trf!("Brakuje planu: {missing}.", "Missing plan: {missing}.")).color(theme::muted()));
                     create = ui.button(tr("Utwórz plan", "Create the plan")).clicked();
                 });
             }
@@ -461,6 +465,7 @@ impl PowerPlan {
         let color = gpu_color(maker);
         let (now, error) = self.shared.lock().map(|s| (s.gpu_active.clone(), s.gpu_error.clone())).unwrap_or_default();
         let current = now.as_ref().and_then(|n| n.as_ref().ok()).copied().flatten();
+        let (eco, eco_error) = self.shared.lock().map(|s| s.gpu_eco.clone()).unwrap_or_default();
         let background = self.gpu_bg().filter(|_| settings.gpu_bg_idle);
         let (_, awake, awake_error) = self.awake();
 
@@ -525,6 +530,7 @@ impl PowerPlan {
                 return;
             };
             let options: Vec<(u32, String)> = gpu_plan::plans(maker).into_iter().map(|p| (p.0, p.1.to_owned())).collect();
+            let idle_options: Vec<(u32, String)> = gpu_plan::idle_plans(maker).into_iter().map(|p| (p.0, p.1.to_owned())).collect();
             let mut game = gpu_plan::game_plan(maker, settings.gpu_game);
             let mut idle = gpu_plan::idle_plan(maker, settings.gpu_idle, current, game);
             let picked = (game, idle);
@@ -532,20 +538,28 @@ impl PowerPlan {
                 combo(ui, color, "gpu_plan_game", &mut game, gpu_plan::name(maker, picked.0), &options);
             });
             row(ui, color, Icon::Leaf, tr("Plan po zakończeniu gry", "Plan after the game"), |ui| {
-                combo(ui, color, "gpu_plan_idle", &mut idle, gpu_plan::name(maker, picked.1), &options);
+                combo(ui, color, "gpu_plan_idle", &mut idle, gpu_plan::name(maker, picked.1), &idle_options);
             });
+            if picked.1 == gpu_plan::ECO {
+                ui.add(egui::Label::new(RichText::new(tr(
+                    "Eco: poza grą rdzeń karty do 900 MHz i niski tryb pamięci. Gra od razu przywraca pełne zegary razem z podkręceniem, a inne duże obciążenie karty - w kilka sekund.",
+                    "Eco: outside games the card's core runs at up to 900 MHz with memory in a low mode. A game brings back full clocks, overclock included, right away; any other heavy load on the card does so within a few seconds.",
+                )).size(12.0).color(theme::muted())).wrap());
+            }
             // Pokazany wybór zapisujemy przy włączeniu opcji albo zmianie planu.
             if (game, idle) != picked || (settings.gpu_plan && !was) {
                 settings.gpu_game = Some(game);
                 settings.gpu_idle = Some(idle);
             }
             row(ui, color, Icon::Play, tr("Aktywny plan teraz", "Active plan now"), |ui| match &now {
+                _ if eco == Stage::On => value(ui, gpu_plan::name(maker, gpu_plan::ECO), color),
+                _ if eco == Stage::Busy => value(ui, tr("Eco wstrzymane - karta jest obciążona", "Eco paused - the card is busy"), theme::warn()),
                 Some(Ok(Some(p))) => value(ui, gpu_plan::name(maker, *p), color),
                 Some(Ok(None)) => value(ui, tr("własne strojenie", "custom tuning"), color),
                 Some(Err(_)) => value(ui, "?", theme::warn()),
                 None => value(ui, "…", theme::muted()),
             });
-            if let Some(e) = error.or_else(|| now.as_ref().and_then(|n| n.as_ref().err().cloned())) {
+            if let Some(e) = error.or(eco_error).or_else(|| now.as_ref().and_then(|n| n.as_ref().err().cloned())) {
                 ui.label(RichText::new(e).color(theme::warn()));
             }
         })

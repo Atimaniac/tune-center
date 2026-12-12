@@ -126,9 +126,22 @@ pub struct Nvml {
     /// Blokada zakresu zegara rdzenia (`nvmlDeviceSetGpuLockedClocks`) i jej zdjęcie.
     lock_clocks: Option<FnSet>,
     reset_clocks: Option<FnDevice>,
+    lock_memory: Option<FnSet>,
+    reset_memory: Option<FnDevice>,
+    memory_clocks: Option<FnPair>,
     default_fan: Option<FnFanDefault>,
     gsp_mode: Option<FnPair>,
     gsp_version: Option<FnText>,
+}
+
+/// Wynik założenia albo zdjęcia blokady zegara.
+fn lock_result(code: i32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        4 => Err(crate::i18n::tr("blokada zegara wymaga uprawnień administratora", "the clock lock needs administrator rights").into()),
+        ERROR_NOT_SUPPORTED => Err(crate::i18n::tr("karta nie obsługuje blokady zegara", "the card does not support a clock lock").into()),
+        e => Err(format!("NVML {e}")),
+    }
 }
 
 /// Przyczyny ograniczania zegarów (jak "PerfCap Reason" w GPU-Z).
@@ -223,6 +236,9 @@ impl Nvml {
                 set_fan: sym(&lib, b"nvmlDeviceSetFanSpeed_v2\0"),
                 lock_clocks: sym(&lib, b"nvmlDeviceSetGpuLockedClocks\0"),
                 reset_clocks: sym(&lib, b"nvmlDeviceResetGpuLockedClocks\0"),
+                lock_memory: sym(&lib, b"nvmlDeviceSetMemoryLockedClocks\0"),
+                reset_memory: sym(&lib, b"nvmlDeviceResetMemoryLockedClocks\0"),
+                memory_clocks: sym(&lib, b"nvmlDeviceGetSupportedMemoryClocks\0"),
                 default_fan: sym(&lib, b"nvmlDeviceSetDefaultFanSpeed_v2\0"),
                 gsp_mode: sym(&lib, b"nvmlDeviceGetGspFirmwareMode\0"),
                 gsp_version: sym(&lib, b"nvmlDeviceGetGspFirmwareVersion\0"),
@@ -384,18 +400,54 @@ impl Nvml {
     /// albo sterownika; wymaga administratora.
     pub fn clock_limit(&self, index: usize, name: &str, max_mhz: Option<u32>) -> Result<(), String> {
         let dev = self.device(index, name).ok_or_else(|| crate::i18n::tr("NVML nie widzi tej karty", "NVML doesn't see this card").to_string())?;
+        // Działa plan Eco: limit zapamiętany, trafi do karty po jego zdjęciu.
+        if !super::eco::user_limit(self.devices.first().is_some_and(|d| d.0 == dev), max_mhz) {
+            return Ok(());
+        }
+        self.lock_core_on(dev, max_mhz)
+    }
+
+    /// Najwyższy zegar rdzenia pierwszej karty albo zdjęcie blokady.
+    pub fn lock_core(&self, max_mhz: Option<u32>) -> Result<(), String> {
+        self.lock_core_on(self.devices.first().ok_or("NVML")?.0, max_mhz)
+    }
+
+    /// Zakres zegara pamięci pierwszej karty albo zdjęcie blokady.
+    pub fn lock_memory(&self, range: Option<(u32, u32)>) -> Result<(), String> {
+        let dev = self.devices.first().ok_or("NVML")?.0;
+        // SAFETY: uchwyt z NVML, sygnatury z nvml.h.
+        match (range, self.lock_memory, self.reset_memory) {
+            (Some((min, max)), Some(f), _) => lock_result(unsafe { f(dev, min, max) }),
+            (None, _, Some(f)) => lock_result(unsafe { f(dev) }),
+            _ => Err("NVML: brak funkcji / missing function".into()),
+        }
+    }
+
+    /// Zegary pamięci pierwszej karty (MHz).
+    pub fn memory_clocks(&self) -> Vec<u32> {
+        let (Some(dev), Some(f)) = (self.devices.first(), self.memory_clocks) else { return Vec::new() };
+        let mut clocks = [0u32; 64];
+        let mut count = clocks.len() as u32;
+        // SAFETY: (karta, liczba miejsc, tablica) - tablica ma `count` miejsc.
+        let r = unsafe { f(dev.0, &mut count, clocks.as_mut_ptr()) };
+        if r == 0 { clocks[..(count as usize).min(clocks.len())].to_vec() } else { Vec::new() }
+    }
+
+    /// Obciążenie rdzenia pierwszej karty (%).
+    pub fn load_pct(&self) -> Option<u32> {
+        let (mut gpu, mut mem) = (0u32, 0u32);
+        // SAFETY: uchwyt z NVML, wskaźniki na zmienne lokalne.
+        (unsafe { (self.utilization?)(self.devices.first()?.0, &mut gpu, &mut mem) } == 0).then_some(gpu)
+    }
+
+    fn lock_core_on(&self, dev: Device, max_mhz: Option<u32>) -> Result<(), String> {
         // SAFETY: uchwyt z NVML, sygnatury z nvml.h.
         let r = match (max_mhz, self.lock_clocks, self.reset_clocks) {
             (Some(max), Some(f), _) => unsafe { f(dev, 0, max) },
             (None, _, Some(f)) => unsafe { f(dev) },
             _ => return Err("NVML: brak funkcji / missing function".into()),
         };
-        match r {
-            0 => Ok(()),
-            4 => Err(crate::i18n::tr("blokada zegara wymaga uprawnień administratora", "the clock lock needs administrator rights").into()),
-            ERROR_NOT_SUPPORTED => Err(crate::i18n::tr("karta nie obsługuje blokady zegara", "the card does not support a clock lock").into()),
-            e => Err(format!("NVML {e}")),
-        }
+        lock_result(r)
     }
 
     pub fn set_fans(&self, index: usize, name: &str, pct: Option<u32>) -> Result<(), String> {

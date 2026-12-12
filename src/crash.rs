@@ -87,6 +87,8 @@ pub fn install() {
     std::panic::set_hook(Box::new(|info| {
         // Najpierw oddajemy wentylatory płycie - dalej może już nie być okazji.
         crate::hw::service::emergency_restore();
+        // Karta nie może zostać z zegarami planu Eco.
+        crate::gpu::eco::release();
         // Sesje śledzenia (analizator DPC, nauka Fast Load) nie mogą zostać po programie.
         #[cfg(windows)]
         {

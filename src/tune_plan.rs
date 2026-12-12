@@ -20,6 +20,15 @@
 //! (Wysoka wydajność) to psuje, a głębokie uśpienie pozostałych rdzeni jest
 //! potrzebne do najwyższego taktowania pojedynczych rdzeni. Plan AMD nie był
 //! sprawdzony na sprzęcie AMD.
+//!
+//! "Eco Power Plan" (każdy procesor) to plan na czas poza grą: "Zrównoważony"
+//! z limitem 3,5 GHz dla szybkich rdzeni i EPP 50. Zmierzone na i7-13850HX
+//! (A/B/A/B wobec "Zrównoważonego"): procesor przy przewijaniu strony 41,6 ->
+//! 32,3 W przy tej samej płynności, przebudowa ciężkiej strony 74 -> 107 ms,
+//! Speedometer 3 -22 %; w spoczynku bez zmian, a przy pełnym obciążeniu energia
+//! +8 % (praca trwa dłużej). Parkowanie rdzeni nie dawało oszczędności, a
+//! kierowanie pracy na rdzenie E dawało podobną przy wolniejszych krótkich
+//! zadaniach - dlatego ich tu nie ma.
 
 /// Plan do zainstalowania.
 pub struct Plan {
@@ -27,7 +36,49 @@ pub struct Plan {
     pub guid: &'static str,
     pub name: &'static str,
     description: (&'static str, &'static str),
-    amd: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Intel,
+    Amd,
+    Eco,
+}
+
+/// Plan oszczędny na czas poza grą.
+pub const ECO: Plan = Plan {
+    guid: "b2ccb566-93d9-4846-89ff-83c7c8a27803",
+    name: "Eco Power Plan",
+    description: (
+        "Plan Tune Center poza grą: Zrównoważony z limitem 3,5 GHz i łagodniejszym podnoszeniem zegarów.",
+        "Tune Center plan outside games: Balanced with a 3.5 GHz limit and gentler clock boosting.",
+    ),
+    kind: Kind::Eco,
+};
+
+/// Limit zegara w planie Eco (MHz).
+const ECO_MHZ: u32 = 3500;
+/// EPP dla wszystkich klas rdzeni w planie Eco (sieć, bateria).
+const ECO_EPP: &[(&str, &str, u32, u32)] = &[
+    (SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", 50, 60),
+    (SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6864", 50, 60),
+    (SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6865", 50, 60),
+];
+/// Maksymalna częstotliwość: klasa 0 (rdzenie E, a w procesorze z jednym
+/// rodzajem rdzeni - wszystkie) oraz klasy 1 i 2 (rdzenie P).
+const MAX_FREQ_ALL: &[(&str, &str, u32, u32)] = &[(SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e100", ECO_MHZ, ECO_MHZ)];
+/// Procesor hybrydowy: limit tylko dla rdzeni P, bez parkowania rdzeni
+/// (w pomiarze nic nie oszczędzało, a zadania na 8 wątkach zwalniały).
+const HYBRID: &[(&str, &str, u32, u32)] = &[
+    (SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e101", ECO_MHZ, ECO_MHZ),
+    (SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e102", ECO_MHZ, ECO_MHZ),
+    (SUB_PROCESSOR, "0cc5b647-c1df-4637-891a-dec35c318583", 100, 100),
+    (SUB_PROCESSOR, "0cc5b647-c1df-4637-891a-dec35c318584", 100, 100),
+];
+
+fn eco_settings(hybrid: bool) -> Vec<(&'static str, &'static str, u32, u32)> {
+    ECO_EPP.iter().chain(if hybrid { HYBRID } else { MAX_FREQ_ALL }).copied().collect()
 }
 
 pub const INTEL: Plan = Plan {
@@ -37,7 +88,7 @@ pub const INTEL: Plan = Plan {
         "Plan Tune Center na czas gry (Intel): EPP 0, pełne taktowanie, bez oszczędzania energii łączy.",
         "Tune Center plan for gaming (Intel): EPP 0, full clock speed, no link power saving.",
     ),
-    amd: false,
+    kind: Kind::Intel,
 };
 
 pub const AMD: Plan = Plan {
@@ -47,7 +98,7 @@ pub const AMD: Plan = Plan {
         "Plan Tune Center na czas gry (AMD): EPP 0, bez oszczędzania energii łączy, parkowanie rdzeni jak w planie Zrównoważony.",
         "Tune Center plan for gaming (AMD): EPP 0, no link power saving, core parking as in Balanced.",
     ),
-    amd: true,
+    kind: Kind::Amd,
 };
 
 /// Identyfikator planu Intel (dawniej "Tune Power Plan").
@@ -90,10 +141,10 @@ pub fn for_this_cpu() -> &'static Plan {
 impl Plan {
     /// Ustawienia planu: (podgrupa, ustawienie, prąd sieciowy, bateria).
     pub fn settings(&self) -> Vec<(&'static str, &'static str, u32, u32)> {
-        if self.amd {
-            SETTINGS.iter().filter(|s| s.0 != SUB_PROCESSOR && s.1 != PERSONALITY).chain(AMD_PROCESSOR).copied().collect()
-        } else {
-            SETTINGS.to_vec()
+        match self.kind {
+            Kind::Eco => eco_settings(crate::irq::game_cores().is_some_and(|g| g.1 == crate::irq::GameCores::Performance)),
+            Kind::Amd => SETTINGS.iter().filter(|s| s.0 != SUB_PROCESSOR && s.1 != PERSONALITY).chain(AMD_PROCESSOR).copied().collect(),
+            Kind::Intel => SETTINGS.to_vec(),
         }
     }
 
@@ -300,13 +351,17 @@ mod sys {
     }
 }
 
-/// Tworzy plan dla procesora tego komputera, jeśli go nie ma; istniejącego
-/// nie zmienia. Plan Intel o dawnej nazwie "Tune Power Plan" dostaje nową.
+/// Tworzy plan na czas gry dla procesora tego komputera i plan Eco, jeśli ich
+/// nie ma; istniejących nie zmienia. Plan Intel o dawnej nazwie "Tune Power Plan" dostaje nową.
 #[cfg(windows)]
 pub fn install() -> Result<Report, String> {
     let renamed = rename_old();
     let mut report = install_as(for_this_cpu(), for_this_cpu().guid)?;
     report.renamed = renamed;
+    let eco = install_as(&ECO, ECO.guid)?;
+    report.created |= eco.created;
+    report.written += eco.written;
+    report.refused += eco.refused;
     Ok(report)
 }
 
@@ -333,14 +388,7 @@ fn install_as(plan: &Plan, id: &str) -> Result<Report, String> {
         return Err(crate::i18n::tr("Windows nie utworzył planu zasilania.", "Windows did not create the power plan.").to_string());
     }
     let mut report = Report { created: true, ..Default::default() };
-    for (sub, setting, ac, dc) in plan.settings() {
-        if sys::write(&scheme, &Guid::parse(sub), &Guid::parse(setting), ac, dc) {
-            report.written += 1;
-        } else {
-            report.refused += 1;
-        }
-    }
-    if plan.amd {
+    if plan.kind != Kind::Intel {
         // Wartości domyślne planu "Zrównoważony" z rejestru: najpierw te
         // dostarczone przez sterownik (Prov...), potem systemowe.
         use crate::tune::reg;
@@ -352,6 +400,13 @@ fn install_as(plan: &Plan, id: &str) -> Result<Report, String> {
                     report.written += 1;
                 }
             }
+        }
+    }
+    for (sub, setting, ac, dc) in plan.settings() {
+        if sys::write(&scheme, &Guid::parse(sub), &Guid::parse(setting), ac, dc) {
+            report.written += 1;
+        } else {
+            report.refused += 1;
         }
     }
     sys::name(&scheme, plan.name, plan.description());
@@ -416,13 +471,23 @@ mod tests {
         assert!(amd.len() > 40 && amd.len() < INTEL.settings().len());
     }
 
-    /// Utworzenie obu planów pod testowymi GUID, odczyt i usunięcie:
+    #[test]
+    fn eco_plan_limits_fast_cores_only() {
+        let freq = |hybrid| eco_settings(hybrid).into_iter().filter(|s| s.1.starts_with("75b0ae3f")).map(|s| s.1.chars().last().unwrap()).collect::<String>();
+        // Rdzenie E bez limitu; procesor z jednym rodzajem rdzeni ma tylko klasę 0.
+        assert_eq!(freq(true), "12");
+        assert_eq!(freq(false), "0");
+        assert!(eco_settings(true).iter().all(|s| s.0 == SUB_PROCESSOR));
+        assert!(ECO.guid != INTEL.guid && ECO.guid != AMD.guid);
+    }
+
+    /// Utworzenie planów pod testowymi GUID, odczyt i usunięcie:
     /// `cargo test tune_plan_install_live -- --ignored --nocapture`.
     #[cfg(windows)]
     #[test]
     #[ignore]
     fn tune_plan_install_live() {
-        for (plan, test) in [(&INTEL, "7e57c0de-0000-4000-8000-000000000001"), (&AMD, "7e57c0de-0000-4000-8000-000000000002")] {
+        for (plan, test) in [(&INTEL, "7e57c0de-0000-4000-8000-000000000001"), (&AMD, "7e57c0de-0000-4000-8000-000000000002"), (&ECO, "7e57c0de-0000-4000-8000-000000000003")] {
             let _ = std::process::Command::new("powercfg").args(["/delete", test]).output();
             let r = install_as(plan, test).expect("install");
             eprintln!("{}: {r:?}", plan.name);
@@ -433,13 +498,16 @@ mod tests {
             };
             let epp = query("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
             let parking = query("0cc5b647-c1df-4637-891a-dec35c318583");
-            eprintln!("  EPP {epp:?}, parkowanie {parking:?}");
+            assert!(plan.kind != Kind::Eco || parking.as_deref().is_some_and(|l| l.ends_with("0x00000064")) || crate::irq::game_cores().is_none_or(|g| g.1 != crate::irq::GameCores::Performance));
+            let limit = query("75b0ae3f-bce0-45a7-8c89-c9611c25e101");
+            eprintln!("  EPP {epp:?}, parkowanie {parking:?}, limit P {limit:?}");
             let listed = crate::power_plan::plans().into_iter().find(|p| p.id == test).map(|p| p.name);
             // Drugie wywołanie nic nie zmienia.
             assert_eq!(install_as(plan, test).unwrap(), Report::default());
             std::process::Command::new("powercfg").args(["/delete", test]).status().unwrap();
-            assert!(r.created && r.written > 40 && r.refused == 0);
-            assert!(epp.is_some_and(|l| l.ends_with("0x00000000")));
+            let eco = plan.kind == Kind::Eco;
+            assert!(r.created && r.written > if eco { 5 } else { 40 } && r.refused == 0);
+            assert!(epp.is_some_and(|l| l.ends_with(if eco { "0x00000032" } else { "0x00000000" })));
             assert_eq!(listed.as_deref(), Some(plan.name));
         }
     }
