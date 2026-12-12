@@ -10,11 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, RichText};
-
-use crate::i18n::tr;
-use crate::icons::Icon;
-use crate::theme;
+mod ui;
 
 /// Plan zasilania Windows: identyfikator (GUID tekstem) i nazwa.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +125,19 @@ pub struct Settings {
     pub e_prefetch: bool,
     /// W trakcie gry najniższy priorytet karty dla programów w tle.
     pub gpu_bg_idle: bool,
+    /// Plan karty graficznej: przełączać, plan na czas gry i po niej (`None` -
+    /// domyślny, patrz `gpu_plan`) i czy wracać po zamknięciu gry.
+    pub gpu_plan: bool,
+    pub gpu_game: Option<u32>,
+    pub gpu_idle: Option<u32>,
+    pub gpu_restore: bool,
+}
+
+/// Znacznik w kopii ustawień: plan karty na czas gry jest włączony.
+const GPU_MARK: &str = "gpu_plan_active";
+
+fn gpu_idle(maker: crate::gpu_plan::Maker, s: &Settings) -> u32 {
+    crate::gpu_plan::idle_plan(maker, s.gpu_idle, None, crate::gpu_plan::game_plan(maker, s.gpu_game))
 }
 
 #[derive(Default)]
@@ -152,6 +161,12 @@ struct Shared {
     /// Programy w tle z obniżonym priorytetem karty (Drop przywraca).
     #[cfg(windows)]
     gpu_bg: Option<gpu_bg::Demoted>,
+    /// Plan karty na czas gry włączył program; obecny plan i błąd zmiany.
+    gpu_switched: bool,
+    gpu_active: Option<Result<Option<u32>, String>>,
+    gpu_error: Option<String>,
+    /// Kiedy ostatnio rysowano stronę (tylko wtedy czytany jest obecny plan).
+    gpu_looked: Option<Instant>,
     quit: bool,
 }
 
@@ -166,6 +181,9 @@ pub struct PowerPlan {
     gracemont: Option<bool>,
     /// Wynik przycisku "Utwórz plan".
     install_message: Option<String>,
+    /// Grafiki nagłówków kart i wysokość ich treści z poprzedniej klatki.
+    art: Option<[eframe::egui::TextureHandle; 2]>,
+    content: f32,
 }
 
 /// Nazwa gry, której proces działa: foldery gier (małymi literami) i nazwy.
@@ -175,6 +193,32 @@ fn running_game(games: &[(String, String)]) -> Option<(String, Vec<u32>)> {
     // Wszystkie procesy z folderu tej gry (launcher, właściwa gra).
     let pids = procs.iter().filter(|(_, p)| crate::game_watch::matches(dir, p)).map(|(pid, _)| *pid).collect();
     Some((name.clone(), pids))
+}
+
+/// Przerwa między obiegami: 2 s, a przy włączonym planie karty co 0,2 s szuka
+/// nowego procesu z folderu gry i kończy przerwę od razu (`true`) - sterownik
+/// czyta plan karty, gdy gra uruchamia grafikę.
+fn pause(games: &[(String, String)], seen: &mut std::collections::HashSet<u32>, fast: bool) -> bool {
+    if !fast {
+        seen.clear();
+        std::thread::sleep(Duration::from_secs(2));
+        return false;
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(200));
+        let now: std::collections::HashSet<u32> = crate::game_watch::pids().into_iter().collect();
+        // Pierwszy obieg tylko zapamiętuje procesy: działającą już grę znajdzie
+        // zwykłe sprawdzenie.
+        let found = !seen.is_empty()
+            && now.difference(seen).any(|pid| {
+                crate::game_watch::path_of(*pid).is_some_and(|p| games.iter().any(|(dir, _)| crate::game_watch::matches(dir, &p)))
+            });
+        *seen = now;
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 /// Przypisanie procesów gry do rdzeni P (zestawy procesorów Windows).
@@ -507,7 +551,7 @@ mod cores {
 impl PowerPlan {
     /// `dry` - tryb demonstracyjny: plan i rdzeń nie są ruszane także po zmianie ustawień.
     pub fn start(settings: Settings, dry: bool, repaint: impl Fn() + Send + 'static) -> Self {
-        let shared = Arc::new(Mutex::new(Shared { settings, ..Default::default() }));
+        let shared = Arc::new(Mutex::new(Shared { settings, gpu_switched: !dry && crate::tune::original(GPU_MARK).is_some(), ..Default::default() }));
         let s = shared.clone();
         crate::spawn("power-plan", move || {
             let mut games: Vec<(String, String)> = Vec::new();
@@ -527,6 +571,10 @@ impl PowerPlan {
             // Prefetchery rdzeni E: w tej sesji gry już próbowano; licznik obiegów.
             let mut prefetch_tried = false;
             let mut tick = 0u32;
+            let mut gpu: Option<Result<crate::gpu_plan::Control, String>> = None;
+            let mut gpu_tried = false;
+            let mut started = false;
+            let mut seen = std::collections::HashSet::new();
             loop {
                 let (settings, quit) = match s.lock() {
                     Ok(g) => (g.settings.clone(), g.quit),
@@ -536,14 +584,18 @@ impl PowerPlan {
                     crate::bridge::SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                let found = if settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch || settings.gpu_bg_idle {
+                let found = if settings.gpu_plan || settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch || settings.gpu_bg_idle {
                     // Lista gier odświeżana co 5 minut (nowo zainstalowane gry).
-                    if listed.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+                    if listed.is_none_or(|t| !started && t.elapsed() >= Duration::from_secs(300)) {
                         listed = Some(Instant::now());
                         games = crate::shaders::games::find_all()
                             .into_iter()
                             .map(|g| (g.dir.to_string_lossy().to_lowercase(), g.name))
                             .collect();
+                        #[cfg(test)]
+                        if let Ok(dir) = std::env::var("TC_GAME_DIR") {
+                            games.push((dir.to_lowercase(), "test".to_owned()));
+                        }
                     }
                     running_game(&games)
                 } else {
@@ -551,6 +603,55 @@ impl PowerPlan {
                 };
                 let game_pids: Vec<u32> = found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
                 let now = found.map(|f| f.0);
+                // Plan karty: najpierw, bo sterownik czyta go przy starcie gry.
+                if now.is_none() {
+                    gpu_tried = false;
+                }
+                let looked = s.lock().ok().and_then(|g| g.gpu_looked).is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+                let gpu_switched = s.lock().map(|g| g.gpu_switched).unwrap_or(false);
+                if (settings.gpu_plan || gpu_switched || looked) && gpu.is_none() {
+                    gpu = Some(crate::gpu_plan::Control::open());
+                }
+                let mut gpu_changed = false;
+                if let Some(control) = &gpu {
+                    let step = decide(settings.gpu_plan, now.is_some(), gpu_switched, gpu_tried, true);
+                    let result = match (step, control) {
+                        (Step::Nothing, _) => None,
+                        (_, Err(e)) => Some(Err(e.clone())),
+                        (Step::Game, Ok(c)) => {
+                            gpu_tried = true;
+                            // Znacznik w pliku: po awarii programu albo zaniku
+                            // zasilania w trakcie gry plan wróci przy starcie.
+                            crate::tune::remember(GPU_MARK, true.into());
+                            Some(c.set(crate::gpu_plan::game_plan(c.maker(), settings.gpu_game)))
+                        }
+                        (Step::Idle, Ok(c)) => settings.gpu_restore.then(|| c.set(gpu_idle(c.maker(), &settings))),
+                    };
+                    let failed = result.as_ref().is_some_and(|r| r.is_err());
+                    if step == Step::Idle || (step == Step::Game && failed) {
+                        crate::tune::forget(GPU_MARK);
+                    }
+                    let active = match control {
+                        Ok(c) if looked || step != Step::Nothing => Some(c.active()),
+                        Err(e) => Some(Err(e.clone())),
+                        _ => None,
+                    };
+                    if let Ok(mut g) = s.lock() {
+                        match step {
+                            Step::Game => g.gpu_switched = !failed,
+                            Step::Idle => g.gpu_switched = false,
+                            Step::Nothing => {}
+                        }
+                        if let Some(r) = result {
+                            g.gpu_error = r.err();
+                            gpu_changed = true;
+                        }
+                        if let Some(a) = active {
+                            gpu_changed |= g.gpu_active.as_ref() != Some(&a);
+                            g.gpu_active = Some(a);
+                        }
+                    }
+                }
                 // Czujniki: rzadsze odczyty, dopóki działa gra.
                 crate::bridge::SLOW.store(settings.slow_sensors && now.is_some(), std::sync::atomic::Ordering::Relaxed);
                 crate::bridge::GAME.store(now.is_some(), std::sync::atomic::Ordering::Relaxed);
@@ -684,6 +785,7 @@ impl PowerPlan {
                 };
                 if let Ok(mut g) = s.lock() {
                     let changed = prefetch_changed
+                        || gpu_changed
                         || gpu_bg_changed
                         || g.running != now
                         || g.awake_cpu != awake_cpu
@@ -710,10 +812,11 @@ impl PowerPlan {
                         repaint();
                     }
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                let idle = s.lock().map(|g| g.running.is_none()).unwrap_or(false);
+                started = pause(&games, &mut seen, settings.gpu_plan && idle);
             }
         });
-        Self { shared, plans: Vec::new(), active: None, read: None, dry, gracemont: None, install_message: None }
+        Self { shared, plans: Vec::new(), active: None, read: None, dry, gracemont: None, install_message: None, art: None, content: 0.0 }
     }
 
     /// Działająca gra, podtrzymywany rdzeń i błąd jego wykrycia.
@@ -754,189 +857,13 @@ impl PowerPlan {
             settings.no_eco = false;
             settings.e_prefetch = false;
             settings.gpu_bg_idle = false;
+            settings.gpu_plan = false;
         }
         if let Ok(mut s) = self.shared.lock() {
             s.settings = settings;
         }
     }
 
-    /// Strona w zakładce TUNE. Zwraca `true`, gdy ustawienia się zmieniły.
-    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> bool {
-        if self.read.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-            self.read = Some(Instant::now());
-            self.plans = plans();
-            self.active = active();
-        }
-        let before = settings.clone();
-        let (running, error) = self.shared.lock().map(|s| (s.running.clone(), s.error.clone())).unwrap_or_default();
-        let name_of = |id: &str| self.plans.iter().find(|p| p.id == id).map(|p| p.name.clone());
-
-        theme::heading(ui, Icon::Power, "Power plan");
-        theme::info(
-            ui,
-            tr(
-                "Gdy uruchomisz grę, program włącza wybrany plan zasilania Windows, a po jej zamknięciu wraca na drugi wybrany plan. Na czas gry najlepszy jest plan z wyłączonym parkowaniem rdzeni i pełnym taktowaniem, np. Najwyższa wydajność (Ultimate Performance) - można go utworzyć na stronie System - albo plan instalowany z programem: Intel Power Plan lub AMD Power Plan (ten zostawia parkowanie rdzeni, którego potrzebuje sterownik chipsetu AMD). Gra to każdy program uruchomiony z folderu gry wykrytej w Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net i Riot Games. Zmianę planu ręcznie w Windows między grami program zostawia w spokoju.",
-                "When you start a game, the program turns on the chosen Windows power plan, and when the game closes it returns to the second chosen plan. For gaming the best plan has core parking off and full clock speed, e.g. Ultimate Performance - you can create it on the System page - or the plan installed with the program: Intel Power Plan or AMD Power Plan (the latter keeps core parking, which the AMD chipset driver needs). A game is any program started from the folder of a game detected in Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net and Riot Games. A plan you change by hand in Windows between games is left alone.",
-            ),
-        );
-        ui.add_space(6.0);
-        ui.checkbox(&mut settings.enabled, tr("Przełączaj plan zasilania dla gier", "Switch the power plan for games"));
-        // Rdzenie dla gry: rdzenie P (procesor hybrydowy) albo pierwszy blok
-        // rdzeni z własną pamięcią L3 (np. Ryzen z dwoma CCD).
-        let game_cores = crate::irq::game_cores().map(|g| g.1);
-        let hybrid = game_cores.is_some();
-        let block = game_cores == Some(crate::irq::GameCores::CacheBlock);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled(
-                hybrid,
-                egui::Checkbox::new(
-                    &mut settings.p_cores,
-                    if block {
-                        tr("W trakcie gry przypisz grę do jednego bloku rdzeni (CCD)", "While a game runs, assign it to one core block (CCD)")
-                    } else {
-                        tr("W trakcie gry przypisz grę do rdzeni P", "While a game runs, assign it to the P cores")
-                    },
-                ),
-            )
-            .on_hover_text(if block {
-                tr(
-                    "Procesor ma kilka bloków rdzeni, każdy z własną pamięcią podręczną L3. Wątek gry przenoszony między blokami traci dane z pamięci podręcznej. Procesy uruchomionej gry dostają tylko pierwszy blok (w modelach X3D to blok z 3D V-Cache); drugi zostaje dla reszty systemu. W grach używających więcej rdzeni niż ma jeden blok może to zaszkodzić, więc sprawdź na stronie FPS przed i po. Sterownik chipsetu AMD robi podobną rzecz parkowaniem drugiego bloku - nie potrzebujesz obu naraz. Używa zestawów procesorów Windows (CPU Sets); po zamknięciu gry albo wyłączeniu opcji nic nie zostaje. Ta opcja nie była sprawdzona na sprzęcie AMD.",
-                    "The processor has several core blocks, each with its own L3 cache. A game thread moved between blocks loses its cached data. The running game's processes get only the first block (on X3D models the one with 3D V-Cache); the second stays for the rest of the system. In games that use more cores than one block has this can hurt, so check on the FPS page before and after. The AMD chipset driver does a similar thing by parking the second block - you do not need both. Uses Windows CPU Sets; nothing stays after the game closes or the option is turned off. This option has not been tested on AMD hardware.",
-                )
-            } else {
-                tr(
-                "Procesy uruchomionej gry dostają do dyspozycji tylko rdzenie wydajne (P); rdzenie E zostają dla reszty systemu. Pomaga w grach, których wątki Windows przenosi na rdzenie E - w innych nic nie zmienia albo szkodzi, więc sprawdź na stronie FPS przed i po. Zmierzone na i7-13850HX w teście Tune Mark (Unreal Engine 5, tryb ograniczony przez procesor): po przypisaniu do rdzeni P średni FPS spadł o 4-5 %, 1 % low o 4-8 %, a wahania czasu klatki wzrosły prawie dwukrotnie - silnik używał rdzeni E do pracy pomocniczej. Używa zestawów procesorów Windows (CPU Sets); po zamknięciu gry albo wyłączeniu opcji nic nie zostaje. Gra chroniona przez anticheat może odrzucić zmianę - wtedy program to pokaże.",
-                "The running game's processes get only the performance (P) cores; the E cores stay for the rest of the system. Helps in games whose threads Windows moves to E cores - in others it changes nothing or hurts, so check on the FPS page before and after. Measured on an i7-13850HX in the Tune Mark benchmark (Unreal Engine 5, CPU-bound mode): after assigning it to the P cores average FPS fell by 4-5 %, 1 % low by 4-8 % and frame-time jitter almost doubled - the engine was using the E cores for helper work. Uses Windows CPU Sets; nothing stays after the game closes or the option is turned off. A game protected by anti-cheat may reject the change - the program shows it then.",
-                )
-            })
-            .on_disabled_hover_text(tr("Ten procesor nie ma rdzeni E ani kilku bloków rdzeni.", "This processor has neither E cores nor several core blocks."));
-            if settings.p_cores {
-                match self.p_cores() {
-                    Some((ok, 0)) => {
-                        ui.label(RichText::new(crate::trf!("przypisane procesy: {ok}", "assigned processes: {ok}")).size(12.5).color(theme::ok()));
-                    }
-                    Some((ok, refused)) => {
-                        ui.label(
-                            RichText::new(crate::trf!(
-                                "przypisane: {ok}, odrzucone przez system: {refused}",
-                                "assigned: {ok}, refused by the system: {refused}"
-                            ))
-                            .size(12.5)
-                            .color(theme::warn()),
-                        );
-                    }
-                    None => {}
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut settings.no_eco, tr("W trakcie gry zdejmuj z niej tryb wydajności Windows", "While a game runs, remove Windows efficiency mode from it")).on_hover_text(tr(
-                "Tryb wydajności (Efficiency Mode, zielony listek w Menedżerze zadań) obniża procesowi priorytet do najniższego, kieruje go na rdzenie energooszczędne i najniższe taktowanie. Windows 11 lub użytkownik może nałożyć go także na proces gry. Program sprawdza procesy uruchomionej gry i zdejmuje z nich ten tryb, przywracając zwykły priorytet. Używa udokumentowanej funkcji Windows; nie zmienia niczego na stałe. Gra chroniona przez anticheat może nie pozwolić na odczyt - wtedy nic się nie dzieje.",
-                "Efficiency mode (the green leaf in Task Manager) drops a process to the lowest priority and steers it to efficient cores and the lowest clock speed. Windows 11 or the user can put a game's process into it too. The program checks the running game's processes and removes this mode, restoring normal priority. It uses a documented Windows function and changes nothing permanently. A game protected by anti-cheat may not allow reading its state - then nothing happens.",
-            ));
-            let n = self.eco_cleared();
-            if settings.no_eco && n > 0 {
-                ui.label(RichText::new(crate::trf!("zdjęto w tej grze: {n}", "removed in this game: {n}")).size(12.5).color(theme::ok()));
-            }
-        });
-        // Prefetchery rdzeni E: tylko Intel z rdzeniami E Gracemont.
-        let gracemont = *self.gracemont.get_or_insert_with(crate::cpu::eprefetch::supported);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled(
-                gracemont,
-                egui::Checkbox::new(&mut settings.e_prefetch, tr("W trakcie gry wyłącz prefetchery L2 rdzeni E", "While a game runs, turn off the E cores' L2 prefetchers")),
-            )
-            .on_hover_text(tr(
-                "Rdzenie E same wczytują dane \"na zapas\" do wspólnej pamięci L3 i RAM (MLC Streamer i L2 AMP). Wątki gry na rdzeniach P konkurują wtedy z nimi o pamięć podręczną i łącze do pamięci. Program wyłącza te dwa prefetchery na rdzeniach E (rejestr MSR 0x1A4, opisany przez Intela), dopóki działa gra, i przywraca poprzednie wartości po jej zamknięciu. Na i7-13850HX w Tune Mark: 1% low +4 %, średnie FPS +2 %, czas klatki równiejszy o 13 %, opóźnienie -11 %. Programy obciążające rdzenie E (kompilacja, kodowanie wideo) uruchomione w trakcie gry mogą działać wolniej. Wymaga sterownika PawnIO; restart przywraca wartości fabryczne.",
-                "E cores fetch data \"ahead\" into the shared L3 cache and RAM on their own (MLC Streamer and L2 AMP). Game threads on the P cores then compete with them for cache and the memory link. The program turns these two prefetchers off on the E cores (MSR 0x1A4, documented by Intel) while a game runs and restores the previous values after it closes. On an i7-13850HX in Tune Mark: 1% low +4 %, average FPS +2 %, frame time 13 % steadier, latency -11 %. Programs loading the E cores (compiling, video encoding) started during the game may run slower. Needs the PawnIO driver; a restart restores the factory values.",
-            ))
-            .on_disabled_hover_text(tr(
-                "Dotyczy procesorów Intel z rdzeniami E Gracemont (Core 12. i 13./14. generacji).",
-                "Applies to Intel processors with Gracemont E cores (12th and 13th/14th gen Core).",
-            ));
-            if settings.e_prefetch {
-                match self.prefetch() {
-                    (Some(n), _) => {
-                        ui.label(RichText::new(crate::trf!("wyłączone na rdzeniach E: {n}", "off on E cores: {n}")).size(12.5).color(theme::ok()));
-                    }
-                    (None, Some(e)) => {
-                        ui.label(RichText::new(e).size(12.5).color(theme::warn()));
-                    }
-                    (None, None) => {}
-                }
-            }
-        });
-        ui.add_space(6.0);
-        // Plan na czas gry dla procesora tego komputera ("Intel Power Plan" albo
-        // "AMD Power Plan"): instalowany razem z programem; gdy go brak -
-        // przycisk. Bez wybranego planu gry program podpowiada ten plan.
-        let own = crate::tune_plan::for_this_cpu();
-        let tune_plan = self.plans.iter().any(|p| p.id.eq_ignore_ascii_case(own.guid));
-        if tune_plan && settings.game.is_empty() {
-            settings.game = own.guid.to_owned();
-        }
-        if !tune_plan {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(crate::trf!("Brak planu \"{}\" na czas gry.", "The \"{}\" plan for gaming is missing.", own.name)).color(theme::muted()));
-                if ui.button(tr("Utwórz plan", "Create the plan")).clicked() {
-                    self.install_message = Some(match crate::tune_plan::install() {
-                        Ok(_) => tr("Plan utworzony.", "Plan created.").to_owned(),
-                        Err(e) => e,
-                    });
-                    self.read = None;
-                }
-            });
-        }
-        if let Some(m) = &self.install_message {
-            ui.label(RichText::new(m).size(12.5).color(theme::muted()));
-        }
-        ui.add_space(6.0);
-
-        let plans = self.plans.clone();
-        let combo = |ui: &mut egui::Ui, id: &str, label: &str, value: &mut String| {
-            ui.label(label);
-            let shown = name_of(value).unwrap_or_else(|| tr("(nie wybrano)", "(not chosen)").to_owned());
-            egui::ComboBox::from_id_salt(id).width(320.0).selected_text(shown).show_ui(ui, |ui| {
-                for p in &plans {
-                    ui.selectable_value(value, p.id.clone(), &p.name);
-                }
-            });
-            ui.end_row();
-        };
-        egui::Grid::new("power_plan_grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-            combo(ui, "power_plan_game", tr("Plan podczas gry", "Plan while a game runs"), &mut settings.game);
-            combo(ui, "power_plan_idle", tr("Plan po zamknięciu gry", "Plan after the game closes"), &mut settings.idle);
-            ui.label(tr("Aktywny teraz", "Active now"));
-            let active = self.active.as_deref().and_then(name_of).unwrap_or_else(|| "?".to_owned());
-            ui.label(RichText::new(active).strong().color(theme::accent()));
-            ui.end_row();
-            ui.label(tr("Gra", "Game"));
-            match &running {
-                Some(name) => ui.label(RichText::new(name).color(theme::ok())),
-                None if settings.enabled || settings.p_cores || settings.keep_awake || settings.e_prefetch => {
-                    ui.label(RichText::new(tr("żadna nie jest uruchomiona", "none is running")).color(theme::muted()))
-                }
-                None => ui.label(RichText::new(tr("funkcja wyłączona", "feature off")).color(theme::muted())),
-            };
-            ui.end_row();
-        });
-        if settings.enabled && (settings.game.is_empty() || settings.idle.is_empty()) {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(tr("Wybierz oba plany - bez nich program niczego nie przełącza.", "Choose both plans - without them the program switches nothing."))
-                    .color(theme::warn()),
-            );
-        }
-        if let Some(e) = error {
-            ui.label(RichText::new(e).color(theme::warn()));
-        }
-
-        let changed = *settings != before;
-        if changed {
-            self.set(settings.clone());
-        }
-        changed
-    }
 }
 
 impl Drop for PowerPlan {
@@ -952,6 +879,12 @@ impl Drop for PowerPlan {
             }
             if s.switched && !s.settings.idle.is_empty() {
                 let _ = sys::set_active(&s.settings.idle);
+            }
+            if s.gpu_switched && s.settings.gpu_restore {
+                if let Ok(c) = crate::gpu_plan::Control::open() {
+                    let _ = c.set(gpu_idle(c.maker(), &s.settings));
+                }
+                crate::tune::forget(GPU_MARK);
             }
         }
     }
@@ -1003,5 +936,33 @@ mod tests {
         }
         assert!(!list.is_empty());
         assert!(list.iter().any(|p| Some(&p.id) == active.as_ref()));
+    }
+
+    /// Cały łańcuch na żywo: plan karty włączany po starcie gry z folderu
+    /// `TC_GAME_DIR` i przywracany po jej zamknięciu (grę uruchamia i zamyka
+    /// wywołujący): `cargo test gpu_plan_game_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn gpu_plan_game_live() {
+        let control = crate::gpu_plan::Control::open().unwrap();
+        let before = control.active().unwrap().unwrap();
+        assert_ne!(before, 1);
+        let settings = Settings { gpu_plan: true, gpu_game: Some(1), gpu_idle: Some(before), gpu_restore: true, ..Default::default() };
+        let plan = PowerPlan::start(settings, false, || {});
+        let (start, mut last) = (Instant::now(), before);
+        while start.elapsed() < Duration::from_secs(90) {
+            let now = control.active().unwrap().unwrap();
+            if now != last {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+                println!("PLAN {last} -> {now} w {ms}");
+                last = now;
+                if now == before {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(plan);
+        assert_eq!(control.active().unwrap(), Some(before));
     }
 }

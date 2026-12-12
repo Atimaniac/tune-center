@@ -247,6 +247,48 @@ pub fn process_paths() -> Vec<String> {
     Vec::new()
 }
 
+/// Numery działających procesów - dużo tańsze niż `process_list`.
+#[cfg(windows)]
+pub fn pids() -> Vec<u32> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32EnumProcesses(ids: *mut u32, bytes: u32, needed: *mut u32) -> i32;
+    }
+    let mut ids = vec![0u32; 4096];
+    let mut needed = 0u32;
+    // SAFETY: bufor o podanym rozmiarze w bajtach.
+    let ok = unsafe { K32EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut needed) } != 0;
+    ids.truncate(if ok { needed as usize / 4 } else { 0 });
+    ids
+}
+
+#[cfg(not(windows))]
+pub fn pids() -> Vec<u32> {
+    Vec::new()
+}
+
+/// Pełna ścieżka procesu; `None` - proces chroniony albo już zamknięty.
+#[cfg(windows)]
+pub fn path_of(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: uchwyt zamykany przed powrotem, bufor o podanym rozmiarze.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        r.ok()?;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+#[cfg(not(windows))]
+pub fn path_of(_: u32) -> Option<String> {
+    None
+}
+
 /// Wątek obserwujący procesy.
 pub struct Watcher {
     rules: Arc<Mutex<Vec<Rule>>>,

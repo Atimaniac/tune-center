@@ -1419,6 +1419,18 @@ bez parkowania to psuje; głębokie uśpienie pozostałych rdzeni jest też
 potrzebne do najwyższego taktowania pojedynczych rdzeni. Plan AMD nie był
 jeszcze sprawdzony na sprzęcie AMD.
 
+**Plan zasilania karty graficznej** (strona Power plan, domyślnie wyłączone) -
+program przełącza plan karty przy uruchomieniu gry, a po jej zamknięciu wraca
+na wybrany plan. Na kartach NVIDIA zmienia globalne ustawienie sterownika „Tryb
+zarządzania energią” (to samo, co w Panelu sterowania NVIDIA), np. „Maksymalna
+wydajność” w grze i domyślne poza nią. Sterownik czyta je, gdy gra uruchamia
+grafikę, dlatego program szuka nowej gry co 0,2 s. Zmierzone na RTX 5070 w Tune
+Mark z limitem 30 FPS: ok. 2400 MHz bez przełączania i 2548 MHz z nim; przy
+mocno obciążonej karcie nie było różnicy. Na kartach AMD Radeon przełącza gotowe
+ustawienia strojenia z AMD Software (Power Saver, Quiet, Balanced, Turbo, Rage),
+a przy własnym strojeniu niczego nie zmienia. Część AMD nie była sprawdzona na
+sprzęcie AMD. Karty Intel Arc nie mają planów do przełączania.
+
 **Prefetchery L2 rdzeni E wyłączone w trakcie gry** (strona Power plan,
 Intel Core 12.-14. generacji z rdzeniami E Gracemont, domyślnie wyłączone):
 rdzenie E same wczytują dane "na zapas" do wspólnej pamięci L3 i RAM,

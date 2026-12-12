@@ -51,6 +51,7 @@ mod file_dialog;
 mod game_watch;
 mod gpu;
 mod gpu_fans;
+mod gpu_plan;
 mod gsp;
 mod hags;
 mod hitch_apps;
@@ -1908,6 +1909,12 @@ impl eframe::App for App {
                                 c.game_p_cores = s.p_cores;
                                 c.game_no_eco = s.no_eco;
                                 c.game_e_prefetch = s.e_prefetch;
+                                c.gpu_plan_enabled = s.gpu_plan;
+                                c.gpu_plan_game = s.gpu_game;
+                                c.gpu_plan_idle = s.gpu_idle;
+                                c.gpu_plan_restore = s.gpu_restore;
+                                c.game_gpu_bg_idle = s.gpu_bg_idle;
+                                c.gpu_core_awake = s.keep_awake;
                                 c.save();
                             }
                         }
@@ -2284,5 +2291,9 @@ fn plan_settings(c: &config::Config, demo: bool) -> power_plan::Settings {
         e_prefetch: c.game_e_prefetch && !demo,
         gpu_bg_idle: c.game_gpu_bg_idle && !demo,
         slow_sensors: c.sensors_slow_in_game && !demo,
+        gpu_plan: c.gpu_plan_enabled && !demo,
+        gpu_game: c.gpu_plan_game,
+        gpu_idle: c.gpu_plan_idle,
+        gpu_restore: c.gpu_plan_restore,
     }
 }

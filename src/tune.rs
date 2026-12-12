@@ -530,7 +530,7 @@ fn save_backup(b: &Backup) {
 }
 
 /// Zapamiętuje oryginał tylko przy pierwszej zmianie pozycji.
-fn remember(key: &str, value: serde_json::Value) {
+pub(crate) fn remember(key: &str, value: serde_json::Value) {
     let mut b = load_backup();
     b.values.entry(key.to_owned()).or_insert(value);
     save_backup(&b);
@@ -543,7 +543,7 @@ pub(crate) fn forget(key: &str) {
     }
 }
 
-fn original(key: &str) -> Option<serde_json::Value> {
+pub(crate) fn original(key: &str) -> Option<serde_json::Value> {
     load_backup().values.get(key).cloned()
 }
 

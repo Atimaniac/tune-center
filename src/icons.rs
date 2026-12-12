@@ -39,6 +39,10 @@ pub enum Icon {
     Bus,
     /// Oprogramowanie (sterownik): okno programu ze znacznikami kodu.
     Driver,
+    /// Oszczędzanie energii.
+    Leaf,
+    /// Stan bieżący (trójkąt).
+    Play,
 }
 
 /// Rysuje ikonę wpisaną w kwadrat `rect`.
@@ -112,6 +116,22 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 color,
                 Stroke::NONE,
             ));
+        }
+        Icon::Leaf => {
+            // Liść: dwa łuki od nasady do czubka i nerw.
+            let mut outline = Vec::new();
+            for (bx, by) in [(-0.42, -0.34), (0.36, 0.44)] {
+                for i in 0..=14 {
+                    let t = if bx < 0.0 { i as f32 / 14.0 } else { 1.0 - i as f32 / 14.0 };
+                    let (a, b, d) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
+                    outline.push(p(-0.3 * a + bx * b + 0.42 * d, 0.3 * a + by * b - 0.42 * d));
+                }
+            }
+            painter.add(Shape::closed_line(outline, stroke));
+            painter.line_segment([p(-0.46, 0.46), p(0.12, -0.12)], stroke);
+        }
+        Icon::Play => {
+            painter.add(Shape::closed_line(vec![p(-0.3, -0.42), p(0.4, 0.0), p(-0.3, 0.42)], stroke));
         }
         Icon::Options => {
             for k in 0..8 {

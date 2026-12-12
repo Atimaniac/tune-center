@@ -89,6 +89,16 @@ pub struct Config {
     pub power_plan_game: String,
     #[serde(default)]
     pub power_plan_idle: String,
+    /// Plan karty graficznej dla gier: włączone, plan na czas gry, plan po grze
+    /// (`None` - domyślny) i czy wracać na niego po zamknięciu gry.
+    #[serde(default)]
+    pub gpu_plan_enabled: bool,
+    #[serde(default)]
+    pub gpu_plan_game: Option<u32>,
+    #[serde(default)]
+    pub gpu_plan_idle: Option<u32>,
+    #[serde(default = "yes")]
+    pub gpu_plan_restore: bool,
     /// W trakcie gry nie pozwalać zasnąć rdzeniowi obsługującemu kartę graficzną.
     #[serde(default)]
     pub gpu_core_awake: bool,
@@ -205,6 +215,10 @@ impl Default for Config {
             power_plan_enabled: false,
             power_plan_game: String::new(),
             power_plan_idle: String::new(),
+            gpu_plan_enabled: false,
+            gpu_plan_game: None,
+            gpu_plan_idle: None,
+            gpu_plan_restore: true,
             gpu_core_awake: false,
             game_p_cores: false,
             game_no_eco: true,

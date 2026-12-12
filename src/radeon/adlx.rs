@@ -375,12 +375,24 @@ pub mod gpu {
 /// (`IADLXGPU*`); `GetManual*` zwracają IADLXInterface - właściwy interfejs
 /// przez `QueryInterface`.
 pub mod tuning {
+    pub const IS_SUPPORTED_PRESET: usize = 7;
     pub const IS_SUPPORTED_MANUAL_GFX: usize = 8;
     pub const IS_SUPPORTED_MANUAL_VRAM: usize = 9;
     pub const IS_SUPPORTED_MANUAL_FAN: usize = 10;
+    pub const GET_PRESET: usize = 13;
     pub const GET_MANUAL_GFX: usize = 14;
     pub const GET_MANUAL_VRAM: usize = 15;
     pub const GET_MANUAL_FAN: usize = 16;
+}
+
+/// IADLXGPUPresetTuning (IGPUPresetTuning.h): po pięć metod w kolejności
+/// Power Saver, Quiet, Balanced, Turbo, Rage.
+pub mod preset {
+    pub const IID: &str = "IADLXGPUPresetTuning";
+    pub const COUNT: u32 = 5;
+    pub const IS_SUPPORTED: usize = 3;
+    pub const IS_CURRENT: usize = 8;
+    pub const SET: usize = 13;
 }
 
 /// IADLXManualTuningStateList / IADLXManualFanTuningStateList: jak `list`

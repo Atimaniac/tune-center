@@ -234,6 +234,14 @@ impl Drs {
         Ok(())
     }
 
+    /// Bez nowej kopii zapasowej, jeśli jakaś już jest - dla ustawienia
+    /// przełączanego przy każdej grze.
+    pub fn keep_old_backup(&mut self) {
+        if self.backed_up.is_none() {
+            self.backed_up = backups().into_iter().next();
+        }
+    }
+
     /// Ścieżka kopii zapasowej zrobionej w tym uruchomieniu.
     pub fn backup_path(&self) -> Option<&PathBuf> {
         self.backed_up.as_ref()
