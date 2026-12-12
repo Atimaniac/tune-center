@@ -146,7 +146,7 @@ impl Sched {
         self.blocks_resolved = self.blocks.len();
     }
 
-    fn name(&self, pid: u32) -> String {
+    pub fn name(&self, pid: u32) -> String {
         self.names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}"))
     }
 }

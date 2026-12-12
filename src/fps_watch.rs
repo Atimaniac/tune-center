@@ -275,6 +275,19 @@ pub fn parse_time_100ns(text: &str) -> Option<u64> {
     Some(secs * 10_000_000 + sub)
 }
 
+/// Wartości wszystkich pól `<Data>` wpisu, w kolejności.
+fn data_values(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in xml.split("<Data").skip(1) {
+        let Some((head, rest)) = part.split_once('>') else { continue };
+        if head.ends_with('/') {
+            continue;
+        }
+        out.push(rest.split("</Data>").next().unwrap_or("").trim().to_owned());
+    }
+    out
+}
+
 /// Wpis dziennika z jego zapisu XML.
 pub fn parse_log(xml: &str) -> Option<LogRecord> {
     let at = xml.find("<Provider Name='")? + "<Provider Name='".len();
@@ -283,7 +296,9 @@ pub fn parse_log(xml: &str) -> Option<LogRecord> {
     let record = element(xml, "EventRecordID")?.trim().parse().ok()?;
     let at = xml.find("TimeCreated SystemTime='")? + "TimeCreated SystemTime='".len();
     let time = parse_time_100ns(&xml[at..])?;
-    let detail: String = element(xml, "Data").unwrap_or("").trim().chars().take(80).collect();
+    // Błędy sprzętowe: rdzeń, typ i urządzenie; reszta: pole, które coś mówi.
+    let hardware = provider.ends_with("WHEA-Logger").then(|| crate::whea::parse(xml)).flatten().map(|e| e.detail).filter(|d| !d.is_empty());
+    let detail: String = hardware.unwrap_or_else(|| crate::hitch_events::best_detail(&data_values(xml))).chars().take(80).collect();
     Some(LogRecord { record, time, provider, id, detail })
 }
 
@@ -454,10 +469,12 @@ mod sys {
         start: (i64, u64),
         ticks_per_ms: f64,
         /// Największy numer wpisu odebrany z każdego dziennika.
-        seen: [u64; 2],
+        seen: Vec<u64>,
     }
 
     const CHANNELS: [&str; 2] = ["System", "Application"];
+    /// Dzienniki szczegółowe (zrzuty pamięci, urządzenia, dyski).
+    use crate::hitch_events::CHANNELS as EXTRA;
 
     impl Log {
         fn poll(&mut self, collector: &Mutex<Collector>) {
@@ -482,8 +499,49 @@ mod sys {
                 *seen = newest;
                 if let (false, Ok(mut c)) = (fresh.is_empty(), collector.lock()) {
                     for r in fresh.iter().rev() {
-                        c.context.logged(log_entry(r, self.start, self.ticks_per_ms));
+                        let entry = log_entry(r, self.start, self.ticks_per_ms);
+                        if crate::hitch_events::is_gpu_reset(&r.provider, r.id, &r.detail) {
+                            let ticks = (2500.0 * self.ticks_per_ms) as i64;
+                            c.context.moment(entry.at - ticks, entry.at + ticks, crate::hitch_events::Moment::GpuReset);
+                        }
+                        c.context.logged(entry);
                     }
+                }
+            }
+            self.poll_extra(collector, &since);
+        }
+
+        /// Dzienniki szczegółowe: tylko wpisy o znanym znaczeniu.
+        fn poll_extra(&mut self, collector: &Mutex<Collector>, since: &str) {
+            for (i, (channel, ids)) in EXTRA.iter().enumerate() {
+                let seen = &mut self.seen[CHANNELS.len() + i];
+                let (last, mut newest) = (*seen, *seen);
+                let mut fresh = Vec::new();
+                let _ = crate::whea::query_xml(channel, &crate::hitch_events::query(ids, since), 100, &mut |xml| {
+                    let Some(r) = parse_log(xml) else { return true };
+                    if r.record <= last {
+                        return false;
+                    }
+                    newest = newest.max(r.record);
+                    if r.time >= self.start.1 {
+                        if let Some(m) = crate::hitch_events::meaning(&r.provider, r.id, xml, &crate::irq::device_friendly) {
+                            fresh.push((r, m));
+                        }
+                    }
+                    true
+                });
+                *seen = newest;
+                let Ok(mut c) = collector.lock() else { continue };
+                for (r, m) in fresh.into_iter().rev() {
+                    let mut entry = log_entry(&r, self.start, self.ticks_per_ms);
+                    let ticks = |ms: f64| (ms * self.ticks_per_ms) as i64;
+                    if let Some(what) = m.what {
+                        c.context.moment(entry.at - ticks(m.before_ms), entry.at + ticks(m.after_ms), what);
+                    }
+                    // Do listy wpisów; z zacięciem łączy je już `moment`.
+                    entry.at = i64::MIN;
+                    entry.detail = m.detail;
+                    c.context.logged(entry);
                 }
             }
         }
@@ -503,7 +561,7 @@ mod sys {
             unsafe { QueryPerformanceFrequency(&mut freq) };
             let ticks_per_ms = freq.max(1) as f64 / 1000.0;
             let stop = Arc::new(AtomicBool::new(false));
-            let log = Arc::new(Mutex::new(Log { start: (qpc(), now_100ns()), ticks_per_ms, seen: [0; 2] }));
+            let log = Arc::new(Mutex::new(Log { start: (qpc(), now_100ns()), ticks_per_ms, seen: vec![0; CHANNELS.len() + EXTRA.len()] }));
             let (s, l, c) = (stop.clone(), log.clone(), collector.clone());
             let thread = crate::spawn("fps-watch", move || {
                 let mut probe = Probe::open();
@@ -845,5 +903,48 @@ mod tests {
         let r = parse_log(DISK).unwrap();
         let e = log_entry(&r, (1000, unix * 10_000_000), 10.0);
         assert_eq!((e.at, e.label.as_str()), (3500, "disk 153"));
+    }
+}
+
+/// Prawdziwe wpisy z dzienników szczegółowych z ostatnich 30 dni:
+/// `cargo test extra_log_live -- --ignored --nocapture`.
+#[cfg(all(test, windows))]
+mod extra_live {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn extra_log_live() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let since = utc_text(now - 30 * 86_400);
+        for (channel, ids) in crate::hitch_events::CHANNELS {
+            let (mut all, mut used) = (0, std::collections::BTreeMap::<String, (u32, String)>::new());
+            let t = std::time::Instant::now();
+            let r = crate::whea::query_xml(channel, &crate::hitch_events::query(ids, &since), 5000, &mut |xml| {
+                all += 1;
+                let rec = parse_log(xml).expect("wpis");
+                if let Some(m) = crate::hitch_events::meaning(&rec.provider, rec.id, xml, &crate::irq::device_friendly) {
+                    let e = used.entry(format!("{} {:?}", log_label(&rec.provider, rec.id), m.what)).or_default();
+                    e.0 += 1;
+                    e.1 = format!("{} (przed {:.0} ms)", m.detail, m.before_ms);
+                }
+                true
+            });
+            println!("{channel}: {all} wpisów, {:?}, {:.1} ms", r.err(), t.elapsed().as_secs_f64() * 1000.0);
+            for (k, v) in used {
+                println!("   {} x {k} | {}", v.0, v.1);
+            }
+        }
+        let query = format!("*[System[Provider[@Name='nvlddmkm'] and TimeCreated[@SystemTime>='{since}']]]");
+        let mut resets = 0;
+        let _ = crate::whea::query_xml("System", &query, 200, &mut |xml| {
+            let r = parse_log(xml).unwrap();
+            resets += u32::from(crate::hitch_events::is_gpu_reset(&r.provider, r.id, &r.detail));
+            if r.id == 153 && resets <= 2 {
+                println!("{} | {}", log_label(&r.provider, r.id), r.detail);
+            }
+            true
+        });
+        println!("wpisów o resecie karty: {resets}");
     }
 }

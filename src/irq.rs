@@ -244,7 +244,7 @@ mod sys {
     }
 
     /// Nazwa urządzenia: FriendlyName albo DeviceDesc.
-    fn name_of(instance: &str) -> String {
+    pub fn name_of(instance: &str) -> String {
         let path = enum_path(instance);
         text(&path, "FriendlyName").or_else(|| text(&path, "DeviceDesc")).map(|raw| super::display_name(&raw)).unwrap_or_default()
     }
@@ -481,6 +481,17 @@ mod sys {
 }
 
 pub use sys::{pin, restore, scan};
+
+/// Nazwa urządzenia Windows z rejestru (FriendlyName albo DeviceDesc).
+pub fn device_friendly(instance: &str) -> Option<String> {
+    #[cfg(windows)]
+    return Some(sys::name_of(instance)).filter(|n| !n.is_empty());
+    #[cfg(not(windows))]
+    {
+        let _ = instance;
+        None
+    }
+}
 
 #[cfg(test)]
 mod tests {

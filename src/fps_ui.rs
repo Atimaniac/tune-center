@@ -174,6 +174,14 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         Cause::Overheat => tr("dławienie termiczne procesora", "processor thermal throttling").to_owned(),
         Cause::PowerLimit(name) => crate::trf!("limit mocy procesora ({name})", "processor power limit ({name})"),
         Cause::LowMemory => tr("brak pamięci RAM / wirtualnej", "out of RAM / virtual memory").to_owned(),
+        Cause::GpuBusy(name) => crate::trf!("karta graficzna zajęta przez {name}", "graphics card taken by {name}"),
+        Cause::GpuReset => tr("reset karty graficznej", "graphics card reset").to_owned(),
+        Cause::MemoryDump => tr("Windows zapisywał zrzut pamięci", "Windows was saving a memory dump").to_owned(),
+        Cause::DisplayMode => tr("zmiana trybu ekranu", "display mode change").to_owned(),
+        Cause::SwapChain => tr("gra przebudowała obraz", "the game rebuilt its picture").to_owned(),
+        Cause::Focus(name) => crate::trf!("przejście do okna {name}", "switch to the {name} window"),
+        Cause::Device(name) => crate::trf!("urządzenie {name}", "device {name}"),
+        Cause::DiskStall => tr("dysk przestał odpowiadać", "drive stopped responding").to_owned(),
         Cause::SlowDisk => tr("długi odczyt z dysku", "slow disk read").to_owned(),
         Cause::App(name) => crate::trf!("program {name}", "program {name}"),
         Cause::Log(label) => crate::trf!("dziennik Windows: {label}", "Windows log: {label}"),
@@ -214,6 +222,38 @@ fn cause_hint(cause: &Cause) -> &'static str {
             "W czasie tej klatki brakowało pamięci: wolnego RAM było poniżej 5 % albo pamięć wirtualna (RAM + plik stronicowania) była zajęta w co najmniej 95 %, a system doczytywał strony z dysku lub kompresował pamięć. Zamknij przeglądarkę i programy w tle, zostaw plik stronicowania zarządzany przez system albo dołóż RAM.",
             "At the time of this frame memory was short: free RAM was below 5 % or virtual memory (RAM + page file) was at least 95 % used, while the system was reading pages back from disk or compressing memory. Close the browser and background programs, leave the page file system-managed or add RAM.",
         ),
+        Cause::GpuBusy(_) => tr(
+            "W trakcie długiej klatki ten program pracował na tym samym silniku karty graficznej co gra przez co najmniej 4 ms i 30 % czasu klatki, więc gra czekała na kartę. Włącz najniższy priorytet karty dla programów w tle (TUNE > System) albo zamknij program na czas gry. „dwm.exe” to pulpit Windows: animowane tapety, drugi ekran z filmem, okna nad grą.",
+            "During the long frame this program was working on the same graphics card engine as the game for at least 4 ms and 30 % of the frame time, so the game waited for the card. Turn on the lowest graphics card priority for background programs (TUNE > System) or close the program while playing. \"dwm.exe\" is the Windows desktop: animated wallpapers, a second screen with video, windows over the game.",
+        ),
+        Cause::GpuReset => tr(
+            "Karta graficzna przestała odpowiadać i Windows uruchomił jej sterownik od nowa (TDR, domyślnie po 2 sekundach). Najczęstsze powody: zbyt duże podkręcenie albo za niskie napięcie karty, błąd sterownika, zasilanie. Cofnij podkręcenie i undervolt, a jeśli to nie pomoże - zainstaluj inny sterownik.",
+            "The graphics card stopped responding and Windows restarted its driver (TDR, after 2 seconds by default). The most common reasons: too much overclocking or too low a voltage, a driver bug, the power supply. Undo the overclock and undervolt, and if that does not help, install another driver.",
+        ),
+        Cause::MemoryDump => tr(
+            "Windows zatrzymał wszystkie rdzenie procesora, żeby zapisać zrzut pamięci do diagnozy. Robi to po poważnym błędzie sterownika, najczęściej karty graficznej - szukaj przyczyny tam.",
+            "Windows stopped every processor core to save a memory dump for diagnosis. It does that after a serious driver error, most often of the graphics card - look for the cause there.",
+        ),
+        Cause::DisplayMode => tr(
+            "W tym czasie zmieniał się tryb ekranu: rozdzielczość, odświeżanie, HDR albo podłączenie lub wybudzenie monitora. Sprawdź kabel, automatyczny wybór wejścia i głęboki sen monitora; w grze pomaga okno bez ramek.",
+            "At that time the display mode was changing: resolution, refresh rate, HDR, or a monitor being connected or woken up. Check the cable, the monitor's automatic input selection and deep sleep; a borderless window helps in the game.",
+        ),
+        Cause::SwapChain => tr(
+            "Gra przebudowywała swój obraz: zmiana rozdzielczości, rozmiaru okna albo wejście lub wyjście z pełnego ekranu (DXGI). Normalne po zmianie ustawień i Alt+Tab; jeśli powtarza się w trakcie gry, użyj okna bez ramek.",
+            "The game was rebuilding its picture: a change of resolution or window size, or entering or leaving full screen (DXGI). Normal after changing settings and Alt+Tab; if it repeats while playing, use a borderless window.",
+        ),
+        Cause::Focus(_) => tr(
+            "W chwili zacięcia aktywne okno przeszło z gry do tego programu albo z powrotem. Jeśli to nie był Twój Alt+Tab, ten program zabiera grze pierwszy plan: wyłącz jego powiadomienia albo zamknij go na czas gry.",
+            "At the moment of the hitch the active window switched from the game to this program or back. If it was not your Alt+Tab, this program takes the foreground from the game: turn off its notifications or close it while playing.",
+        ),
+        Cause::Device(_) => tr(
+            "W tym czasie Windows podłączał albo odłączał to urządzenie, albo jego sterownik blokował obsługę urządzeń. Wiele gier sprawdza wtedy na nowo pady i dźwięk. Zmień port lub kabel USB, omiń hub, zaktualizuj sterownik urządzenia.",
+            "At that time Windows was connecting or disconnecting this device, or its driver was blocking device handling. Many games then look for controllers and sound devices again. Change the USB port or cable, avoid a hub, update the device's driver.",
+        ),
+        Cause::DiskStall => tr(
+            "Windows zapisał, że dysk nie odpowiedział w terminie albo został zresetowany. To zwykle problem samego dysku, jego firmware, przegrzania albo połączenia. Zrób kopię ważnych danych, sprawdź stan dysku (SMART) i aktualizację firmware.",
+            "Windows recorded that the drive did not answer in time or was reset. That usually points to the drive itself, its firmware, overheating or its connection. Back up important data, check the drive's health (SMART) and look for a firmware update.",
+        ),
         Cause::SlowDisk => tr(
             "W trakcie długiej klatki gra czekała na dysk: pojedynczy odczyt trwał co najmniej 8 ms i 20 % czasu klatki. Typowe dla dysku talerzowego, zapełnionego albo przegrzanego SSD i dysku zajętego przez inny program. Pomaga przeniesienie gry na szybszy dysk albo Fast Load.",
             "During the long frame the game was waiting for the drive: a single read took at least 8 ms and 20 % of the frame time. Typical of a hard disk, a full or overheated SSD and a drive busy with another program. Moving the game to a faster drive or Fast Load helps.",
@@ -221,6 +261,14 @@ fn cause_hint(cause: &Cause) -> &'static str {
         Cause::App(_) => tr(
             "W czasie tej klatki procesor był zajęty w co najmniej 80 %, a ten program (nie gra) zużywał co najmniej 20 % całego procesora. Zamknij go albo wstrzymaj na czas gry (aktualizacje, kopie zapasowe, przeglądarka, nagrywanie).",
             "At the time of this frame the processor was at least 80 % busy and this program (not the game) was using at least 20 % of the whole processor. Close it or pause it while playing (updates, backups, browser, recording).",
+        ),
+        Cause::Log(label) if label == "WHEA-Logger 19" || label == "WHEA-Logger 18" => tr(
+            "Procesor zgłosił błąd sprzętowy: 19 - naprawiony, 18 - krytyczny. Na Ryzenach powtarzający się błąd 19 magistrali (bus/interconnect) często znaczy za szybkie Infinity Fabric (FCLK), a błędy pamięci podręcznej rdzenia (cache hierarchy) - za mocny Curve Optimizer albo PBO na rdzeniu o podanym numerze APIC. Na Intelu: za niskie napięcie albo za duże podkręcenie. Wróć do ustawień fabrycznych i sprawdź, czy błędy znikają.",
+            "The processor reported a hardware error: 19 - corrected, 18 - fatal. On Ryzen a repeating bus/interconnect error 19 often means Infinity Fabric (FCLK) set too fast, and core cache errors (cache hierarchy) mean Curve Optimizer or PBO too aggressive on the core with the given APIC number. On Intel: too low a voltage or too much overclocking. Go back to factory settings and see whether the errors stop.",
+        ),
+        Cause::Log(label) if label == "WHEA-Logger 17" => tr(
+            "Naprawiony błąd połączenia PCI Express; szczegół wpisu podaje urządzenie. Wciśnij kartę lub dysk jeszcze raz w gniazdo, usuń przedłużacz (riser), a jeśli błędy wracają, ustaw w BIOS-ie o jedną generację PCIe niżej.",
+            "A corrected PCI Express link error; the entry's detail names the device. Reseat the card or drive, remove the riser, and if the errors return set one PCIe generation lower in the BIOS.",
         ),
         Cause::Log(_) => tr(
             "W chwili zacięcia Windows zapisał w dzienniku ostrzeżenie albo błąd tego źródła: błąd sprzętowy (WHEA), sterownik karty graficznej, dysk lub system plików, brak pamięci albo awaria programu. Szczegóły: Podgląd zdarzeń > Dzienniki systemu Windows (System, Aplikacja).",

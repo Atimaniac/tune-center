@@ -43,7 +43,7 @@ fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Wartość pola `<Data Name='name'>...</Data>`.
-fn data<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+pub fn data<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<Data Name='{name}'>");
     let from = xml.find(&open)? + open.len();
     let len = xml[from..].find("</Data>")?;

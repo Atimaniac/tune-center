@@ -982,9 +982,9 @@ Większość pozycji wymaga uprawnień administratora.
 
 Opcja na stronie System, oznaczona jako przetestowana: „W trakcie gry: najniższy priorytet karty graficznej dla programów w tle”. Gdy działa gra, każdy program w tle dostaje najniższy priorytet karty w harmonogramie GPU systemu Windows, więc gra dostaje kartę jako pierwsza; po zamknięciu gry priorytety wracają. Wymaga włączonego HAGS; Windows, dźwięk oraz programy nagrywające i nakładki nie są ruszane. Zmierzone w Tune Mark z obciążeniem karty w tle: wynik +45% przy karcie jako ograniczeniu i +34% przy procesorze jako ograniczeniu (tabele na początku tej strony).
 
-### Sprzęt i połączenia a opóźnienie
+### Sprzęt a opóźnienie i zacięcia
 
-Odczyt na stronie System, który niczego nie zmienia. Uruchamia się przy otwarciu strony i zgłasza tylko to, co znajdzie, każdą uwagę z opublikowanym pomiarem: DualSense albo DualShock 4 na kablu USB (odpytywany 250 razy na sekundę: 11,3 ms wobec 6,0 ms przez Bluetooth), pad Xbox przez Bluetooth (12,2 ms wobec 6,5 ms po kablu), ekran podłączony do karty zintegrowanej, gdy gry rysuje karta dedykowana (ok. +2,5 ms i 14–19% mniej FPS), dźwięk przez Bluetooth (ok. 150–200 ms opóźnienia dźwięku) oraz laptop na zasilaczu poza trybem „Najlepsza wydajność”.
+Odczyt na stronie System, który niczego nie zmienia. Uruchamia się przy otwarciu strony i zgłasza tylko to, co znajdzie, każdą uwagę z opublikowanym pomiarem: DualSense albo DualShock 4 na kablu USB (odpytywany 250 razy na sekundę: 11,3 ms wobec 6,0 ms przez Bluetooth), pad Xbox przez Bluetooth (12,2 ms wobec 6,5 ms po kablu), ekran podłączony do karty zintegrowanej, gdy gry rysuje karta dedykowana (ok. +2,5 ms i 14–19% mniej FPS), dźwięk przez Bluetooth (ok. 150–200 ms opóźnienia dźwięku) oraz laptop na zasilaczu poza trybem „Najlepsza wydajność”. Pokazuje też resety karty graficznej z ostatnich 30 dni, a na komputerach AMD: firmware fTPM sprzed poprawki przycięć (PA-410), brak albo wyłączenie usługi 3D V-Cache na Ryzenach X3D z dwoma blokami rdzeni i sterownik Radeon z zacięciami opisanymi w notatkach wydań AMD. Uwagi dla AMD opierają się na opublikowanych danych i nie były sprawdzone na sprzęcie AMD.
 
 ### Podtrzymywanie rdzenia karty graficznej
 
@@ -1166,6 +1166,22 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
   Windows zapisał ostrzeżenie albo błąd: błąd sprzętowy WHEA, sterownik karty
   graficznej (nvlddmkm, amdkmdag, Display), dysk lub system plików (disk,
   stornvme, storahci, Ntfs), brak pamięci albo awaria lub zawieszenie programu,
+- **karta graficzna zajęta przez program (nazwa)** - inny program pracował na
+  tym samym silniku karty co gra przez co najmniej 4 ms i 30 % czasu klatki
+  (zdarzenia DxgKrnl o kolejkach karty). Pomaga najniższy priorytet karty dla
+  programów w tle (TUNE > System),
+- **reset karty graficznej** - karta przestała odpowiadać i Windows uruchomił
+  jej sterownik od nowa (TDR),
+- **Windows zapisywał zrzut pamięci** - po błędzie sterownika Windows
+  zatrzymał wszystkie rdzenie; dziennik podaje, na ile milisekund,
+- **zmiana trybu ekranu** i **gra przebudowała obraz** - rozdzielczość,
+  odświeżanie, pełny ekran, rozmiar okna,
+- **przejście do okna (nazwa)** - aktywne okno przeszło z gry do innego
+  programu albo z powrotem,
+- **urządzenie (nazwa)** - Windows podłączał albo odłączał urządzenie albo
+  jego sterownik blokował obsługę urządzeń,
+- **dysk przestał odpowiadać** - Windows zapisał przekroczony czas odpowiedzi
+  albo reset dysku (Storport),
 - **sterownik (nazwa pliku)** - procedury DPC/ISR zajęły procesor na co
   najmniej 2 ms i 20 % czasu klatki; wskazywany jest sterownik z największym
   udziałem,
