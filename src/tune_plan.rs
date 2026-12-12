@@ -23,10 +23,10 @@
 //!
 //! "Eco Power Plan" (każdy procesor) to plan na czas poza grą: "Zrównoważony"
 //! z limitem 3,5 GHz dla szybkich rdzeni i EPP 50. Zmierzone na i7-13850HX
-//! (A/B/A/B wobec "Zrównoważonego"): procesor przy przewijaniu strony 41,6 ->
-//! 32,3 W przy tej samej płynności, przebudowa ciężkiej strony 74 -> 107 ms,
-//! Speedometer 3 -22 %; w spoczynku bez zmian, a przy pełnym obciążeniu energia
-//! +8 % (praca trwa dłużej). Parkowanie rdzeni nie dawało oszczędności, a
+//! (A/B/A/B wobec "Zrównoważonego"): procesor przy przewijaniu strony 17,4 ->
+//! 10,9 W przy tej samej płynności, przebudowa ciężkiej strony 76 -> 106 ms,
+//! Speedometer 3 -19 %; w spoczynku bez zmian, a przy pełnym obciążeniu czas
+//! +15 % i energia ok. -3 %. Parkowanie rdzeni nie dawało oszczędności, a
 //! kierowanie pracy na rdzenie E dawało podobną przy wolniejszych krótkich
 //! zadaniach - dlatego ich tu nie ma.
 
