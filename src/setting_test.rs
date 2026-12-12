@@ -19,10 +19,11 @@
 //! - moc karty graficznej pod obciążeniem,
 //! - opcjonalnie obciążenie w tle: wątki udające programy w tle
 //!   (przeglądarka, komunikator) - po 3 ms pracy i 3 ms przerwy, na
-//!   czwartej części procesorów logicznych,
-//! - opcjonalnie tryb „ograniczenie przez procesor”: test w oknie 640×360
-//!   (`-ResX`, `-ResY`, `-windowed`), żeby karta graficzna nie zasłaniała
-//!   zmian ustawień Windows (RTX 5070: 960×540 dało 97 FPS zamiast 43).
+//!   czwartej części procesorów logicznych.
+//!
+//! Tune Mark mierzy kartę graficzną: w oknie 640×360 karta dalej pracuje na
+//! 96-97 %, a zegar rdzeni P 3,8 zamiast 4,2-5,0 GHz nie zmienia wyniku (RTX 5070,
+//! i7-13850HX), dlatego strona nie ma trybu „ograniczenie przez procesor”.
 //!
 //! Testowane są tylko ustawienia ze strony System, które działają bez
 //! restartu komputera.
@@ -88,8 +89,9 @@ pub struct Outcome {
     pub when: String,
     #[serde(default)]
     pub load: bool,
-    #[serde(default)]
-    pub cpu_bound: bool,
+    /// Wynik starszej wersji programu z okna 640×360 (usunięta opcja).
+    #[serde(default, alias = "cpu_bound")]
+    pub small_window: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -329,7 +331,8 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Options {
     pub load: bool,
-    pub cpu_bound: bool,
+    /// Okno 640×360 - tylko w testach deweloperskich.
+    pub small_window: bool,
     /// Po Tune Mark także benchmark procesora (test wszystkich ustawień naraz).
     pub cpu_bench: bool,
     /// NVIDIA Reflex w Tune Mark (argument `-TCBenchReflex`): 0 - same znaczniki
@@ -346,7 +349,7 @@ fn run_once(opts: Options, stop: &AtomicBool) -> Result<Measure, String> {
     let mut backend = crate::gpu::load_drivers();
     let mut watts = Vec::new();
     let mut last = Instant::now();
-    let mut args: Vec<String> = if opts.cpu_bound { vec!["-ResX=640".into(), "-ResY=360".into(), "-windowed".into()] } else { Vec::new() };
+    let mut args: Vec<String> = if opts.small_window { vec!["-ResX=640".into(), "-ResY=360".into(), "-windowed".into()] } else { Vec::new() };
     args.extend(opts.reflex.map(|mode| format!("-TCBenchReflex={mode}")));
     let ran = tunemark::run_blocking_with(stop, RUN_TIMEOUT, &args, || {
         if last.elapsed() < Duration::from_secs(1) {
@@ -745,7 +748,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
             to_optimized: !c.optimized,
             when: crate::fps::local_time(),
             load: opts.load,
-            cpu_bound: opts.cpu_bound,
+            small_window: opts.small_window,
             ..Default::default()
         };
         // Wariant programu z innym planem trzeba włączyć przed pierwszym przebiegiem.
@@ -826,7 +829,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
             }
         }
         if let Ok(mut s) = shared.lock() {
-            s.saved.results.retain(|r| r.key != o.key || r.load != o.load || r.cpu_bound != o.cpu_bound);
+            s.saved.results.retain(|r| r.key != o.key || r.load != o.load || r.small_window != o.small_window);
             s.saved.results.insert(0, o);
             s.saved.save();
         }
@@ -947,8 +950,6 @@ impl Page {
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.opts.load, tr("Obciążenie w tle (udaje przeglądarkę i komunikator)", "Background load (imitates a browser and a messenger)"))
                     .on_hover_text(tr("Wątki po 3 ms pracy i 3 ms przerwy na czwartej części procesorów logicznych. Pokazuje, czy ustawienia harmonogramu i priorytetów chronią grę, gdy coś działa w tle.", "Threads working 3 ms and pausing 3 ms on a quarter of the logical processors. Shows whether scheduling and priority settings protect the game when something runs in the background."));
-                ui.checkbox(&mut self.opts.cpu_bound, tr("Ograniczenie przez procesor (okno 640×360)", "CPU-bound (640×360 window)"))
-                    .on_hover_text(tr("Karta graficzna ma mniej pracy, więc wynik zależy bardziej od procesora i Windows - zmiany ustawień systemu są lepiej widoczne. Wyniki z tym trybem porównuje się tylko między sobą.", "The graphics card has less work, so the result depends more on the CPU and Windows - system setting changes show better. Results in this mode are compared only with each other."));
                 let n = self.chosen.len();
                 ui.horizontal_wrapped(|ui| {
                     let ready = elevated && installed && n > 0;
@@ -1002,8 +1003,8 @@ fn results_ui(ui: &mut egui::Ui, o: &Outcome, i: usize) {
     if o.load {
         opts.push(tr("obciążenie w tle", "background load"));
     }
-    if o.cpu_bound {
-        opts.push(tr("ograniczenie przez procesor", "CPU-bound"));
+    if o.small_window {
+        opts.push(tr("okno 640×360", "640×360 window"));
     }
     let opts = if opts.is_empty() { String::new() } else { format!(", {}", opts.join(", ")) };
     egui::CollapsingHeader::new(RichText::new(format!("{} - {}", o.name, text)).color(color).strong())
@@ -1149,7 +1150,7 @@ mod live {
         eprintln!("candidate {c:?}");
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: std::env::var("TC_CPU").is_ok(), cpu_bench: std::env::var("TC_KEY").is_ok_and(|k| k == ALL || k == ALL_INTEL), reflex: None };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), small_window: std::env::var("TC_CPU").is_ok(), cpu_bench: std::env::var("TC_KEY").is_ok_and(|k| k == ALL || k == ALL_INTEL), reflex: None };
         let r = work(&shared, &stop, &[c.clone()], opts, &|| {});
         eprintln!("work {r:?}");
         let s = shared.lock().unwrap();
@@ -1296,7 +1297,7 @@ mod live {
         const PATH: &str = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
         const VALUE: &str = "Win32PrioritySeparation";
         let original = reg::get_dword(reg::HKLM, PATH, VALUE);
-        let opts = Options { load: true, cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: true, small_window: true, cpu_bench: false, reflex: None };
         let stop = AtomicBool::new(false);
         // Sonda: wątek o zwykłym priorytecie budzony co 1 ms przez cały przebieg.
         let probed = |v: u32| -> (Measure, f64, f32, f32) {
@@ -1491,7 +1492,7 @@ mod live {
         }
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: false, small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1578,7 +1579,7 @@ mod live {
         }
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: false, small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1652,7 +1653,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             apply(&mut g, b);
@@ -1701,7 +1702,7 @@ mod live {
         };
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: false, cpu_bench: false, reflex: None };
+        let opts = Options { load: false, small_window: false, cpu_bench: false, reflex: None };
         let order: Vec<i32> = list.iter().chain(list.iter().rev()).copied().collect();
         let mut results: Vec<(i32, Measure)> = Vec::new();
         for mhz in order {
@@ -1818,7 +1819,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: false, small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             let (flag, handles) = start_load(b);
@@ -1871,7 +1872,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             write(&key, &name, if b { value } else { base });
@@ -1934,7 +1935,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             write(if b { &set } else { &base });
@@ -1986,7 +1987,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module);
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: false, cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: false, small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             set(if b { [epp, epp] } else { base });
@@ -2030,7 +2031,7 @@ mod live {
         let mon = crate::cpu::monitor::Monitor::start(module.clone());
         let _cap = CapLift::start();
         let stop = AtomicBool::new(false);
-        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), cpu_bound: true, cpu_bench: false, reflex: None };
+        let opts = Options { load: std::env::var("TC_LOAD").is_ok(), small_window: true, cpu_bench: false, reflex: None };
         let mut o = Outcome::default();
         for (i, b) in [false, true, true, false].into_iter().enumerate() {
             if b {

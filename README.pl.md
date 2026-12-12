@@ -45,7 +45,7 @@ Test A/B w Tune Mark 1.3 i Tune Center 0.75.9: 1 przebieg rozgrzewkowy, potem po
 +---------------------------------+-----------+-----------+--------------+
 ```
 
-**Ogranicza procesor, najlepsza konfiguracja (ustawienia Tune Center + Intel Power Plan, okno 640×360)**
+**Okno 640×360, najlepsza konfiguracja (ustawienia Tune Center + Intel Power Plan)**
 
 ```text
 +---------------------------------+-----------+-----------+--------------+
@@ -59,7 +59,7 @@ Test A/B w Tune Mark 1.3 i Tune Center 0.75.9: 1 przebieg rozgrzewkowy, potem po
 +---------------------------------+-----------+-----------+--------------+
 ```
 
-Pierwszy pomiar tej funkcji (Tune Center 0.75.0) dał +44,9% i +34,3%, więc wynik się powtarza. Zysk istnieje tylko wtedy, gdy coś w tle obciąża kartę graficzną; przy bezczynnym tle nie ma czego odzyskiwać. W przebiegu ograniczonym przez procesor opóźnienie z włączoną funkcją jest o 0,8 ms wyższe, a benchmark rysuje wtedy o 36% więcej klatek.
+Pierwszy pomiar tej funkcji (Tune Center 0.75.0) dał +44,9% i +34,3%, więc wynik się powtarza. Zysk istnieje tylko wtedy, gdy coś w tle obciąża kartę graficzną; przy bezczynnym tle nie ma czego odzyskiwać. W przebiegu w oknie 640×360 opóźnienie z włączoną funkcją jest o 0,8 ms wyższe, a benchmark rysuje wtedy o 36% więcej klatek.
 
 Jedno okno z ośmioma zakładkami (Windows 10/11, 64-bit). Zakładki
 przełącza się przyciskami w nagłówku, obok logo:
@@ -903,10 +903,10 @@ W tle każdego przebiegu:
   i priorytetów, czyli tego samego, co opóźnia obsługę myszy,
 - najdłuższe DPC/ISR sterowników (sesja jądra) i moc karty,
 - opcjonalnie **obciążenie w tle**: wątki po 3 ms pracy i 3 ms przerwy na
-  czwartej części procesorów logicznych (udają przeglądarkę i komunikator),
-- opcjonalnie **ograniczenie przez procesor**: test w oknie 640×360
-  (`-ResX`, `-ResY`, `-windowed`), żeby karta nie zasłaniała zmian Windows
-  (RTX 5070: 960×540 dało 97 FPS zamiast 43).
+  czwartej części procesorów logicznych (udają przeglądarkę i komunikator).
+
+Tune Mark mierzy kartę graficzną: rdzenie P spowolnione do 3,8 GHz nie zmieniły
+jego wyniku, więc test nie pokazuje zmian szybkości procesora.
 
 Zmiana jest **wyraźna**, gdy przekracza próg (wynik i FPS 2 %, 1% low 3 %,
 płynność i opóźnienie 5 %, reakcja systemu 10 %, DPC 15 %) i rozrzut między
@@ -980,7 +980,7 @@ wyniki, problemy z myszą) i `NetworkThrottlingIndex` (więcej przerwań).
 Większość pozycji wymaga uprawnień administratora.
 ### Priorytet GPU dla programów w tle podczas gry
 
-Opcja na stronie System, oznaczona jako przetestowana: „W trakcie gry: najniższy priorytet karty graficznej dla programów w tle”. Gdy działa gra, każdy program w tle dostaje najniższy priorytet karty w harmonogramie GPU systemu Windows, więc gra dostaje kartę jako pierwsza; po zamknięciu gry priorytety wracają. Wymaga włączonego HAGS; Windows, dźwięk oraz programy nagrywające i nakładki nie są ruszane. Zmierzone w Tune Mark z obciążeniem karty w tle: wynik +45% przy karcie jako ograniczeniu i +34% przy procesorze jako ograniczeniu (tabele na początku tej strony).
+Opcja na stronie System, oznaczona jako przetestowana: „W trakcie gry: najniższy priorytet karty graficznej dla programów w tle”. Gdy działa gra, każdy program w tle dostaje najniższy priorytet karty w harmonogramie GPU systemu Windows, więc gra dostaje kartę jako pierwsza; po zamknięciu gry priorytety wracają. Wymaga włączonego HAGS; Windows, dźwięk oraz programy nagrywające i nakładki nie są ruszane. Zmierzone w Tune Mark z obciążeniem karty w tle: wynik +45% w pełnej rozdzielczości i +34% w oknie 640×360 (tabele na początku tej strony).
 
 ### Sprzęt a opóźnienie i zacięcia
 

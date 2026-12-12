@@ -674,7 +674,7 @@ fn ms_ab_live() {
     std::thread::sleep(Duration::from_secs(5));
     let stop = AtomicBool::new(false);
     // TC_MS_CPU: tryb ograniczony przez procesor także bez najlepszej konfiguracji.
-    let opts = Options { load: false, cpu_bound: best || std::env::var("TC_MS_CPU").is_ok(), cpu_bench: true, reflex: None };
+    let opts = Options { load: false, small_window: best || std::env::var("TC_MS_CPU").is_ok(), cpu_bench: true, reflex: None };
     eprintln!("rozgrzewka: {:?}", run_once(opts, &stop).map(|m| m.score));
     let mut o = Outcome::default();
     for (i, b) in [false, true, true, false].into_iter().enumerate() {

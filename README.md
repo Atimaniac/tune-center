@@ -23,7 +23,7 @@ GPU overclocking and V/F curve, NVIDIA driver settings and DLSS overrides, CPU p
 
 ## Measured: Tune Center vs Windows defaults
 
-A/B test with Tune Mark (CPU-bound mode): 1 warm-up run, then 2 alternating runs per variant (Intel Core i7-13850HX, GeForce RTX 5070, Tune Center 0.74).
+A/B test with Tune Mark (640×360 window): 1 warm-up run, then 2 alternating runs per variant (Intel Core i7-13850HX, GeForce RTX 5070, Tune Center 0.74).
 
 ```text
 +---------------------------------+-----------+-----------+--------------+
@@ -64,7 +64,7 @@ A/B test with Tune Mark 1.3 and Tune Center 0.75.9: 1 warm-up run, then 2 altern
 +---------------------------------+-----------+-----------+--------------+
 ```
 
-**CPU-bound, best configuration (Tune Center settings + Intel Power Plan, 640×360 window)**
+**640×360 window, best configuration (Tune Center settings + Intel Power Plan)**
 
 ```text
 +---------------------------------+-----------+-----------+--------------+
@@ -78,7 +78,7 @@ A/B test with Tune Mark 1.3 and Tune Center 0.75.9: 1 warm-up run, then 2 altern
 +---------------------------------+-----------+-----------+--------------+
 ```
 
-The first measurement of this feature (Tune Center 0.75.0) gave +44.9% and +34.3%, so the result repeats. The gain exists only when something in the background loads the graphics card; with an idle background there is nothing to win back. In the CPU-bound run latency is 0.8 ms higher with the feature on, while the benchmark draws 36% more frames.
+The first measurement of this feature (Tune Center 0.75.0) gave +44.9% and +34.3%, so the result repeats. The gain exists only when something in the background loads the graphics card; with an idle background there is nothing to win back. In the 640×360 run latency is 0.8 ms higher with the feature on, while the benchmark draws 36% more frames.
 
 ---
 
@@ -104,7 +104,7 @@ Most PC tuning means juggling MSI Afterburner, NVIDIA App, Intel XTU or Ryzen Ma
 Most tuning tools change settings and leave you to guess whether it helped. Tune Center **measures** – and a few of its features exist in no other free tool we know of:
 
 - 🧪 **Setting test on a real benchmark** – pick System page settings and Tune Center runs its Tune Mark benchmark four times (unchanged, changed, unchanged, changed), measuring frames, 1% low, latency, system response, driver DPC and GPU power in the background. A change only counts as real when it beats both a threshold and the spread between runs; afterwards every setting goes back to how it was.
-- 🥇 **Background GPU priority while gaming** – while a game runs, background programs get the lowest graphics card priority in the Windows GPU scheduler, so the game gets the card first. Measured: Tune Mark score +45% card-bound and +34% CPU-bound with a background load on the card ([tables above](#measured-background-gpu-priority-while-gaming)).
+- 🥇 **Background GPU priority while gaming** – while a game runs, background programs get the lowest graphics card priority in the Windows GPU scheduler, so the game gets the card first. Measured: Tune Mark score +45% at full resolution and +34% in a 640×360 window with a background load on the card ([tables above](#measured-background-gpu-priority-while-gaming)).
 - 🎯 **Auto Tune with a before/after verdict** – scans the PC, explains what each change gives and costs, applies the ticked ones with a backup, then compares your FPS runs from before and after.
 - 📉 **Automatic GPU undervolt search** – finds the lowest voltage and the highest clock your card actually holds at it, checks stability with the benchmark and the driver's error log, and gives you the best performance per watt.
 - 🧭 **Per-game Resizable BAR** – turns ReBAR on for a single game in the driver profile and shows the FPS difference measured before and after.
@@ -206,7 +206,7 @@ Windows and driver settings recommended by Microsoft, NVIDIA and hardware vendor
 
 **Interrupt cores** (Stutter page) – shows which processor core serves the graphics card (measured with a 2 s trace) and which one serves each audio device, including the USB controller a DAC is plugged into. When audio shares the graphics card's core, one button moves the audio controller to another core (the documented *Affinity Policy* registry entry, device restart) and *Undo the core assignments* restores the previous state. Measured here: a top-priority thread on the graphics card's core was delayed by more than 0.5 ms 135 times in 30 s at idle, against 0–1 times on other cores. On hybrid processors every core is labelled P (performance) or E (efficient); audio is moved to a P core, and when the graphics card itself is served by an E core the card offers to move it to a P core (this restarts the graphics card, so the screen goes black for a few seconds).
 
-**Background GPU priority while gaming** (System page, marked as tested) – while a game runs, every background program gets the lowest graphics card priority in the Windows GPU scheduler, so the game gets the card first; priorities return when the game closes. Needs HAGS; Windows, audio, recording and overlay programs are left alone. Measured in Tune Mark with a background load on the card: score +45% card-bound and +34% CPU-bound (tables at the top of this page).
+**Background GPU priority while gaming** (System page, marked as tested) – while a game runs, every background program gets the lowest graphics card priority in the Windows GPU scheduler, so the game gets the card first; priorities return when the game closes. Needs HAGS; Windows, audio, recording and overlay programs are left alone. Measured in Tune Mark with a background load on the card: score +45% at full resolution and +34% in a 640×360 window (tables at the top of this page).
 
 **Hardware and connections vs latency** (System page, read-only) – a check that runs when the page opens and reports only what it finds, each with the published measurement behind it: a DualSense or DualShock 4 on a USB cable (polled 250 times a second: 11.3 ms against 6.0 ms over Bluetooth), an Xbox controller over Bluetooth (12.2 ms against 6.5 ms by cable), a display connected to the integrated card while a dedicated card renders games (about +2.5 ms and 14–19% lower FPS), sound over Bluetooth (about 150–200 ms of audio delay) and a laptop on AC power outside the "Best performance" power mode.
 
@@ -216,7 +216,7 @@ Windows and driver settings recommended by Microsoft, NVIDIA and hardware vendor
 
 **Hardware errors (WHEA)** – a line on the *System* page shows errors reported by the hardware itself and recorded by Windows in the System log: processor, memory and the PCI Express bus. It gives the number of corrected and fatal errors in the last 30 days and lists the 20 latest with date, part and details. A corrected error does not crash anything, but it is an early sign of too much overclocking, undervolting or a poorly seated card. The program only reads the log; no administrator rights are needed.
 
-**Setting test** – checks whether a System page setting really changes anything: the Tune Mark benchmark runs 4 times alternating unchanged, changed, unchanged, changed, then the setting returns to its previous state. In the background it measures frames and latency, **system response** (a high-priority thread woken every 1 ms - how late Windows wakes it, mean and 99th percentile), the longest driver DPC/ISR and GPU power, optionally with a **background load** (threads working 3 ms and pausing 3 ms on a quarter of the logical processors) and in a **CPU-bound** mode (a 640×360 window). A change is clear when it exceeds a threshold and the spread between runs. Only settings that work without a restart are tested; results are kept in `setting-tests.json`. The NVIDIA global FPS limit is removed for the test and restored afterwards.
+**Setting test** – checks whether a System page setting really changes anything: the Tune Mark benchmark runs 4 times alternating unchanged, changed, unchanged, changed, then the setting returns to its previous state. In the background it measures frames and latency, **system response** (a high-priority thread woken every 1 ms - how late Windows wakes it, mean and 99th percentile), the longest driver DPC/ISR and GPU power, optionally with a **background load** (threads working 3 ms and pausing 3 ms on a quarter of the logical processors). Tune Mark measures the graphics card: P-cores slowed down to 3.8 GHz did not change its result, so it does not show changes in processor speed. A change is clear when it exceeds a threshold and the spread between runs. Only settings that work without a restart are tested; results are kept in `setting-tests.json`. The NVIDIA global FPS limit is removed for the test and restored afterwards.
 
 **NVIDIA Reflex test** (Setting test, NVIDIA card, Tune Mark 1.2 or newer) – the item "NVIDIA Reflex in Tune Mark (off versus on)" runs the benchmark in turns with Reflex off and on. Both variants send the latency markers, so the time from the start of a frame to the picture on screen is compared. It is a setting of the benchmark itself; nothing changes in the system. Measured on an RTX 5070 at 2560×1440: latency 79.1 → 34.7 ms (−56%), frame-time jitter −55%, average FPS −6%.
 
