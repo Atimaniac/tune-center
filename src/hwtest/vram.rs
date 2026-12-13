@@ -5,6 +5,10 @@
 //! Różnica to dowód błędu pamięci. Brak różnic nie jest gwarancją: pamięci
 //! GDDR6X i GDDR7 same powtarzają nieudane odczyty, więc za wysoki zegar
 //! widać tam najpierw po spadku prędkości - dlatego wynik ją podaje.
+//!
+//! Gdy pamięci zaczyna brakować, Windows przenosi część buforów do zwykłego
+//! RAM. Takie fragmenty czyta się przez PCI Express, wielokrotnie wolniej; nie
+//! sprawdzałyby pamięci karty, więc test je rozpoznaje po czasie i oddaje.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -65,6 +69,16 @@ pub struct Progress {
     pub speed: f32,
     pub slowest: f32,
     pub secs: f32,
+}
+
+/// Numery buforów, które nie leżą w pamięci karty: odczyt trwał ponad 3 razy
+/// dłużej niż typowy. `times` - czas odczytu każdego bufora.
+fn outside(times: &[f64]) -> Vec<usize> {
+    let mut sorted = times.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    // Najszybsza ćwiartka leży w pamięci karty nawet przy dużym braku miejsca.
+    let Some(usual) = sorted.get(sorted.len() / 4) else { return Vec::new() };
+    times.iter().enumerate().filter(|(_, t)| **t > usual * 3.0).map(|(i, _)| i).collect()
 }
 
 /// Sprawdza pamięć karty przez `limit`; `progress` po każdym obiegu.
@@ -160,7 +174,7 @@ pub fn run(limit: Duration, stop: &AtomicBool, inject: bool, progress: impl Fn(&
         let mut blocks = Vec::new();
         for _ in 0..free / BLOCK {
             match buffer(BLOCK, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON) {
-                Ok(b) => blocks.push(b),
+                Ok(b) => blocks.push((blocks.len() as u32, b)),
                 Err(_) => break,
             }
         }
@@ -193,7 +207,7 @@ pub fn run(limit: Duration, stop: &AtomicBool, inject: bool, progress: impl Fn(&
             },
         };
         // Jeden przebieg po całej pamięci w podanym trybie.
-        let mut go = |seed: u32, flip: u32, mode: u32| -> Result<(), String> {
+        let mut go = |blocks: &[(u32, ID3D12Resource)], seed: u32, flip: u32, mode: u32| -> Result<(), String> {
             let lost = |e: windows::core::Error| {
                 crate::trf!("karta przestała odpowiadać w trakcie testu ({e})", "the card stopped responding during the test ({e})")
             };
@@ -201,9 +215,9 @@ pub fn run(limit: Duration, stop: &AtomicBool, inject: bool, progress: impl Fn(&
             list.Reset(&allocator, &pipeline).map_err(lost)?;
             list.SetComputeRootSignature(&root);
             list.SetComputeRootUnorderedAccessView(1, result.GetGPUVirtualAddress());
-            for (i, b) in blocks.iter().enumerate() {
+            for (i, b) in blocks {
                 list.SetComputeRootUnorderedAccessView(0, b.GetGPUVirtualAddress());
-                let values = [seed, flip, mode, i as u32];
+                let values = [seed, flip, mode, *i];
                 list.SetComputeRoot32BitConstants(2, 4, values.as_ptr().cast(), 0);
                 list.Dispatch(if mode >= 2 { 1 } else { (BLOCK / 128 / 64) as u32 }, 1, 1);
                 if mode >= 2 {
@@ -233,21 +247,52 @@ pub fn run(limit: Duration, stop: &AtomicBool, inject: bool, progress: impl Fn(&
         let mut p = Progress { card, size: blocks.len() as u64 * BLOCK, total, ..Default::default() };
         let mut speeds = 0.0f64;
         let mut reads = 0u32;
-        go(0, 0, 2)?;
+        let mut best = 0.0f64;
+        let mut sieve = true;
+        go(&blocks, 0, 0, 2)?;
         while !stop.load(Relaxed) && started.elapsed() < limit {
             let seed = 0x1234_5678u32.wrapping_add(p.passes.wrapping_mul(0x9E37_79B9));
             let flip = if p.passes % 2 == 1 { u32::MAX } else { 0 };
-            go(seed, flip, 0)?;
+            go(&blocks, seed, flip, 0)?;
+            // Na początku i po spadku prędkości: które bufory są poza kartą.
+            while std::mem::take(&mut sieve) && blocks.len() > 1 {
+                let mut times = Vec::with_capacity(blocks.len());
+                for b in &blocks {
+                    let one = std::slice::from_ref(b);
+                    let mut fastest = f64::MAX;
+                    for _ in 0..3 {
+                        let t = Instant::now();
+                        go(one, seed, flip, 1)?;
+                        fastest = fastest.min(t.elapsed().as_secs_f64());
+                    }
+                    times.push(fastest);
+                }
+                let slow = outside(&times);
+                if slow.is_empty() {
+                    break;
+                }
+                // Zwolnione miejsce pozwala reszcie wrócić na kartę - sprawdzamy jeszcze raz.
+                for i in slow.into_iter().rev() {
+                    blocks.remove(i);
+                }
+                p.size = blocks.len() as u64 * BLOCK;
+                (speeds, reads, best, p.slowest, sieve) = (0.0, 0, 0.0, 0.0, true);
+                std::thread::sleep(Duration::from_millis(300));
+                go(&blocks, seed, flip, 0)?;
+            }
             if inject && p.passes == 0 {
-                go(seed, flip, 3)?;
+                go(&blocks, seed, flip, 3)?;
             }
             // Cztery odczyty tego samego: błędy odczytu i utrzymania danych.
             for _ in 0..4 {
                 let t = Instant::now();
-                go(seed, flip, 1)?;
+                go(&blocks, seed, flip, 1)?;
                 let speed = p.size as f64 / t.elapsed().as_secs_f64() / 1e9;
                 speeds += speed;
                 reads += 1;
+                best = best.max(speed);
+                // Inny program zajął pamięć karty w trakcie testu.
+                sieve |= speed < best * 0.6;
                 // Pierwsze odczyty są wolniejsze, zanim karta podniesie zegary.
                 if reads > 8 {
                     p.slowest = if p.slowest == 0.0 { speed as f32 } else { p.slowest.min(speed as f32) };
@@ -271,12 +316,25 @@ pub fn run(limit: Duration, stop: &AtomicBool, inject: bool, progress: impl Fn(&
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn buffers_outside_the_card() {
+        let mut times = vec![0.6; 40];
+        assert!(outside(&times).is_empty());
+        times[3] = 10.0;
+        times[39] = 9.0;
+        assert_eq!(outside(&times), [3, 39]);
+        // Większość poza kartą i zwykły rozrzut.
+        assert_eq!(outside(&[0.6, 9.0, 0.7, 10.0, 11.0, 0.6, 9.0, 10.0]), [1, 3, 4, 6, 7]);
+        assert!(outside(&[0.6, 0.9, 1.1, 0.7]).is_empty() && outside(&[]).is_empty());
+    }
+
     /// Prawdziwa karta: zdrowa pamięć bez błędów i celowy błąd wykryty.
     /// `cargo test vram_live -- --ignored --nocapture`.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn vram_live() {
