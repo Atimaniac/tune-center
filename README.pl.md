@@ -94,7 +94,7 @@ przełącza się przyciskami w nagłówku, obok logo:
   karty i procesora, używany DLSS) włączana skrótem klawiszowym, bez
   wstrzykiwania czegokolwiek do gry.
 - **RGB** - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart
-  NVIDIA i (nietestowane) ASUS Aura, Gigabyte RGB Fusion 2, Corsair i MSI
+  NVIDIA, ASUS Aura, Gigabyte RGB Fusion 2, Corsair i MSI
   Mystic Light: jeden kolor, wyłączenie albo efekt urządzenia.
 - **BENCH** ("Tune Mark") - test wydajności procesora w stylu CPU-Z i test
   stabilności karty graficznej.
@@ -592,7 +592,7 @@ Obsługiwane procesory do komputerów stacjonarnych:
 | Ryzen 3000 (Zen 2) | nie (procesor go nie ma) | nie | tak, niesprawdzone na sprzęcie |
 | Ryzen 5000 (Zen 3) | tak, -30..+30 | nie | tak |
 | Ryzen 7000 (Zen 4) | tak, -50..+30 | nie | tak |
-| Ryzen 9000 (Zen 5) | tak, -50..+30 | tak, -50..+30, niesprawdzone na sprzęcie | tak |
+| Ryzen 9000 (Zen 5) | tak, -50..+30 | tak, -50..+30 | tak |
 
 - **Curve Optimizer**: kafelek dla każdego rdzenia z bieżącą wartością
   i polem nowej. "Wpisz do wszystkich" wypełnia pola jedną wartością; do
@@ -712,7 +712,7 @@ Uwagi:
 - **Krzywa** - wysterowanie zależne od wybranego czujnika temperatury
   (domyślnie procesor); punkty krzywej przeciąga się myszą.
 
-### Chłodzenie na USB (nietestowane na sprzęcie)
+### Chłodzenie na USB
 
 - **Huby Lian Li UNI FAN** (SL, AL, SL Infinity, SL V2, AL V2; USB
   0CF2:A100-A106): cztery grupy wentylatorów pojawiają się obok złączy płyty.
@@ -843,7 +843,7 @@ nadpisywać ustawienia - najlepiej, żeby nie działały jednocześnie.
 - Logitech, karta NVIDIA i MSI Mystic Light przywracają poprzedni efekt od
   razu po wybraniu "Bez zmian"; ASUS, Gigabyte i Corsair - po wyłączeniu
   zasilania.
-- Urządzenia nietestowane są oznaczone w zakładce. Karty graficzne partnerów
+- Karty graficzne partnerów
   (MSI, ASUS, Gigabyte…) z własnym układem podświetlenia na magistrali I²C
   karty nie są obsługiwane - zapis w złe miejsce tej magistrali mógłby
   uszkodzić kartę.
