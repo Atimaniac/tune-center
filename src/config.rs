@@ -114,6 +114,12 @@ pub struct Config {
     /// W trakcie gry najniższy priorytet karty dla programów w tle.
     #[serde(default)]
     pub game_gpu_bg_idle: bool,
+    /// W trakcie gry niski priorytet dysku i pamięci dla programów w tle.
+    #[serde(default)]
+    pub game_bg_io: bool,
+    /// W trakcie gry Wi-Fi nie szuka innych sieci.
+    #[serde(default)]
+    pub game_wifi_quiet: bool,
     /// Wygląd bez efektów graficznych (lżejsze rysowanie okna).
     #[serde(default)]
     pub plain_look: bool,
@@ -224,6 +230,8 @@ impl Default for Config {
             game_no_eco: true,
             game_e_prefetch: false,
             game_gpu_bg_idle: false,
+            game_bg_io: false,
+            game_wifi_quiet: false,
             plain_look: false,
             fan_animation: true,
             sensors_slow_in_game: true,

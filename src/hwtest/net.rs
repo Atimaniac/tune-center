@@ -58,9 +58,6 @@ impl Pings {
 pub struct Outcome {
     pub router: [Pings; 3],
     pub internet: [Pings; 3],
-    /// Megabity na sekundę.
-    pub down: Option<f32>,
-    pub up: Option<f32>,
 }
 
 impl Outcome {
@@ -123,8 +120,8 @@ fn one(upload: Option<&std::path::Path>, n: usize, secs: f32, stop: &AtomicBool)
 }
 
 /// Obciąża łącze `STREAMS` transferami naraz przez `LOAD_SECS` albo do
-/// `MAX_MB`; zwraca Mb/s.
-fn transfer(upload: Option<&std::path::Path>, stop: &AtomicBool) -> Result<f32, String> {
+/// `MAX_MB`; błąd, gdy nic nie przeszło.
+fn transfer(upload: Option<&std::path::Path>, stop: &AtomicBool) -> Result<(), String> {
     let started = Instant::now();
     let count = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<(u64, Option<String>)> = std::thread::scope(|s| {
@@ -160,7 +157,7 @@ fn transfer(upload: Option<&std::path::Path>, stop: &AtomicBool) -> Result<f32, 
         }
         return Err(error.unwrap_or_else(|| crate::i18n::tr("serwer testu nie odpowiedział", "the test server did not answer").to_owned()));
     }
-    Ok(sum as f32 * 8.0 / 1e6 / started.elapsed().as_secs_f32().max(0.1))
+    Ok(())
 }
 
 /// Cały test; `phase` dostaje numer fazy (0-2). Trwa ok. 20 s.
@@ -226,15 +223,11 @@ pub fn run(stop: &AtomicBool, phase: impl Fn(u8)) -> Result<Outcome, String> {
                 let _ = now.compare_exchange(255, p, Relaxed, Relaxed);
             })
         };
-        let speed = transfer((p == 2).then_some(file.as_path()), stop);
+        let sent = transfer((p == 2).then_some(file.as_path()), stop);
         now.store(254, Relaxed);
         let _ = ramp.join();
         now.store(255, Relaxed);
-        match speed {
-            Ok(v) if p == 1 => out.down = Some(v),
-            Ok(v) => out.up = Some(v),
-            Err(e) => error = Some(e),
-        }
+        error = sent.err();
         // Kolejka w routerze musi się opróżnić.
         pause(Duration::from_millis(1500));
     }
@@ -256,7 +249,7 @@ mod tests {
     #[test]
     fn rise_under_load() {
         let p = |ms: f32, lost: usize| Pings((0..50).map(|i| (i >= lost).then_some(ms + (i % 3) as f32)).collect());
-        let o = Outcome { router: [p(1.0, 0), p(1.0, 0), p(2.0, 0)], internet: [p(10.0, 0), p(45.0, 5), p(130.0, 0)], down: Some(300.0), up: Some(50.0) };
+        let o = Outcome { router: [p(1.0, 0), p(1.0, 0), p(2.0, 0)], internet: [p(10.0, 0), p(45.0, 5), p(130.0, 0)] };
         assert_eq!(Outcome::rise(&o.internet, 1), Some(35.0));
         assert_eq!((o.worst(), Outcome::rise(&o.router, 2)), (Some(120.0), Some(1.0)));
         assert_eq!((o.internet[1].lost(), o.internet[0].lost()), (10.0, 0.0));
@@ -275,7 +268,6 @@ mod tests {
             let (n, r) = (&o.internet[i], &o.router[i]);
             println!("{i}: internet {:?}/{:?} ms, brak {:.0} % z {}; router {:?}/{:?} ms, brak {:.0} %", n.median(), n.p95(), n.lost(), n.0.len(), r.median(), r.p95(), r.lost());
         }
-        println!("{:?} / {:?} Mb/s", o.down, o.up);
     }
 
     #[test]

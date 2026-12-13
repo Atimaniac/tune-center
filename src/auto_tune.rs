@@ -491,6 +491,7 @@ mod tests {
             display: None,
             latency: None,
             limits: None,
+            on_cores: None,
             gpu_load: None,
             diag: None,
         }

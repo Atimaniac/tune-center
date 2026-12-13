@@ -163,6 +163,10 @@ structure layouts and command numbers were.
 - PresentMon (https://github.com/GameTechDev/PresentMon, MIT, Copyright (C)
   Intel Corporation): event numbers and the definitions of input-to-screen
   latency, animation error and the display-interrupt match on the FPS page.
+- Pavise-Game (https://github.com/dulaiduwang003/Pavise-Game, GPL-3.0): where
+  Windows records programs with the Fault Tolerant Heap turned on.
+- RepairBadTweaks (https://github.com/zoicware/RepairBadTweaks, MIT): part of
+  the list of settings that the repair on the System page looks for.
 - ccminer (https://github.com/tpruvot/ccminer, GPL-3.0) and nvapi-rs
   (https://github.com/arcnmx/nvapi-rs, MIT, Copyright (c) 2017 arcnmx,
   `licenses/nvapi-rs-MIT.txt`): identifiers and structure layouts of the

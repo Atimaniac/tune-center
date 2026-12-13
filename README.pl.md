@@ -141,6 +141,13 @@ nie ma żaden znany nam darmowy program:
   grach bez NVIDIA Reflex: czas od odczytu myszy przez Windows do klatki na
   ekranie, różnica między krokiem ruchu w grze a krokiem na ekranie oraz
   podział czasu na ograniczenie przez kartę, procesor i limit FPS.
+- **Tło i Wi-Fi na czas gry** (strona System, domyślnie wyłączone) - niski priorytet
+  dysku i pamięci dla programów w tle (zmierzone przy zajętym dysku: odczyt 64 KB 5,3 ms ->
+  0,37 ms) oraz Wi-Fi bez szukania innych sieci. Po grze wszystko wraca.
+- **Gry spowolnione przez Windows** - Naprawa znajduje gry, którym system po
+  kilku awariach na stałe włączył wolniejszą pamięć (Fault Tolerant Heap),
+  i kilkanaście kolejnych szkodliwych pozostałości po programach do
+  "optymalizacji".
 - **Testy sprzętu** (TUNE) - prawdziwa częstotliwość myszy i zgubione raporty,
   opóźnienie internetu pod obciążeniem (serwery Cloudflare, do 360 MB w każdą
   stronę, tylko po kliknięciu Start), szukanie błędów pamięci karty po

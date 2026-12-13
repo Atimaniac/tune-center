@@ -33,6 +33,16 @@ pub struct Event {
     pub part: Part,
     /// Szczegóły z danych zdarzenia, np. rdzeń albo urządzenie.
     pub detail: String,
+    /// Numer APIC procesora logicznego, który zgłosił błąd (zdarzenia procesora).
+    pub apic: Option<u32>,
+}
+
+/// Liczba ze zdarzenia: dziesiętna albo szesnastkowa (0x...).
+fn number(text: &str) -> Option<u32> {
+    match text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
 }
 
 /// Treść znacznika `<name>...</name>`.
@@ -90,6 +100,7 @@ pub fn parse(xml: &str) -> Option<Event> {
     let at = xml.find("TimeCreated SystemTime='")? + "TimeCreated SystemTime='".len();
     let unix = parse_time(&xml[at..])?;
     let part = part_of(id);
+    let apic = (part == Part::Cpu).then(|| data(xml, "ApicId").and_then(number)).flatten();
     let detail = match part {
         Part::Cpu => {
             let mut parts = Vec::new();
@@ -121,7 +132,7 @@ pub fn parse(xml: &str) -> Option<Event> {
         Part::Pci | Part::Other => String::new(),
     };
     // Zdarzenie 29 (ARM) ma poziom ostrzeżenia, choć opisuje błąd krytyczny.
-    Some(Event { unix, id, fatal: level <= 2 || id == 29, part, detail })
+    Some(Event { unix, id, fatal: level <= 2 || id == 29, part, detail, apic })
 }
 
 /// Liczba błędów skorygowanych i krytycznych nie starszych niż `days` dni.
@@ -439,7 +450,7 @@ mod tests {
 
     #[test]
     fn counting() {
-        let e = |unix, fatal| Event { unix, id: 19, fatal, part: Part::Cpu, detail: String::new() };
+        let e = |unix, fatal| Event { unix, id: 19, fatal, part: Part::Cpu, detail: String::new(), apic: None };
         let day = 86_400;
         let now = 100 * day;
         let events = [e(now - day, false), e(now - 2 * day, true), e(now - 40 * day, false)];

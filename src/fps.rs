@@ -1305,6 +1305,9 @@ pub struct Run {
     /// Co ograniczało grę: karta, procesor albo limit FPS.
     #[serde(default)]
     pub limits: Option<crate::frame_flow::Limits>,
+    /// Część czasu głównego wątku gry na rdzeniach dla gry (P albo blok L3).
+    #[serde(default)]
+    pub on_cores: Option<f32>,
     /// Średnie użycie karty graficznej w trakcie pomiaru (%).
     #[serde(default)]
     pub gpu_load: Option<f32>,
@@ -2001,6 +2004,7 @@ mod sys {
                 // Praca wątków oddających klatki: od kiedy i do kiedy (sąsiednie
                 // odcinki sklejone; 0 - właśnie pracuje).
                 static RUN: std::cell::RefCell<HashMap<u32, (i64, i64)>> = std::cell::RefCell::new(HashMap::new());
+                static PLACED: std::cell::RefCell<Vec<(u32, u16, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
                 // Wątek, który oddał procesor, czekając na coś: od kiedy i na co.
                 static OUT: std::cell::RefCell<HashMap<u32, (i64, u8)>> = std::cell::RefCell::new(HashMap::new());
             }
@@ -2045,8 +2049,18 @@ mod sys {
                             if c.len() <= cpu {
                                 c.resize(cpu + 1, Default::default());
                             }
-                            c[cpu].switched(old, h.TimeStamp);
+                            let ran = c[cpu].switched(old, h.TimeStamp);
+                            if ran > 0 && old != 0 && presenter(old).load(std::sync::atomic::Ordering::Relaxed) == old {
+                                PLACED.with(|p| p.borrow_mut().push((old, cpu as u16, ran)));
+                            }
                         });
+                        // Rdzenie głównego wątku gry: zapisywane partiami.
+                        let batch = PLACED.with(|p| if p.borrow().len() >= 256 { std::mem::take(&mut *p.borrow_mut()) } else { Vec::new() });
+                        if !batch.is_empty() {
+                            if let Ok(mut c) = collector.lock() {
+                                c.context.sched.placed(&batch);
+                            }
+                        }
                     }
                     // Praca wątków oddających klatki (przerwy do 0,5 ms sklejone).
                     let presents = |tid: u32| tid != 0 && presenter(tid).load(std::sync::atomic::Ordering::Relaxed) == tid;
@@ -2340,6 +2354,8 @@ pub struct Live {
     pub latency: Option<crate::latency::Summary>,
     /// Co ograniczało grę: karta, procesor albo limit FPS.
     pub limits: Option<crate::frame_flow::Limits>,
+    /// Część czasu głównego wątku gry na rdzeniach dla gry (P albo blok L3).
+    pub on_cores: Option<f32>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
     /// Czekanie gry na procesor, pominięte odświeżenia ekranu, DPC/ISR przed zacięciami.
@@ -2628,6 +2644,7 @@ impl Meter {
             live.display = live.pid.and_then(|pid| c.context.display.modes(pid));
             live.audio = live.pid.and_then(|pid| c.procs.get(&pid)).map(|p| c.context.audio_gaps(p.hitches(), 1.0 / c.ms_per_tick)).filter(|a| a.total > 0);
             live.net = live.pid.and_then(|pid| c.context.net.summary(pid, c.ms_per_tick));
+            live.on_cores = live.pid.and_then(|pid| c.context.sched.on_cores(pid, crate::irq::game_cpus()?, 1.0 / c.ms_per_tick));
             live.limits = live.pid.and_then(|pid| c.limits(pid));
             live.latency = live.pid.and_then(|pid| c.context.latency.summary(pid));
         }
@@ -2781,6 +2798,7 @@ impl Meter {
             display: live.display,
             latency: live.latency,
             limits: live.limits,
+            on_cores: live.on_cores,
             gpu_load: (self.gpu_load.1 >= 5).then(|| (self.gpu_load.0 / self.gpu_load.1 as f64) as f32),
             background: live.background,
             diag: live.diag,
@@ -3889,6 +3907,7 @@ mod flow_live {
         for (pid, n) in c.counts() {
             let s = super::stats(c.frames(pid));
             println!("{pid}: {n} klatek, {:.0} FPS, płynność {:.2} ms, {:?}", s.avg, s.jitter_ms, c.limits(pid));
+            println!("   rdzenie gry: {:?}", crate::irq::game_cpus().and_then(|cpus| c.context.sched.on_cores(pid, cpus, 1.0 / c.ms_per_tick)));
             println!("   {:?}", c.context.latency.summary(pid));
         }
     }

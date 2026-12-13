@@ -244,7 +244,7 @@ impl HwTest {
         );
         let ms = |v: Option<f32>| v.map_or("-".to_owned(), |v| format!("{v:.0} ms"));
         egui::Grid::new("net_result").striped(true).spacing([22.0, 4.0]).show(ui, |ui| {
-            for t in ["", tr("Internet", "Internet"), tr("gorsze 5 %", "worst 5 %"), "Router", tr("gorsze 5 %", "worst 5 %"), tr("Bez odpowiedzi", "No answer"), tr("Prędkość", "Speed")] {
+            for t in ["", tr("Internet", "Internet"), tr("gorsze 5 %", "worst 5 %"), "Router", tr("gorsze 5 %", "worst 5 %"), tr("Bez odpowiedzi", "No answer")] {
                 ui.label(RichText::new(t).size(12.0).color(theme::accent()));
             }
             ui.end_row();
@@ -255,7 +255,6 @@ impl HwTest {
                 ui.label(ms(o.router[i].median()));
                 ui.label(ms(o.router[i].p95()));
                 ui.label(crate::trf!("internet {:.0} %, router {:.0} %", "internet {:.0} %, router {:.0} %", o.internet[i].lost(), o.router[i].lost()));
-                ui.label([None, o.down, o.up][i].map_or("-".to_owned(), |v| format!("{v:.0} Mb/s")));
                 ui.end_row();
             }
         });
@@ -272,8 +271,8 @@ impl HwTest {
             note(
                 ui,
                 tr(
-                    "Router odpowiada szybko, a kolejka tworzy się na łączu za nim. Pomaga kontrola ruchu w routerze (SQM, Smart Queue albo QoS) ustawiona na ok. 90 % zmierzonej prędkości.",
-                    "The router answers quickly and the queue forms on the line behind it. Traffic control in the router (SQM, Smart Queue or QoS) set to about 90 % of the measured speed helps.",
+                    "Router odpowiada szybko, a kolejka tworzy się na łączu za nim. Pomaga kontrola ruchu w routerze (SQM, Smart Queue albo QoS) ustawiona na ok. 90 % prędkości Twojego łącza.",
+                    "The router answers quickly and the queue forms on the line behind it. Traffic control in the router (SQM, Smart Queue or QoS) set to about 90 % of your connection speed helps.",
                 ),
             );
         }
@@ -426,7 +425,7 @@ impl HwTest {
                 ),
                 cores::State::Whea => error(
                     ui,
-                    &crate::trf!("Rdzeń {}: Windows zapisał w tym czasie błąd sprzętowy procesora (WHEA).", "Core {}: Windows logged a processor hardware error (WHEA) at that time.", c.name),
+                    &crate::trf!("Rdzeń {}: Windows zapisał w trakcie testu błąd sprzętowy tego rdzenia (WHEA). Podnieś mu napięcie.", "Core {}: Windows logged a hardware error of this core (WHEA) during the test. Raise its voltage.", c.name),
                 ),
                 _ => {}
             }

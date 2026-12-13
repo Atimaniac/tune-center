@@ -23,10 +23,34 @@ pub struct Finding {
     pub why: &'static str,
     /// Naprawa działa po restarcie komputera.
     pub restart: bool,
+    /// Klucz i wartość rejestru do usunięcia (gry spowolnione przez Windows).
+    pub target: Option<(String, String)>,
 }
 
-/// Opcje rozruchu (BCD) opisane przez Microsoft jako służące do debugowania.
-pub const BCD_OPTIONS: [&str; 4] = ["useplatformclock", "useplatformtick", "disabledynamictick", "tscsyncpolicy"];
+/// Opcje rozruchu (BCD) opisane przez Microsoft jako służące do debugowania
+/// albo wyłączające ochronę rozruchu.
+pub const BCD_OPTIONS: [&str; 8] =
+    ["useplatformclock", "useplatformtick", "disabledynamictick", "tscsyncpolicy", "usephysicaldestination", "uselegacyapicmode", "x2apicpolicy", "disableelamdrivers"];
+
+/// Czy bajty `MitigationOptions` wyłączają zabezpieczenia: każde ustawienie to
+/// 4 bity, a 2 znaczy „zawsze wyłączone”. Windows sam nie wyłącza kilku naraz.
+pub fn mitigations_off(bytes: &[u8]) -> bool {
+    bytes.iter().flat_map(|b| [b & 15, b >> 4]).filter(|n| *n == 2).count() >= 4
+}
+
+/// Liczba z bajtów wartości DWORD albo QWORD.
+pub fn number(bytes: &[u8]) -> Option<u32> {
+    match bytes.len() {
+        4 => Some(u32::from_le_bytes(bytes.try_into().ok()?)),
+        8 => Some(u64::from_le_bytes(bytes.try_into().ok()?).try_into().unwrap_or(u32::MAX)),
+        _ => None,
+    }
+}
+
+/// Czy opis bazy zgodności Windows to Fault Tolerant Heap.
+pub fn is_fth(description: &str) -> bool {
+    description.to_ascii_lowercase().replace([' ', '-', '_'], "").contains("faulttolerantheap")
+}
 
 /// Opcje z `BCD_OPTIONS` obecne w wyniku `bcdedit /enum {current}`, z
 /// wartościami. Nazwy opcji nie są tłumaczone przez Windows.
@@ -56,6 +80,14 @@ fn bcd_why(option: &str) -> &'static str {
             "Wyłącza usypianie taktu zegara w bezczynności. Opcja tylko do debugowania według Microsoftu; nie ma pomiarów korzyści, a procesor rzadziej wchodzi w stany oszczędzania.",
             "Turns off stopping the clock tick when idle. A debugging-only option according to Microsoft; there are no measurements of a benefit, and the processor enters power saving states less often.",
         ),
+        "usephysicaldestination" | "uselegacyapicmode" | "x2apicpolicy" => tr(
+            "Zmienia sposób wysyłania przerwań do rdzeni. Microsoft opisuje tę opcję jako służącą tylko do debugowania; przestarzały tryb wydłuża obsługę przerwań.",
+            "Changes how interrupts are sent to the cores. Microsoft describes this option as for debugging only; the legacy mode makes interrupt handling slower.",
+        ),
+        "disableelamdrivers" => tr(
+            "Wyłącza sprawdzanie sterowników przy starcie systemu. Na szybkość gier nie ma wpływu, a pozwala złośliwym sterownikom uruchomić się przed antywirusem.",
+            "Turns off driver checking at system start. It has no effect on game speed and lets malicious drivers start before the antivirus.",
+        ),
         _ => tr(
             "Zmienia sposób synchronizacji licznika TSC między rdzeniami. Opcja tylko do debugowania według Microsoftu.",
             "Changes how the TSC counter is synchronised between cores. A debugging-only option according to Microsoft.",
@@ -81,6 +113,123 @@ mod sys {
     const TCPIP6: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
     const KERNEL: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
     const CI_CONFIG: &str = r"SYSTEM\CurrentControlSet\Control\CI\Config";
+    const GRAPHICS: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
+    const SCHEDULER: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler";
+    const CONTROL: &str = r"SYSTEM\CurrentControlSet\Control";
+    const MOUSE: &str = r"SYSTEM\CurrentControlSet\Services\mouclass\Parameters";
+    const KEYBOARD: &str = r"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters";
+    const PREFETCH: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+    const MAINTENANCE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance";
+    const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+    const APP_COMPAT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags";
+    /// Domyślny próg łączenia usług Windows w jeden proces (3,5 GB w KB).
+    const SVCHOST_SPLIT: u32 = 0x38_0000;
+
+    /// Procesy systemu, którym paczki poprawek zmieniają priorytet.
+    const SYSTEM_EXES: [&str; 8] = ["csrss.exe", "dwm.exe", "lsass.exe", "svchost.exe", "audiodg.exe", "services.exe", "wininit.exe", "ntoskrnl.exe"];
+
+    /// Poprawki z jednej wartości DWORD: klucz naprawy, ścieżka, wartość i
+    /// domyślna (`None` - usunięcie).
+    const DWORDS: &[(&str, &str, &str, Option<u32>)] = &[
+        ("tdr_level", GRAPHICS, "TdrLevel", None),
+        ("tdr_delay", GRAPHICS, "TdrDelay", None),
+        ("gpu_preemption", SCHEDULER, "EnablePreemption", None),
+        ("mouse_queue", MOUSE, "MouseDataQueueSize", Some(100)),
+        ("keyboard_queue", KEYBOARD, "KeyboardDataQueueSize", Some(100)),
+        ("svchost_split", CONTROL, "SvcHostSplitThresholdInKB", Some(SVCHOST_SPLIT)),
+        ("system_cache", MEMORY, "LargeSystemCache", Some(0)),
+        ("second_cache", MEMORY, "SecondLevelDataCache", Some(0)),
+        ("dpc_watchdog", KERNEL, "DpcWatchdogPeriod", None),
+        ("dpc_timeout", KERNEL, "DpcTimeout", None),
+        ("sehop", KERNEL, "KernelSEHOPEnabled", None),
+        ("sehop_user", KERNEL, "DisableExceptionChainValidation", None),
+        ("prefetcher", PREFETCH, "EnablePrefetcher", Some(3)),
+        ("maintenance", MAINTENANCE, "MaintenanceDisabled", None),
+    ];
+
+    /// Czy wartość `v` poprawki `key` jest szkodliwa i dlaczego.
+    fn judge(key: &str, v: u32) -> Option<&'static str> {
+        let (bad, why) = match key {
+            "tdr_level" => (v != 3, tr(
+                "Wyłącza albo zmienia reset karty graficznej po zawieszeniu. Bez niego zawieszona karta zatrzymuje cały komputer zamiast wrócić do pracy po chwili. Microsoft: tylko do testów sterowników.",
+                "Turns off or changes the graphics card reset after a hang. Without it a hung card stops the whole computer instead of recovering after a moment. Microsoft: for driver testing only.",
+            )),
+            "tdr_delay" => (v > 10, tr(
+                "Windows czeka na zawieszoną kartę dłużej niż 10 s (domyślnie 2 s). Nie usuwa przyczyny zawieszeń, tylko wydłuża zamrożenie obrazu.",
+                "Windows waits for a hung card longer than 10 s (2 s by default). It does not remove the cause of hangs, it only makes the freeze longer.",
+            )),
+            "gpu_preemption" => (v == 0, tr(
+                "Wyłącza przerywanie pracy karty przez pilniejsze zadania. Pulpit i inne okna czekają wtedy na całą pracę gry. Microsoft: tylko do testów sterowników.",
+                "Turns off interrupting the card's work for more urgent tasks. The desktop and other windows then wait for all of the game's work. Microsoft: for driver testing only.",
+            )),
+            "mouse_queue" | "keyboard_queue" => (v != 100, tr(
+                "Wielkość bufora na nieodebrane zdarzenia. Nie wpływa na opóźnienie, bo bufor jest opróżniany na bieżąco; za mały gubi ruchy myszy i klawisze, gdy system jest zajęty.",
+                "The size of the buffer for events not yet collected. It does not affect latency, because the buffer is emptied all the time; one that is too small loses mouse movements and keys when the system is busy.",
+            )),
+            "svchost_split" => (v != SVCHOST_SPLIT, tr(
+                "Łączy wiele usług Windows w jeden proces. Oszczędza trochę RAM, gier nie przyspiesza, a awaria jednej usługi kończy wszystkie w tym samym procesie.",
+                "Merges many Windows services into one process. It saves a little RAM, does not speed up games, and a crash of one service ends all the others in the same process.",
+            )),
+            "system_cache" => (v != 0, tr(
+                "Ustawienie serwera plików: pamięć podręczna plików może zabrać RAM programom, w tym grze.",
+                "A file server setting: the file cache may take RAM away from programs, including the game.",
+            )),
+            "second_cache" => (v != 0, tr(
+                "Dotyczy tylko bardzo starych procesorów z pamięcią podręczną mapowaną bezpośrednio. Na dzisiejszych nic nie zmienia - Windows sam odczytuje wielkość pamięci.",
+                "Applies only to very old processors with a direct-mapped cache. On today's ones it changes nothing - Windows reads the cache size itself.",
+            )),
+            "dpc_watchdog" | "dpc_timeout" => (v == 0, tr(
+                "Wyłącza strażnika zbyt długich procedur sterowników (DPC). Wadliwy sterownik zawiesi wtedy komputer bez żadnego śladu w dzienniku. Opóźnień to nie zmniejsza.",
+                "Turns off the watchdog for driver routines (DPC) that run too long. A faulty driver then freezes the computer without a trace in the log. It does not lower latency.",
+            )),
+            "sehop" => (v == 0, tr(
+                "Wyłącza ochronę jądra przed przejęciem przez błąd w sterowniku (SEHOP). Pomiarów zysku w grach nie ma.",
+                "Turns off a kernel protection against takeover through a driver bug (SEHOP). There are no measurements of a gain in games.",
+            )),
+            "sehop_user" => (v == 1, tr(
+                "Wyłącza ochronę programów przed przejęciem przez błąd (SEHOP). Pomiarów zysku w grach nie ma.",
+                "Turns off a protection of programs against takeover through a bug (SEHOP). There are no measurements of a gain in games.",
+            )),
+            "prefetcher" => (v == 0, tr(
+                "Wyłącza przygotowywanie plików przy starcie programów i systemu. Programy i Windows uruchamiają się wolniej, a w trakcie gry nic się nie zmienia.",
+                "Turns off preparing files at program and system start. Programs and Windows start slower, and nothing changes while a game runs.",
+            )),
+            "maintenance" => (v == 1, tr(
+                "Wyłącza automatyczną konserwację Windows, w tym optymalizację (TRIM) dysków SSD. Konserwacja i tak działa tylko, gdy komputer jest bezczynny, więc gier nie spowalnia.",
+                "Turns off Windows automatic maintenance, including SSD optimisation (TRIM). Maintenance only runs when the computer is idle anyway, so it does not slow games down.",
+            )),
+            _ => return None,
+        };
+        bad.then_some(why)
+    }
+
+    /// Gry, którym Windows po awariach włączył wolniejszą pamięć (Fault
+    /// Tolerant Heap): wpis programu w bazie zgodności z opisem FTH.
+    fn slowed_games(out: &mut Vec<Finding>) {
+        let custom = format!(r"{APP_COMPAT}\Custom");
+        for exe in reg::subkeys(HKLM, &custom) {
+            let path = format!(r"{custom}\{exe}");
+            for value in reg::values(HKLM, &path) {
+                let Some(id) = value.strip_suffix(".sdb") else { continue };
+                let about = reg::get_string(HKLM, &format!(r"{APP_COMPAT}\InstalledSDB\{id}"), "DatabaseDescription").unwrap_or_default();
+                if !is_fth(&about) {
+                    continue;
+                }
+                out.push(Finding {
+                    key: "fth_game",
+                    name: crate::trf!("{exe}: spowolnienie po awariach (FTH)", "{exe}: slowed down after crashes (FTH)"),
+                    current: value.clone(),
+                    default: tr("usunie to spowolnienie; działa po ponownym uruchomieniu gry", "removes the slowdown; works after the game is restarted").to_owned(),
+                    why: tr(
+                        "Po kilku awariach w krótkim czasie Windows włącza programowi Fault Tolerant Heap: bezpieczniejszą, ale wolniejszą obsługę pamięci. Zostaje tak na stałe, także po naprawieniu gry, i obniża FPS bez żadnego komunikatu. Jeśli gra nadal się wysypuje, przyczyną jest co innego, np. podkręcenie. Żeby Windows nie włączał tego ponownie, wyłącz Fault Tolerant Heap na tej stronie.",
+                        "After a few crashes in a short time Windows turns on the Fault Tolerant Heap for a program: safer but slower memory handling. It stays that way for good, even after the game is fixed, and lowers FPS without any message. If the game still crashes, the cause is something else, e.g. an overclock. To stop Windows from turning this on again, turn off the Fault Tolerant Heap on this page.",
+                    ),
+                    restart: false,
+                    target: Some((path.clone(), value)),
+                });
+            }
+        }
+    }
     /// Podgrupa procesora i ustawienie „wyłącz bezczynność procesora” (IDLEDISABLE).
     const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
     const IDLE_DISABLE: &str = "5d76a2ca-e8c0-402f-a133-2158492d58ad";
@@ -113,6 +262,7 @@ mod sys {
             },
             why,
             restart,
+            target: None,
         })
     }
 
@@ -127,6 +277,7 @@ mod sys {
                     default: crate::trf!("usunie opcję {option} z konfiguracji rozruchu", "removes the {option} option from the boot configuration"),
                     why: bcd_why(option),
                     restart: true,
+                    target: None,
                 });
             }
         }
@@ -249,6 +400,57 @@ mod sys {
             ),
             true,
         ));
+        for (key, path, value, default) in DWORDS {
+            // Odchudzone obrazy Windows zapisują część z nich jako QWORD.
+            let Some(v) = reg::get_bytes(HKLM, path, value).and_then(|b| number(&b)) else { continue };
+            let Some(why) = judge(key, v) else { continue };
+            out.push(Finding {
+                key,
+                name: (*value).to_owned(),
+                current: format!("{value} = {v} (0x{v:X})"),
+                default: match default {
+                    Some(d) => crate::trf!("ustawi {value} = {d}", "sets {value} = {d}"),
+                    None => crate::trf!("usunie wpis {value}", "removes the {value} entry"),
+                },
+                why,
+                restart: true,
+                target: None,
+            });
+        }
+        if let Some(bytes) = reg::get_bytes(HKLM, KERNEL, "MitigationOptions").filter(|b| mitigations_off(b)) {
+            let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+            out.push(Finding {
+                key: "mitigation_options",
+                name: tr("Wyłączone zabezpieczenia Windows (MitigationOptions)", "Windows protections turned off (MitigationOptions)").to_owned(),
+                current: hex,
+                default: tr("usunie wpis - Windows wróci do swoich ustawień", "removes the entry - Windows goes back to its own settings").to_owned(),
+                why: tr(
+                    "Wyłącza wszystkim programom ochronę przed przejęciem przez błędy (m.in. DEP, ASLR, CFG). Pomiarów zysku w grach nie ma, a część systemów anti-cheat wymaga tych zabezpieczeń.",
+                    "Turns off for all programs the protections against takeover through bugs (DEP, ASLR, CFG and others). There are no measurements of a gain in games, and some anti-cheat systems require these protections.",
+                ),
+                restart: true,
+                target: None,
+            });
+        }
+        for exe in SYSTEM_EXES {
+            let path = format!(r"{IFEO}\{exe}\PerfOptions");
+            for value in ["CpuPriorityClass", "IoPriority"] {
+                let Some(v) = reg::get_dword(HKLM, &path, value) else { continue };
+                out.push(Finding {
+                    key: "system_priority",
+                    name: crate::trf!("{exe}: zmieniony priorytet", "{exe}: changed priority"),
+                    current: format!("{value} = {v}"),
+                    default: crate::trf!("usunie wpis {value}", "removes the {value} entry"),
+                    why: tr(
+                        "Na stałe zmienia priorytet procesu systemu. Windows sam dobiera go do pracy, jaką ten proces wykonuje: podniesiony zabiera czas grze, obniżony opóźnia logowanie, dźwięk albo wejście. Pomiarów korzyści nie ma.",
+                        "Permanently changes the priority of a system process. Windows itself picks one to match the work the process does: raised, it takes time from the game; lowered, it delays sign-in, sound or input. There are no measurements of a benefit.",
+                    ),
+                    restart: true,
+                    target: Some((path.clone(), value.to_owned())),
+                });
+            }
+        }
+        slowed_games(&mut out);
         // Wyłączona bezczynność procesora zostawiona na stałe w planie zasilania.
         {
             use crate::tune::power::{self, Guid};
@@ -263,6 +465,7 @@ mod sys {
                         "Every core spins an empty loop instead of sleeping: the processor draws full power all the time, runs hot and loses turbo clock speed. The only controlled test in games showed no difference in frame times.",
                     ),
                     restart: false,
+                    target: None,
                 });
             }
         }
@@ -280,6 +483,7 @@ mod sys {
                         "With tuning off the receive window is limited to 64 KB. According to Microsoft a 1 Gb/s link with 10 ms latency then slows to about 51 Mb/s; it does not lower ping.",
                     ),
                     restart: false,
+                    target: None,
                 });
             }
         }
@@ -322,6 +526,15 @@ mod sys {
                 power::write_ac(&Guid::parse(SUB_PROCESSOR), &Guid::parse(IDLE_DISABLE), 0)
             }
             "autotuning" => run("netsh", &["interface", "tcp", "set", "global", "autotuninglevel=normal"]).map(|_| ()),
+            "mitigation_options" => reg::set_dword(HKLM, KERNEL, "MitigationOptions", None),
+            "fth_game" | "system_priority" => match &f.target {
+                Some((path, value)) => reg::set_dword(HKLM, path, value, None),
+                None => Err(format!("{}?", f.key)),
+            },
+            key if DWORDS.iter().any(|d| d.0 == key) => match DWORDS.iter().find(|d| d.0 == key) {
+                Some((_, path, value, default)) => reg::set_dword(HKLM, path, value, *default),
+                None => Err(format!("{key}?")),
+            },
             option if BCD_OPTIONS.contains(&option) => run("bcdedit", &["/deletevalue", "{current}", option]).map(|_| ()),
             other => Err(format!("{other}?")),
         }
@@ -390,8 +603,8 @@ impl Panel {
         ui.label(RichText::new(tr("Naprawa po programach do \"optymalizacji\"", "Repair after \"optimizer\" programs")).strong().color(accent()));
         ui.label(
             RichText::new(tr(
-                "Sprawdza ustawienia Windows, które zmieniają popularne paczki poprawek, a które według dokumentacji Microsoftu szkodzą, nic nie robią albo służą tylko do debugowania: opcje rozruchu zegara, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, wyłączone zabezpieczenia procesora, wyłączona lista zablokowanych sterowników, globalny zegar, wyłączona bezczynność procesora, wyłączone IPv6 i strojenie TCP. Niczego nie zmienia, dopóki nie klikniesz przywrócenia; poprzednie wartości zapisuje w pliku repair-backup.json obok programu.",
-                "Checks the Windows settings that popular tweak packs change and that, according to Microsoft's documentation, do harm, do nothing or are meant for debugging only: clock boot options, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, disabled processor protections, the disabled vulnerable driver blocklist, the global timer, disabled processor idle, disabled IPv6 and TCP tuning. Nothing is changed until you click restore; the previous values are saved to repair-backup.json next to the program.",
+                "Sprawdza ustawienia Windows, które zmieniają popularne paczki poprawek, a które według dokumentacji Microsoftu szkodzą, nic nie robią albo służą tylko do debugowania: opcje rozruchu zegara, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, wyłączone zabezpieczenia procesora, wyłączona lista zablokowanych sterowników, globalny zegar, wyłączona bezczynność procesora, wyłączone IPv6 i strojenie TCP, wyłączony reset karty graficznej, zmienione kolejki myszy i klawiatury, priorytety procesów systemu, wyłączona konserwacja dysków. Znajduje też gry, które Windows po awariach na stałe spowolnił (Fault Tolerant Heap). Niczego nie zmienia, dopóki nie klikniesz przywrócenia; poprzednie wartości zapisuje w pliku repair-backup.json obok programu.",
+                "Checks the Windows settings that popular tweak packs change and that, according to Microsoft's documentation, do harm, do nothing or are meant for debugging only: clock boot options, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, disabled processor protections, the disabled vulnerable driver blocklist, the global timer, disabled processor idle, disabled IPv6 and TCP tuning, a disabled graphics card reset, changed mouse and keyboard queues, system process priorities, disabled drive maintenance. It also finds games that Windows permanently slowed down after crashes (Fault Tolerant Heap). Nothing is changed until you click restore; the previous values are saved to repair-backup.json next to the program.",
             ))
             .small()
             .color(muted()),
@@ -470,6 +683,28 @@ mod tests {
         assert_eq!(bcd_values("UsePlatformTick   Tak\n"), vec![("useplatformtick", "Tak".to_owned())]);
         // Nazwa opcji musi być pierwszym słowem wiersza.
         assert!(bcd_values("description  useplatformclock test\n").is_empty());
+    }
+
+    #[test]
+    fn protections_and_slowed_games() {
+        // Zapis z paczki poprawek i zwykły: DEP i ASLR włączone (1).
+        assert!(mitigations_off(&[0x00, 0x22, 0x22, 0x02, 0x22, 0x02]));
+        assert!(!mitigations_off(&[0x11, 0x01, 0x20, 0x00]));
+        assert!(!mitigations_off(&[]));
+        assert_eq!((number(&[3, 0, 0, 0]), number(&[0xD0, 0x1E, 0x0D, 4, 0, 0, 0, 0]), number(&[0xFF; 8]), number(&[1])), (Some(3), Some(0x40D1ED0), Some(u32::MAX), None));
+        assert!(is_fth("Fault Tolerant Heap shim") && is_fth("FaultTolerantHeap"));
+        assert!(!is_fth("Microsoft Windows Application Compatibility Fix Database"));
+    }
+
+    /// Przegląd tego komputera, bez zmian:
+    /// `cargo test repair_scan_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn repair_scan_live() {
+        for f in scan() {
+            println!("{}: {} | {} -> {}", f.key, f.name, f.current, f.default);
+        }
     }
 
     #[test]

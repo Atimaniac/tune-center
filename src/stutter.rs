@@ -39,13 +39,15 @@ pub struct Core {
 }
 
 impl Core {
-    /// W chwili `at` wątek `old` oddał rdzeń następnemu.
-    pub fn switched(&mut self, old: u32, at: i64) {
+    /// W chwili `at` wątek `old` oddał rdzeń następnemu. Zwraca, jak długo na nim działał.
+    pub fn switched(&mut self, old: u32, at: i64) -> i64 {
+        let ran = if self.since != 0 { (at - self.since).max(0) } else { 0 };
         if self.since != 0 {
             self.runs[self.next] = (old, self.since, at);
             self.next = (self.next + 1) % self.runs.len();
         }
         self.since = at;
+        ran
     }
 
     /// Wątek, który najdłużej zajmował rdzeń od `from` do `to`.
@@ -137,6 +139,8 @@ pub struct Sched {
     runs: Vec<(i64, i64, u32)>,
     /// Wątki, które oddawały klatki procesu, i ile ich oddały.
     presenters: HashMap<u32, HashMap<u32, u32>>,
+    /// Czas pracy tych wątków na każdym procesorze logicznym (tiki).
+    placed: HashMap<u32, [i64; 64]>,
 }
 
 /// Co robił wątek gry oddający klatki w czasie zacięcia.
@@ -184,6 +188,28 @@ impl Sched {
         if threads.len() < 64 || threads.contains_key(&tid) {
             *threads.entry(tid).or_default() += 1;
         }
+    }
+
+    /// Wątki oddające klatki działały na procesorach: (wątek, procesor, tiki).
+    pub fn placed(&mut self, runs: &[(u32, u16, i64)]) {
+        for (tid, cpu, ticks) in runs {
+            if let Some(v) = self.placed.entry(*tid).or_insert([0; 64]).get_mut(*cpu as usize) {
+                *v += ticks;
+            }
+        }
+    }
+
+    /// Jaką część czasu główny wątek gry `pid` (oddający klatki) działał na
+    /// procesorach `cores`; `None`, gdy działał za krótko.
+    pub fn on_cores(&self, pid: u32, cores: &[u16], ticks_per_ms: f64) -> Option<f32> {
+        let tid = self.presenters.get(&pid)?.iter().max_by_key(|(tid, n)| (**n, **tid)).map(|(tid, _)| *tid)?;
+        let time = self.placed.get(&tid)?;
+        let total: i64 = time.iter().sum();
+        if (total as f64) < 1000.0 * ticks_per_ms {
+            return None;
+        }
+        let on: i64 = cores.iter().filter_map(|c| time.get(*c as usize)).sum();
+        Some(on as f32 / total as f32)
     }
 
     /// Wątek oddający klatki pracował od `from` do `to`.
@@ -594,6 +620,22 @@ mod tests {
         assert_eq!((r.block_ms, r.block_reason, r.block_by.as_str()), (30.0, 13, ""));
         assert_eq!((r.thread_peak, r.thread_bound_pct), (0.97, 50.0));
         assert!(line(&r).contains("50"));
+    }
+
+    #[test]
+    fn main_thread_on_the_games_cores() {
+        let mut s = Sched::default();
+        for _ in 0..10 {
+            s.presented(7, 70);
+        }
+        s.presented(7, 71);
+        // 1 tik = 1 ms: 3 s na rdzeniach gry (0, 1), 1 s na innym; drugi wątek się nie liczy.
+        s.placed(&[(70, 0, 2000), (70, 1, 1000), (70, 20, 1000), (71, 20, 9000), (70, 99, 5)]);
+        assert_eq!(s.on_cores(7, &[0, 1], 1.0), Some(0.75));
+        assert_eq!(s.on_cores(7, &[0, 1], 10.0), None);
+        assert_eq!(s.on_cores(8, &[0, 1], 1.0), None);
+        let mut c = Core::default();
+        assert_eq!((c.switched(5, 100), c.switched(6, 130)), (0, 30));
     }
 
     #[test]

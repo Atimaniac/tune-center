@@ -190,6 +190,34 @@ pub fn list() -> (Vec<Core>, Vec<usize>) {
     (cores, topo.iter().map(|t| t.mask).collect())
 }
 
+/// Numer rdzenia z numeru APIC: odcięte bity wątków SMT.
+fn core_of(apic: u32, smt_bits: u32) -> u32 {
+    apic >> smt_bits.min(31)
+}
+
+/// Numer APIC procesora, na którym działa wątek, i liczba bitów SMT (CPUID 0xB).
+#[cfg(target_arch = "x86_64")]
+fn own_apic() -> Option<(u32, u32)> {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    if __cpuid(0).eax < 0xB {
+        return None;
+    }
+    let leaf = __cpuid_count(0xB, 0);
+    (leaf.ebx != 0).then_some((leaf.edx, leaf.eax & 31))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn own_apic() -> Option<(u32, u32)> {
+    None
+}
+
+/// Który rdzeń zgłosił błąd: `ids` - APIC i bity SMT każdego rdzenia. Bez
+/// numeru w zdarzeniu albo bez dopasowania - rdzeń `tested`.
+fn blamed(apic: Option<u32>, ids: &[Option<(u32, u32)>], tested: usize) -> usize {
+    let Some(apic) = apic else { return tested };
+    ids.iter().position(|id| id.is_some_and(|(own, bits)| core_of(own, bits) == core_of(apic, bits))).unwrap_or(tested)
+}
+
 /// Plik z numerem właśnie badanego rdzenia: zostaje, gdy komputer się zawiesi.
 fn marker() -> Option<std::path::PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("tunecenter-core-test.txt"))
@@ -220,6 +248,9 @@ pub fn run(each: Duration, stop: &AtomicBool, progress: impl Fn(&[Core])) -> Res
         )
         .to_owned()
     })?;
+    let ids: Vec<Option<(u32, u32)>> = masks.iter().map(|m| crate::cpu::monitor::on_cpu(*m, own_apic)).collect();
+    // Rdzenie z błędem sprzętowym w dzienniku - także inne niż badany.
+    let mut faulty = std::collections::BTreeSet::new();
     for i in 0..cores.len() {
         if stop.load(Relaxed) {
             break;
@@ -250,13 +281,22 @@ pub fn run(each: Duration, stop: &AtomicBool, progress: impl Fn(&[Core])) -> Res
             (n, None)
         });
         cores[i].checks = checks;
-        let whea = crate::whea::read(20).is_ok_and(|e| e.iter().any(|e| e.unix >= since && matches!(e.part, crate::whea::Part::Cpu)));
+        for e in crate::whea::read(20).unwrap_or_default() {
+            if e.unix >= since && e.part == crate::whea::Part::Cpu {
+                faulty.insert(blamed(e.apic, &ids, i));
+            }
+        }
         cores[i].state = match wrong {
             Some(kind) => State::Wrong(kind),
-            None if whea => State::Whea,
+            None if faulty.contains(&i) => State::Whea,
             None if stop.load(Relaxed) => State::Waiting,
             None => State::Ok,
         };
+        for f in &faulty {
+            if matches!(cores[*f].state, State::Ok | State::Waiting) {
+                cores[*f].state = State::Whea;
+            }
+        }
         progress(&cores);
     }
     forget();
@@ -293,6 +333,26 @@ mod tests {
         let mut c = a;
         c[0][0] = 5;
         assert_eq!(agree(&[a, b, c]), None);
+    }
+
+    #[test]
+    fn hardware_error_belongs_to_its_core() {
+        // P1 (APIC 0 i 1), P2 (8 i 9), E1 (16, bez SMT), rdzeń bez numeru.
+        let ids = [Some((0, 1)), Some((8, 1)), Some((16, 0)), None];
+        assert_eq!(blamed(Some(9), &ids, 0), 1);
+        assert_eq!(blamed(Some(16), &ids, 0), 2);
+        assert_eq!(blamed(Some(0), &ids, 2), 0);
+        // Bez numeru albo nieznany numer: badany rdzeń.
+        assert_eq!((blamed(None, &ids, 2), blamed(Some(99), &ids, 1)), (2, 1));
+    }
+
+    /// Każdy rdzeń tego komputera ma własny numer.
+    #[cfg(windows)]
+    #[test]
+    fn core_numbers_differ() {
+        let (_, masks) = list();
+        let ids: Vec<u32> = masks.iter().filter_map(|m| crate::cpu::monitor::on_cpu(*m, own_apic)).map(|(a, b)| core_of(a, b)).collect();
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.len(), "{ids:?}");
     }
 
     /// Wszystkie rdzenie tego komputera po 1 s.

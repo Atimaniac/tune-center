@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod ui;
+#[cfg(windows)]
+pub use ui::game_time_ui;
 
 /// Plan zasilania Windows: identyfikator (GUID tekstem) i nazwa.
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +127,10 @@ pub struct Settings {
     pub e_prefetch: bool,
     /// W trakcie gry najniższy priorytet karty dla programów w tle.
     pub gpu_bg_idle: bool,
+    /// W trakcie gry programy w tle z niskim priorytetem dysku i pamięci.
+    pub bg_io: bool,
+    /// W trakcie gry Wi-Fi nie szuka innych sieci.
+    pub wifi_quiet: bool,
     /// Plan karty graficznej: przełączać, plan na czas gry i po niej (`None` -
     /// domyślny, patrz `gpu_plan`) i czy wracać po zamknięciu gry.
     pub gpu_plan: bool,
@@ -167,6 +173,12 @@ struct Shared {
     /// Programy w tle z obniżonym priorytetem karty (Drop przywraca).
     #[cfg(windows)]
     gpu_bg: Option<gpu_bg::Demoted>,
+    /// Programy w tle z niskim priorytetem dysku i pamięci (Drop przywraca).
+    #[cfg(windows)]
+    restrained: Option<crate::background::Restrained>,
+    /// Wi-Fi bez skanowania (Drop przywraca); `Some(None)` - brak połączenia Wi-Fi.
+    #[cfg(windows)]
+    wifi: Option<Option<Result<crate::wifi::Quiet, String>>>,
     /// Plan karty na czas gry włączył program; obecny plan i błąd zmiany.
     gpu_switched: bool,
     gpu_active: Option<Result<Option<u32>, String>>,
@@ -422,6 +434,26 @@ pub mod gpu_bg {
         !name.is_empty() && !KEEP.contains(&name.as_str()) && !path.to_ascii_lowercase().contains(r"\windows\system32\")
     }
 
+    /// Działające programy w tle: ta sama sesja, poza grą `game` i Tune Center.
+    pub fn background(game: &[u32]) -> Vec<u32> {
+        // SAFETY: bez argumentów.
+        let me = unsafe { GetCurrentProcessId() };
+        let mine = session(me);
+        crate::game_watch::process_list()
+            .into_iter()
+            .filter(|(pid, path)| *pid > 4 && *pid != me && !game.contains(pid) && eligible(path) && session(*pid) == mine)
+            .map(|(pid, _)| pid)
+            .collect()
+    }
+
+    /// Procesy o nazwie pliku `name` z tej sesji.
+    pub fn named(name: &str) -> Vec<u32> {
+        // SAFETY: bez argumentów.
+        let mine = session(unsafe { GetCurrentProcessId() });
+        let is = |path: &str| path.rsplit(['\\', '/']).next().is_some_and(|n| n.eq_ignore_ascii_case(name));
+        crate::game_watch::process_list().into_iter().filter(|(pid, path)| is(path) && session(*pid) == mine).map(|(pid, _)| pid).collect()
+    }
+
     /// Procesy z obniżonym priorytetem karty i ich poprzednia klasa.
     #[derive(Default)]
     pub struct Demoted {
@@ -432,14 +464,10 @@ pub mod gpu_bg {
         /// Obniża priorytet nowym programom w tle (ta sama sesja, poza grą
         /// i Tune Center); już obniżone pomija. Zwraca liczbę obniżonych.
         pub fn update(&mut self, game: &[u32]) -> usize {
-            // SAFETY: bez argumentów.
-            let me = unsafe { GetCurrentProcessId() };
-            let mine = session(me);
-            let procs = crate::game_watch::process_list();
-            let alive: std::collections::HashSet<u32> = procs.iter().map(|p| p.0).collect();
-            self.saved.retain(|pid, _| alive.contains(pid));
-            for (pid, path) in procs {
-                if pid <= 4 || pid == me || game.contains(&pid) || self.saved.contains_key(&pid) || !eligible(&path) || session(pid) != mine {
+            let pids = background(game);
+            self.saved.retain(|pid, _| pids.contains(pid));
+            for pid in pids {
+                if self.saved.contains_key(&pid) {
                     continue;
                 }
                 let Some(h) = open(pid) else { continue };
@@ -599,6 +627,8 @@ impl PowerPlan {
             let eco_allowed = !dry;
             if !dry {
                 crate::gpu::eco::recover();
+                #[cfg(windows)]
+                crate::background::recover();
             }
             let mut started = false;
             // Nieudane powroty na plan po grze (karta, procesor).
@@ -621,7 +651,7 @@ impl PowerPlan {
                     }
                     break;
                 }
-                let found = if settings.gpu_plan || settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch || settings.gpu_bg_idle {
+                let found = if settings.gpu_plan || settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch || settings.gpu_bg_idle || settings.bg_io || settings.wifi_quiet {
                     // Lista gier odświeżana co 5 minut (nowo zainstalowane gry), tylko
                     // poza grą - przeszukuje foldery na wszystkich dyskach.
                     let playing = s.lock().is_ok_and(|g| g.running.is_some());
@@ -806,6 +836,28 @@ impl PowerPlan {
                     }
                     Err(_) => false,
                 };
+                // Dysk programów w tle oraz Wi-Fi: tak samo, na czas gry.
+                #[cfg(windows)]
+                let gpu_bg_changed = gpu_bg_changed
+                    | match s.lock() {
+                        Ok(mut g) => {
+                            let before = (g.restrained.as_ref().map(|r| r.count()), g.wifi.is_some());
+                            if now.is_some() && settings.bg_io {
+                                if g.restrained.is_none() || tick % 5 == 0 {
+                                    g.restrained.get_or_insert_with(crate::background::Restrained::new).update(&game_pids);
+                                }
+                            } else {
+                                g.restrained = None;
+                            }
+                            if now.is_some() && settings.wifi_quiet {
+                                g.wifi.get_or_insert_with(crate::wifi::Quiet::start);
+                            } else {
+                                g.wifi = None;
+                            }
+                            before != (g.restrained.as_ref().map(|r| r.count()), g.wifi.is_some())
+                        }
+                        Err(_) => false,
+                    };
                 #[cfg(not(windows))]
                 let gpu_bg_changed = false;
                 // Plan zasilania: przy uruchomieniu gry i po jej zamknięciu (albo
@@ -923,6 +975,19 @@ impl PowerPlan {
         None
     }
 
+    /// Ile programów w tle ma teraz niski priorytet dysku i pamięci.
+    #[cfg(windows)]
+    pub fn restrained(&self) -> Option<usize> {
+        self.shared.lock().ok().and_then(|s| s.restrained.as_ref().map(|r| r.count()))
+    }
+
+    /// Wi-Fi w trakcie gry: `None` - czeka na grę, `Some(None)` - brak
+    /// połączenia Wi-Fi, inaczej czy sterownik przyjął zmianę.
+    #[cfg(windows)]
+    pub fn wifi(&self) -> Option<Option<Result<(), String>>> {
+        self.shared.lock().ok().and_then(|s| s.wifi.as_ref().map(|w| w.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(Clone::clone))))
+    }
+
     /// Ile razy w bieżącej grze zdjęto z niej tryb wydajności.
     pub fn eco_cleared(&self) -> u32 {
         self.shared.lock().map(|s| s.eco_cleared).unwrap_or(0)
@@ -937,6 +1002,8 @@ impl PowerPlan {
             settings.no_eco = false;
             settings.e_prefetch = false;
             settings.gpu_bg_idle = false;
+            settings.bg_io = false;
+            settings.wifi_quiet = false;
             settings.gpu_plan = false;
         }
         if let Ok(mut s) = self.shared.lock() {
@@ -973,6 +1040,8 @@ impl Drop for PowerPlan {
             #[cfg(windows)]
             {
                 s.gpu_bg = None;
+                s.restrained = None;
+                s.wifi = None;
             }
             crate::gpu::eco::release();
             // Nieudany powrót zostawia znacznik: dokończy go następny start.

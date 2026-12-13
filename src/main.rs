@@ -27,6 +27,8 @@
 mod amd_tab;
 mod audio_latency;
 mod auto_tune;
+#[cfg(windows)]
+mod background;
 mod autostart;
 mod bench;
 mod bench_tab;
@@ -71,6 +73,8 @@ mod fps_watch;
 mod osd;
 mod repair;
 mod whea;
+#[cfg(windows)]
+mod wifi;
 mod hw;
 mod hw_names;
 mod i18n;
@@ -2023,6 +2027,12 @@ impl eframe::App for App {
                                         ui.label(RichText::new(crate::i18n::tr("aktywne", "active")).size(12.5).color(theme::ok()));
                                     }
                                 });
+                                // Programy w tle i Wi-Fi na czas gry.
+                                #[cfg(windows)]
+                                if power_plan::game_time_ui(ui, c, plan) {
+                                    c.save();
+                                    plan.set(plan_settings(c, false));
+                                }
                                 // Priorytet karty programów w tle (zmierzone, ważna pozycja).
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -2305,6 +2315,8 @@ fn plan_settings(c: &config::Config, demo: bool) -> power_plan::Settings {
         no_eco: c.game_no_eco && !demo,
         e_prefetch: c.game_e_prefetch && !demo,
         gpu_bg_idle: c.game_gpu_bg_idle && !demo,
+        bg_io: c.game_bg_io && !demo,
+        wifi_quiet: c.game_wifi_quiet && !demo,
         slow_sensors: c.sensors_slow_in_game && !demo,
         gpu_plan: c.gpu_plan_enabled && !demo,
         gpu_game: c.gpu_plan_game,

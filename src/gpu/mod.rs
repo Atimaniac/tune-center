@@ -10,6 +10,7 @@ pub(crate) mod nvml;
 mod sampler;
 pub use sampler::USAGE as GPU_USAGE;
 mod sensors_view;
+mod pulse;
 mod undervolt;
 
 use crate::bridge::Snapshot;

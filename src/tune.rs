@@ -221,6 +221,39 @@ pub(crate) mod reg {
         Ok(())
     }
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegEnumValueW(key: isize, index: u32, name: *mut u16, len: *mut u32, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
+    }
+
+    /// Nazwy wartości klucza.
+    pub fn values(root: Hkey, path: &str) -> Vec<String> {
+        let Some(key) = open(root, path, false) else { return Vec::new() };
+        let mut out = Vec::new();
+        for i in 0.. {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            // SAFETY: bufor nazwy z podanym rozmiarem, bez danych wartości.
+            let r = unsafe { RegEnumValueW(key.0, i, buf.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            if r != 0 {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        out
+    }
+
+    /// Surowe bajty wartości dowolnego typu (do 4 KB).
+    pub fn get_bytes(root: Hkey, path: &str, name: &str) -> Option<Vec<u8>> {
+        let key = open(root, path, false)?;
+        let n = wide(name);
+        let (mut kind, mut data, mut len) = (0u32, vec![0u8; 4096], 4096u32);
+        // SAFETY: bufor z podanym rozmiarem.
+        let r = unsafe { RegQueryValueExW(key.0, n.as_ptr(), std::ptr::null_mut(), &mut kind, data.as_mut_ptr(), &mut len) };
+        data.truncate(len as usize);
+        (r == 0).then_some(data)
+    }
+
     pub fn exists(root: Hkey, path: &str) -> bool {
         open(root, path, false).is_some()
     }

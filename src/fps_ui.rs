@@ -90,6 +90,23 @@ fn input_hint(l: &crate::latency::Summary) -> String {
     )
 }
 
+/// Na jakich rdzeniach działał główny wątek gry: tekst i opis.
+fn cores_text(share: f32) -> (String, &'static str) {
+    let block = crate::irq::game_cores().is_some_and(|g| g.1 == crate::irq::GameCores::CacheBlock);
+    let text = if block {
+        crate::trf!("Główny wątek gry: {:.0} % czasu na bloku rdzeni z największą L3", "The game's main thread: {:.0} % of the time on the core block with the largest L3", share * 100.0)
+    } else {
+        crate::trf!("Główny wątek gry: {:.0} % czasu na rdzeniach P", "The game's main thread: {:.0} % of the time on P cores", share * 100.0)
+    };
+    (
+        text,
+        tr(
+            "Zmierzone z przełączeń wątków w Windows: gdzie naprawdę działał wątek, który oddaje klatki. Pokazuje, czy przypisanie gry do rdzeni (strona Power plan) działa, a bez niego - czy Windows sam nie przenosi gry na wolniejsze rdzenie. Poniżej 80 % warto włączyć przypisanie i porównać pomiary.",
+            "Measured from thread switches in Windows: where the thread that hands over frames really ran. It shows whether assigning the game to cores (Power plan page) works, and without it whether Windows moves the game to slower cores by itself. Below 80 % it is worth turning the assignment on and comparing runs.",
+        ),
+    )
+}
+
 /// Rozbicie opóźnienia i opis miary.
 fn latency_hint(l: &crate::latency::Summary) -> String {
     let ms = |v: Option<f32>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
@@ -780,6 +797,10 @@ impl Meter {
                 ui.add_space(4.0);
                 ui.label(RichText::new(crate::trf!("Co ogranicza FPS: {}", "What limits FPS: {}", l.text())).size(12.5)).on_hover_text(crate::frame_flow::Limits::hint());
             }
+            if let Some(v) = live.on_cores {
+                let (text, hint) = cores_text(v);
+                ui.label(RichText::new(text).size(12.5).color(if v < 0.8 { theme::warn() } else { theme::muted() })).on_hover_text(hint);
+            }
             if let Some(j) = live.latency.as_ref().and_then(|l| l.judder) {
                 ui.label(RichText::new(crate::trf!("Ruch na ekranie: {}", "Motion on screen: {}", j.text())).size(12.5).color(theme::muted())).on_hover_text(j.hint());
             }
@@ -977,7 +998,10 @@ impl Meter {
                         }
                     }
                     match r.limits.as_ref() {
-                        Some(l) => ui.label(RichText::new(l.text()).size(12.0)).on_hover_text(crate::frame_flow::Limits::hint()),
+                        Some(l) => {
+                            let cores = r.on_cores.map(|v| format!("{}\n\n", cores_text(v).0)).unwrap_or_default();
+                            ui.label(RichText::new(l.text()).size(12.0)).on_hover_text(format!("{cores}{}", crate::frame_flow::Limits::hint()))
+                        }
                         None => ui.label(RichText::new("-").color(theme::muted())),
                     };
                     let net = r.net.filter(|n| n.bad());

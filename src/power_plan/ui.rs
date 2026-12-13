@@ -256,6 +256,51 @@ fn value(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.add(egui::Label::new(RichText::new(text).size(14.5).strong().color(color)).truncate());
 }
 
+/// Opcje na czas gry ze strony System: programy w tle i Wi-Fi. `true` po zmianie.
+#[cfg(windows)]
+pub fn game_time_ui(ui: &mut egui::Ui, c: &mut crate::config::Config, plan: &PowerPlan) -> bool {
+    let waiting = || (tr("czeka na grę", "waiting for a game").to_owned(), theme::muted());
+    let mut changed = false;
+    let mut option = |ui: &mut egui::Ui, on: &mut bool, label: &str, hover: &str, status: (String, Color32)| {
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui.checkbox(on, label).on_hover_text(hover).changed();
+            if *on {
+                ui.label(RichText::new(status.0).size(12.5).color(status.1));
+            }
+        });
+    };
+    let background = || match plan.restrained() {
+        Some(n) => (crate::trf!("aktywne: {n} programów w tle", "active: {n} background programs"), theme::ok()),
+        None => waiting(),
+    };
+    option(
+        ui,
+        &mut c.game_bg_io,
+        tr("W trakcie gry: niski priorytet dysku i pamięci dla programów w tle", "While a game runs: low disk and memory priority for background programs"),
+        tr(
+            "Odczyty gry z dysku wyprzedzają programy w tle, także pobieranie w Steam, a gdy brakuje RAM, Windows najpierw zabiera pamięć im, a nie grze. Zmierzone na dysku NVMe, gdy program w tle czytał ten sam dysk bez przerwy: typowy odczyt 64 KB trwał 5,3 ms, a z tą opcją 0,37 ms, czyli tyle, co bez obciążenia. Skutek uboczny: pobieranie i kopiowanie w tle zwalnia, gdy gra czyta z dysku. Bez pracy dysku w tle nic się nie zmienia. Po zamknięciu gry priorytety wracają.",
+            "The game's disk reads go ahead of background programs, including Steam downloads, and when RAM runs short Windows takes memory from them first, not from the game. Measured on an NVMe drive while a background program was reading the same drive non-stop: a typical 64 KB read took 5.3 ms, and 0.37 ms with this option - the same as with no load. Side effect: background downloads and copying slow down while the game reads the drive. With no disk work in the background nothing changes. Priorities return after the game closes.",
+        ),
+        background(),
+    );
+    option(
+        ui,
+        &mut c.game_wifi_quiet,
+        tr("W trakcie gry: Wi-Fi nie szuka innych sieci", "While a game runs: Wi-Fi does not look for other networks"),
+        tr(
+            "Połączona karta Wi-Fi co jakiś czas sama szuka sieci w okolicy i na chwilę zmienia kanał; pakiety gry wtedy czekają, a ping skacze. Na czas gry program włącza w Windows tryb strumieniowania i wyłącza skanowanie w tle (udokumentowane opcje Windows), a po grze przywraca poprzednie wartości. Sterownik karty może tego nie obsługiwać - wtedy program to pokaże. Przełączanie między punktami dostępu w domu może w tym czasie działać wolniej. Przy połączeniu kablem nic nie robi. Nie sprawdzone na karcie Wi-Fi.",
+            "A connected Wi-Fi card looks for nearby networks by itself from time to time and briefly changes channel; the game's packets then wait and ping jumps. While a game runs the program turns on the streaming mode in Windows and turns background scanning off (documented Windows options), and restores the previous values afterwards. The card's driver may not support this - the program shows it then. Switching between access points at home may be slower meanwhile. With a cable connection it does nothing. Not tested on a Wi-Fi card.",
+        ),
+        match plan.wifi() {
+            None => waiting(),
+            Some(None) => (tr("brak połączenia Wi-Fi", "no Wi-Fi connection").to_owned(), theme::muted()),
+            Some(Some(Ok(()))) => (tr("aktywne", "active").to_owned(), theme::ok()),
+            Some(Some(Err(e))) => (e, theme::warn()),
+        },
+    );
+    changed
+}
+
 impl PowerPlan {
     /// Strona w zakładce TUNE. Zwraca `true`, gdy ustawienia się zmieniły.
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> bool {
@@ -385,7 +430,7 @@ impl PowerPlan {
             check(ui, color, &mut settings.p_cores, label, cores.is_some(), status).on_hover_text(match (cores.is_some(), block) {
                 (false, _) => tr("Ten procesor nie ma rdzeni E ani kilku bloków rdzeni.", "This processor has neither E cores nor several core blocks."),
                 (_, true) => tr(
-                    "Procesor ma kilka bloków rdzeni, każdy z własną pamięcią podręczną L3. Wątek gry przenoszony między blokami traci dane z pamięci podręcznej. Procesy uruchomionej gry dostają tylko pierwszy blok (w modelach X3D to blok z 3D V-Cache); drugi zostaje dla reszty systemu. W grach używających więcej rdzeni niż ma jeden blok może to zaszkodzić, więc sprawdź na stronie FPS przed i po. Sterownik chipsetu AMD robi podobną rzecz parkowaniem drugiego bloku - nie potrzebujesz obu naraz. Używa zestawów procesorów Windows (CPU Sets); po zamknięciu gry albo wyłączeniu opcji nic nie zostaje. Ta opcja nie była sprawdzona na sprzęcie AMD.", "The processor has several core blocks, each with its own L3 cache. A game thread moved between blocks loses its cached data. The running game's processes get only the first block (on X3D models the one with 3D V-Cache); the second stays for the rest of the system. In games that use more cores than one block has this can hurt, so check on the FPS page before and after. The AMD chipset driver does a similar thing by parking the second block - you do not need both. Uses Windows CPU Sets; nothing stays after the game closes or the option is turned off. This option has not been tested on AMD hardware.",
+                    "Procesor ma kilka bloków rdzeni, każdy z własną pamięcią podręczną L3. Wątek gry przenoszony między blokami traci dane z pamięci podręcznej. Procesy uruchomionej gry dostają tylko blok z największą L3 (w modelach X3D to blok z 3D V-Cache, przy równych - pierwszy); drugi zostaje dla reszty systemu. W grach używających więcej rdzeni niż ma jeden blok może to zaszkodzić, więc sprawdź na stronie FPS przed i po. Sterownik chipsetu AMD robi podobną rzecz parkowaniem drugiego bloku - nie potrzebujesz obu naraz. Używa zestawów procesorów Windows (CPU Sets); po zamknięciu gry albo wyłączeniu opcji nic nie zostaje. Ta opcja nie była sprawdzona na sprzęcie AMD.", "The processor has several core blocks, each with its own L3 cache. A game thread moved between blocks loses its cached data. The running game's processes get only the block with the largest L3 (on X3D models the one with 3D V-Cache, the first one if they are equal); the second stays for the rest of the system. In games that use more cores than one block has this can hurt, so check on the FPS page before and after. The AMD chipset driver does a similar thing by parking the second block - you do not need both. Uses Windows CPU Sets; nothing stays after the game closes or the option is turned off. This option has not been tested on AMD hardware.",
                 ),
                 _ => tr(
                     "Procesy uruchomionej gry dostają do dyspozycji tylko rdzenie wydajne (P); rdzenie E zostają dla reszty systemu. Pomaga w grach, których wątki Windows przenosi na rdzenie E - w innych nic nie zmienia albo szkodzi, więc sprawdź na stronie FPS przed i po. Zmierzone na i7-13850HX w teście Tune Mark (Unreal Engine 5, tryb ograniczony przez procesor): po przypisaniu do rdzeni P średni FPS spadł o 4-5 %, 1 % low o 4-8 %, a wahania czasu klatki wzrosły prawie dwukrotnie - silnik używał rdzeni E do pracy pomocniczej. Używa zestawów procesorów Windows (CPU Sets); po zamknięciu gry albo wyłączeniu opcji nic nie zostaje. Gra chroniona przez anticheat może odrzucić zmianę - wtedy program to pokaże.", "The running game's processes get only the performance (P) cores; the E cores stay for the rest of the system. Helps in games whose threads Windows moves to E cores - in others it changes nothing or hurts, so check on the FPS page before and after. Measured on an i7-13850HX in the Tune Mark benchmark (Unreal Engine 5, CPU-bound mode): after assigning it to the P cores average FPS fell by 4-5 %, 1 % low by 4-8 % and frame-time jitter almost doubled - the engine was using the E cores for helper work. Uses Windows CPU Sets; nothing stays after the game closes or the option is turned off. A game protected by anti-cheat may reject the change - the program shows it then.",

@@ -343,6 +343,22 @@ mod sys {
         buf
     }
 
+    /// Pamięci podręczne procesora (RelationCache).
+    pub fn caches_raw() -> Vec<u8> {
+        use windows::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationCache};
+        let mut len = 0u32;
+        // SAFETY: najpierw zapytanie o rozmiar, potem bufor tej wielkości.
+        unsafe {
+            let _ = GetLogicalProcessorInformationEx(RelationCache, None, &mut len);
+            let mut buf = vec![0u8; len as usize];
+            if GetLogicalProcessorInformationEx(RelationCache, Some(buf.as_mut_ptr().cast()), &mut len).is_err() {
+                return Vec::new();
+            }
+            buf.truncate(len as usize);
+            buf
+        }
+    }
+
     pub fn scan() -> Vec<Device> {
         let mut out: Vec<Device> = Vec::new();
         for (id, _) in class_devices(CLASS_DISPLAY) {
@@ -470,6 +486,9 @@ mod sys {
         Vec::new()
     }
     pub fn cpu_sets_raw() -> Vec<u8> {
+        Vec::new()
+    }
+    pub fn caches_raw() -> Vec<u8> {
         Vec::new()
     }
     pub fn pin(_: &str, _: u16) -> Result<Backup, (Option<Backup>, String)> {
@@ -661,7 +680,7 @@ pub enum GameCores {
     /// Procesor hybrydowy: rdzenie wydajne (P).
     Performance,
     /// Procesor z kilkoma blokami rdzeni o osobnej pamięci L3 (np. Ryzen
-    /// z dwoma CCD): pierwszy blok - w modelach X3D ten z 3D V-Cache.
+    /// z dwoma CCD): blok z największą L3 - w modelach X3D ten z 3D V-Cache.
     CacheBlock,
 }
 
@@ -669,18 +688,19 @@ pub enum GameCores {
 /// SYSTEM_CPU_SET_INFORMATION (identyfikator: u32 pod 8, indeks wspólnej
 /// pamięci ostatniego poziomu: u8 pod 16, klasa wydajności: u8 pod 18).
 /// Rdzenie różnej klasy: te najwydajniejsze. Jednakowe rdzenie w kilku
-/// blokach o osobnej pamięci L3: blok o najniższym indeksie. `None`, gdy nie
-/// ma czego wybierać.
-pub fn parse_game_cores(mut data: &[u8]) -> Option<(Vec<u32>, GameCores)> {
-    // (identyfikator, blok pamięci L3, klasa)
-    let mut sets: Vec<(u32, u8, u8)> = Vec::new();
+/// blokach o osobnej pamięci L3: blok z największą L3 (`l3` podaje jej
+/// wielkość dla numeru procesora logicznego), przy równych - pierwszy. `None`,
+/// gdy nie ma czego wybierać.
+pub fn parse_game_cores(mut data: &[u8], l3: &dyn Fn(u8) -> u32) -> Option<(Vec<u32>, GameCores)> {
+    // (identyfikator, blok pamięci L3, klasa, procesor logiczny)
+    let mut sets: Vec<(u32, u8, u8, u8)> = Vec::new();
     while data.len() >= 20 {
         let size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
         if size < 20 || size > data.len() {
             break;
         }
         if u32::from_le_bytes([data[4], data[5], data[6], data[7]]) == 0 {
-            sets.push((u32::from_le_bytes([data[8], data[9], data[10], data[11]]), data[16], data[18]));
+            sets.push((u32::from_le_bytes([data[8], data[9], data[10], data[11]]), data[16], data[18], data[14]));
         }
         data = &data[size..];
     }
@@ -690,25 +710,69 @@ pub fn parse_game_cores(mut data: &[u8]) -> Option<(Vec<u32>, GameCores)> {
     }
     let first = sets.iter().map(|s| s.1).min()?;
     if sets.iter().any(|s| s.1 != first) {
-        return Some((sets.into_iter().filter(|s| s.1 == first).map(|s| s.0).collect(), GameCores::CacheBlock));
+        let best = sets.iter().max_by_key(|s| (l3(s.3), std::cmp::Reverse(s.1)))?.1;
+        return Some((sets.into_iter().filter(|s| s.1 == best).map(|s| s.0).collect(), GameCores::CacheBlock));
     }
     None
+}
+
+/// Wielkość pamięci L3 (bajty) procesora logicznego `lp` z listy struktur
+/// SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX o pamięciach podręcznych: poziom
+/// u8 pod 8, wielkość u32 pod 12, maska procesorów u64 pod 40, grupa u16 pod 48.
+pub fn l3_size(mut data: &[u8], lp: u8) -> u32 {
+    while data.len() >= 50 {
+        let size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        if size < 50 || size > data.len() {
+            break;
+        }
+        let mask = u64::from_le_bytes([data[40], data[41], data[42], data[43], data[44], data[45], data[46], data[47]]);
+        if data[8] == 3 && data[48] == 0 && data[49] == 0 && lp < 64 && mask >> lp & 1 == 1 {
+            return u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+        }
+        data = &data[size..];
+    }
+    0
+}
+
+/// Identyfikator i numer procesora logicznego każdego zestawu procesorów.
+pub fn cpu_set_ids() -> Vec<(u32, u16)> {
+    let raw = sys::cpu_sets_raw();
+    let mut data = raw.as_slice();
+    let mut out = Vec::new();
+    while data.len() >= 20 {
+        let size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        if size < 20 || size > data.len() {
+            break;
+        }
+        if u32::from_le_bytes([data[4], data[5], data[6], data[7]]) == 0 && data[12] == 0 {
+            out.push((u32::from_le_bytes([data[8], data[9], data[10], data[11]]), data[14] as u16));
+        }
+        data = &data[size..];
+    }
+    out
 }
 
 /// Identyfikatory zestawów procesorów rdzeni P; pusta lista, gdy wszystkie
 /// rdzenie są jednakowe.
 pub fn parse_p_core_ids(data: &[u8]) -> Vec<u32> {
-    match parse_game_cores(data) {
+    match parse_game_cores(data, &|_| 0) {
         Some((ids, GameCores::Performance)) => ids,
         _ => Vec::new(),
     }
 }
 
 /// Zestawy procesorów dla gry na tym komputerze (odczyt raz): rdzenie P albo
-/// pierwszy blok rdzeni; `None`, gdy procesor ma jednakowe rdzenie w jednym bloku.
+/// blok rdzeni z największą L3; `None`, gdy procesor ma jednakowe rdzenie w jednym bloku.
 pub fn game_cores() -> Option<(&'static [u32], GameCores)> {
     static SETS: std::sync::OnceLock<Option<(Vec<u32>, GameCores)>> = std::sync::OnceLock::new();
-    SETS.get_or_init(|| parse_game_cores(&sys::cpu_sets_raw())).as_ref().map(|(ids, kind)| (ids.as_slice(), *kind))
+    SETS.get_or_init(|| parse_game_cores(&sys::cpu_sets_raw(), &|lp| l3_size(&sys::caches_raw(), lp))).as_ref().map(|(ids, kind)| (ids.as_slice(), *kind))
+}
+
+/// Numery procesorów logicznych rdzeni dla gry (odczyt raz).
+pub fn game_cpus() -> Option<&'static [u16]> {
+    static CPUS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let game = game_cores()?.0;
+    Some(CPUS.get_or_init(|| cpu_set_ids().into_iter().filter(|(id, _)| game.contains(id)).map(|(_, lp)| lp).collect()))
 }
 
 #[cfg(test)]
@@ -730,14 +794,14 @@ mod cpu_set_tests {
         data.extend(entry(257, 0, 1));
         data.extend(entry(258, 0, 0));
         assert_eq!(parse_p_core_ids(&data), vec![256, 257]);
-        assert_eq!(parse_game_cores(&data), Some((vec![256, 257], GameCores::Performance)));
+        assert_eq!(parse_game_cores(&data, &|_| 0), Some((vec![256, 257], GameCores::Performance)));
         // Jednakowe rdzenie: nie ma czego wybierać.
         let mut same = entry(256, 0, 0);
         same.extend(entry(257, 0, 0));
         assert!(parse_p_core_ids(&same).is_empty());
-        assert_eq!(parse_game_cores(&same), None);
+        assert_eq!(parse_game_cores(&same, &|_| 0), None);
         assert!(parse_p_core_ids(&[]).is_empty());
-        assert_eq!(parse_game_cores(&[]), None);
+        assert_eq!(parse_game_cores(&[], &|_| 0), None);
     }
 
     #[test]
@@ -747,18 +811,35 @@ mod cpu_set_tests {
         data.extend(entry(257, 0, 0));
         data.extend(entry(272, 16, 0));
         data.extend(entry(273, 16, 0));
-        assert_eq!(parse_game_cores(&data), Some((vec![256, 257], GameCores::CacheBlock)));
+        assert_eq!(parse_game_cores(&data, &|_| 0), Some((vec![256, 257], GameCores::CacheBlock)));
+        // Większa L3 (3D V-Cache) w drugim bloku: wybrany jest drugi. Wielkość
+        // podaje procesor logiczny, nie kolejność bloków.
+        let mut x3d = data.clone();
+        for (i, lp) in [(0usize, 0u8), (1, 1), (2, 16), (3, 17)] {
+            x3d[i * 32 + 14] = lp;
+        }
+        assert_eq!(parse_game_cores(&x3d, &|lp| if lp >= 16 { 96 << 20 } else { 32 << 20 }), Some((vec![272, 273], GameCores::CacheBlock)));
+        let cache = |level: u8, size: u32, mask: u64| {
+            let mut c = vec![0u8; 56];
+            c[4] = 56;
+            c[8] = level;
+            c[12..16].copy_from_slice(&size.to_le_bytes());
+            c[40..48].copy_from_slice(&mask.to_le_bytes());
+            c
+        };
+        let caches = [cache(2, 1 << 20, 3), cache(3, 32 << 20, 0xFFFF), cache(3, 96 << 20, 0xFFFF_0000)].concat();
+        assert_eq!((l3_size(&caches, 1), l3_size(&caches, 17), l3_size(&caches, 40), l3_size(&[], 0)), (32 << 20, 96 << 20, 0, 0));
         // To nie są rdzenie P.
         assert!(parse_p_core_ids(&data).is_empty());
         // Hybryda ma pierwszeństwo przed blokami pamięci.
         data.extend(entry(280, 16, 1));
-        assert_eq!(parse_game_cores(&data), Some((vec![280], GameCores::Performance)));
+        assert_eq!(parse_game_cores(&data, &|_| 0), Some((vec![280], GameCores::Performance)));
     }
 
     #[cfg(windows)]
     #[test]
     #[ignore]
     fn game_cores_live() {
-        eprintln!("game cores: {:?}", game_cores());
+        eprintln!("game cores: {:?}; L3 {} MB", game_cores(), l3_size(&sys::caches_raw(), 0) >> 20);
     }
 }
