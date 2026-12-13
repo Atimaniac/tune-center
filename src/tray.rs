@@ -55,6 +55,8 @@ mod imp {
     #[link(name = "user32")]
     extern "system" {
         fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
     }
 
     const SW_SHOW: i32 = 5;
@@ -156,6 +158,21 @@ mod imp {
     /// patrzy na odczyty). `false`, gdy okna jeszcze nie ma.
     pub fn window_hidden() -> bool {
         main_window().is_some_and(|h| unsafe { IsIconic(h) != 0 || IsWindowVisible(h) == 0 })
+    }
+
+    /// Okno programu jest w całości zasłonięte oknem gry na pierwszym planie.
+    /// Windows nie zgłasza tego programowi, więc rysowałby dalej pod grą.
+    pub fn covered_by_game() -> bool {
+        if !crate::bridge::GAME.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(own) = main_window() else { return false };
+        let (mut a, mut b) = ([0i32; 4], [0i32; 4]);
+        // SAFETY: uchwyty tylko do odczytu, prostokąty to zmienne lokalne.
+        unsafe {
+            let front = GetForegroundWindow();
+            front != 0 && front != own && GetWindowRect(own, &mut a) != 0 && GetWindowRect(front, &mut b) != 0 && super::inside(a, b)
+        }
     }
 
     fn main_window() -> Option<isize> {
@@ -563,6 +580,16 @@ pub use imp::Tray;
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn covered_rectangles() {
+        let game = [0, 0, 2560, 1440];
+        assert!(super::inside([100, 100, 1380, 969], game));
+        assert!(super::inside(game, game));
+        // Okno na drugim ekranie albo wystające spod gry jest widoczne.
+        assert!(!super::inside([2600, 100, 3880, 969], game));
+        assert!(!super::inside([2000, 100, 3280, 969], game));
+    }
+
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_MODIFY, NOTIFYICONDATAW};
 
@@ -603,9 +630,20 @@ mod tests {
 }#[cfg(windows)]
 pub use imp::{activate_other_instance, tray_host_present};
 #[cfg(windows)]
-pub use imp::window_hidden;
+pub use imp::{covered_by_game, window_hidden};
+
+/// Prostokąt `a` leży w całości w `b` (lewo, góra, prawo, dół).
+#[cfg(windows)]
+fn inside(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3]
+}
 
 #[cfg(not(windows))]
 pub fn window_hidden() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn covered_by_game() -> bool {
     false
 }

@@ -134,7 +134,16 @@ fn work(shared: &Mutex<Shared>) {
     let mut first = true;
     loop {
         if !first {
-            std::thread::sleep(Duration::from_secs(3));
+            // Każdy obieg uruchamia adb.exe dwa razy: przy działającym połączeniu
+            // w trakcie gry wystarczy co pół minuty.
+            let connected = shared.lock().is_ok_and(|s| matches!(s.state, State::Connected(_)));
+            let rounds = if connected && crate::bridge::GAME.load(std::sync::atomic::Ordering::Relaxed) { 10 } else { 1 };
+            for _ in 0..rounds {
+                std::thread::sleep(Duration::from_secs(3));
+                if shared.lock().map(|s| s.want).unwrap_or(None) != applied {
+                    break;
+                }
+            }
         }
         first = false;
         let want = shared.lock().map(|s| s.want).unwrap_or(None);

@@ -517,30 +517,62 @@ fn backup_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_backup() -> Backup {
-    backup_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    backup_path().map(|p| read_backup(&p)).unwrap_or_default()
 }
 
-fn save_backup(b: &Backup) {
-    if let (Some(p), Ok(s)) = (backup_path(), serde_json::to_string_pretty(b)) {
-        let _ = std::fs::write(p, s);
+fn read_backup(path: &std::path::Path) -> Backup {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Kopię zmieniają wątek planów zasilania i interfejs: odczyt, zmiana i zapis
+/// muszą iść razem, inaczej jeden wątek skasowałby wpis drugiego.
+static BACKUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Zmienia kopię; `change` zwraca `false`, gdy nie ma czego zapisywać.
+fn change_backup(change: impl FnOnce(&mut Backup) -> bool) {
+    if let Some(p) = backup_path() {
+        change_backup_at(&p, change);
     }
+}
+
+fn change_backup_at(path: &std::path::Path, change: impl FnOnce(&mut Backup) -> bool) {
+    let _lock = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Plik, którego nie da się przeczytać, zostaje obok - to jedyny zapis
+    // oryginalnych ustawień Windows.
+    if std::fs::read_to_string(path).is_ok_and(|s| serde_json::from_str::<Backup>(&s).is_err()) {
+        let _ = std::fs::copy(path, path.with_extension("json.bad"));
+    }
+    let mut b = read_backup(path);
+    if !change(&mut b) {
+        return;
+    }
+    // Najpierw plik obok, potem podmiana: przerwany zapis nie niszczy kopii.
+    if let Ok(s) = serde_json::to_string_pretty(&b) {
+        let new = path.with_extension("json.new");
+        if std::fs::write(&new, &s).is_err() || std::fs::rename(&new, path).is_err() {
+            let _ = std::fs::write(path, s);
+            let _ = std::fs::remove_file(&new);
+        }
+    }
+}
+
+/// Wpisy, które nie są pozycjami strony System: znaczniki działających planów
+/// i wentylatora karty oraz identyfikator utworzonego planu zasilania.
+fn internal(key: &str) -> bool {
+    key == "ultimate_created" || key.ends_with("_active")
 }
 
 /// Zapamiętuje oryginał tylko przy pierwszej zmianie pozycji.
 pub(crate) fn remember(key: &str, value: serde_json::Value) {
-    let mut b = load_backup();
-    b.values.entry(key.to_owned()).or_insert(value);
-    save_backup(&b);
+    change_backup(|b| {
+        let new = !b.values.contains_key(key);
+        b.values.entry(key.to_owned()).or_insert(value);
+        new
+    });
 }
 
 pub(crate) fn forget(key: &str) {
-    let mut b = load_backup();
-    if b.values.remove(key).is_some() {
-        save_backup(&b);
-    }
+    change_backup(|b| b.values.remove(key).is_some());
 }
 
 pub(crate) fn original(key: &str) -> Option<serde_json::Value> {
@@ -2935,10 +2967,10 @@ pub(crate) fn set(key: &str, on: bool) -> Result<(), String> {
                     Some(g) if power::set_active(&g).is_ok() => g,
                     _ => {
                         let g = power::duplicate(&power::Guid::parse(ULTIMATE))?;
-                        let mut b = load_backup();
-                        b.values
-                            .insert("ultimate_created".into(), serde_json::json!(g.text()));
-                        save_backup(&b);
+                        change_backup(|b| {
+                            b.values.insert("ultimate_created".into(), serde_json::json!(g.text()));
+                            true
+                        });
                         g
                     }
                 };
@@ -3081,7 +3113,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, cpu_x3d: bool, repain
                 let keys: Vec<String> = load_backup()
                     .values
                     .keys()
-                    .filter(|k| *k != "ultimate_created")
+                    .filter(|k| !internal(k))
                     .cloned()
                     .collect();
                 let mut errors = Vec::new();
@@ -3114,12 +3146,42 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, cpu_x3d: bool, repain
         let items = read_all(cpu_x3d);
         #[cfg(not(windows))]
         let items = Vec::new();
-        let has_backup = load_backup().values.keys().any(|k| k != "ultimate_created");
+        let has_backup = load_backup().values.keys().any(|k| !internal(k));
         update(&|s| {
             s.items = items.clone();
             s.loading = false;
             s.has_backup = has_backup;
         });
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_changes_and_broken_file() {
+        let dir = std::env::temp_dir().join(format!("tc-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tune-backup.json");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let path = &path;
+                s.spawn(move || {
+                    for i in 0..25 {
+                        change_backup_at(path, |b| b.values.insert(format!("k{t}_{i}"), i.into()).is_none());
+                    }
+                });
+            }
+        });
+        assert_eq!(read_backup(&path).values.len(), 100);
+        // Uszkodzony plik zostaje obok, nie jest po cichu nadpisany.
+        std::fs::write(&path, "{\"values\": {\"a\"").unwrap();
+        change_backup_at(&path, |b| b.values.insert("n".into(), 1.into()).is_none());
+        assert_eq!(std::fs::read_to_string(path.with_extension("json.bad")).unwrap(), "{\"values\": {\"a\"");
+        assert_eq!(read_backup(&path).values.len(), 1);
+        assert!(internal("gpu_plan_active") && internal("ultimate_created") && !internal("nic_power"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

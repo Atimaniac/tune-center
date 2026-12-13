@@ -1336,6 +1336,11 @@ impl eframe::App for App {
             };
             self.companion.publish(&input);
         }
+        // Podłączony ekran dostaje odczyty dwa razy na sekundę także wtedy, gdy
+        // okno jest schowane (wtedy budzi to tylko tę funkcję, bez rysowania).
+        if self.companion.active() && tray::window_hidden() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         // Bez procesu czujników licznik energii prowadzi sam interfejs,
         // z samego odczytu karty graficznej.
         if self.bridge.is_err() && now.duration_since(self.meter_tick) >= Duration::from_secs(1) {
@@ -2107,7 +2112,7 @@ impl eframe::App for App {
         // po każdym nowym odczycie (co sekundę) i ruch myszy - własny zegar co
         // sekundę dokładał drugą klatkę. Zostaje tylko zabezpieczenie co 3 s,
         // gdyby odczyty stanęły.
-        if self.tab == Tab::Fans && self.fans.config.fan_animation {
+        if self.tab == Tab::Fans && self.fans.config.fan_animation && !tray::covered_by_game() {
             ctx.request_repaint_after(ANIMATION_FRAME);
         } else if self.bridge.is_ok() {
             ctx.request_repaint_after(Duration::from_secs(3));

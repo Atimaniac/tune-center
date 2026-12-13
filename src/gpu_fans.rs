@@ -25,6 +25,9 @@ use crate::gpu::backend::Vendor;
 /// niezależnie od ustawień.
 pub const OVERHEAT_C: f32 = 88.0;
 
+/// Znacznik w kopii ustawień: program wymusza obroty wentylatora karty.
+const FORCED_MARK: &str = "gpu_fan_active";
+
 /// Najnowsze temperatury z procesu czujników, dla krzywych opartych np. na
 /// temperaturze procesora.
 pub type TempBoard = Arc<Mutex<Vec<Temp>>>;
@@ -174,6 +177,15 @@ fn run(
         return;
     }
 
+    // Poprzednie uruchomienie skończyło się awarią z wymuszonymi obrotami:
+    // karta mogłaby trzymać je dalej, także pod pełnym obciążeniem.
+    if crate::tune::original(FORCED_MARK).is_some() {
+        let results: Vec<bool> = cards.iter().map(|c| backend.set_fan(c.index, None).is_ok()).collect();
+        if results.iter().all(|ok| *ok) {
+            crate::tune::forget(FORCED_MARK);
+        }
+    }
+
     // Ostatnio wysłane wysterowanie: Some(p) = wymuszone, brak wpisu = automat.
     let mut applied: HashMap<usize, u32> = HashMap::new();
 
@@ -216,6 +228,9 @@ fn run(
             if wanted == current {
                 continue;
             }
+            if wanted.is_some() && applied.is_empty() {
+                crate::tune::remember(FORCED_MARK, true.into());
+            }
             match backend.set_fan(card.index, wanted) {
                 Ok(()) => match wanted {
                     Some(p) => {
@@ -223,6 +238,9 @@ fn run(
                     }
                     None => {
                         applied.remove(&card.index);
+                        if applied.is_empty() {
+                            crate::tune::forget(FORCED_MARK);
+                        }
                     }
                 },
                 Err(e) => error = Some(e),
@@ -236,7 +254,9 @@ fn run(
         }
         wake();
 
-        for _ in 0..10 {
+        // Bez wymuszonych obrotów rzadziej, jak pozostałe czujniki.
+        let slow = applied.is_empty() && bridge::slow_now();
+        for _ in 0..bridge::interval(slow).as_secs() * 10 {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -245,8 +265,12 @@ fn run(
     }
 
     // Koniec pracy: każda karta, którą sterowaliśmy, wraca do automatu.
+    let mut back = true;
     for index in applied.keys() {
-        let _ = backend.set_fan(*index, None);
+        back &= backend.set_fan(*index, None).is_ok();
+    }
+    if back && !applied.is_empty() {
+        crate::tune::forget(FORCED_MARK);
     }
 }
 

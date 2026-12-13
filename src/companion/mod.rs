@@ -217,6 +217,8 @@ pub struct Companion {
     published: Option<Instant>,
     seen: HashSet<String>,
     firewall: FirewallSlot,
+    /// Reguła zapory czeka na udany start serwera.
+    rule_wanted: bool,
     elevated: bool,
     /// Tryb `--demo`: nic nie jest uruchamiane.
     disabled: bool,
@@ -233,6 +235,7 @@ impl Companion {
             published: None,
             seen: HashSet::new(),
             firewall: Default::default(),
+            rule_wanted: false,
             elevated,
             disabled: demo,
         }
@@ -273,7 +276,11 @@ impl Companion {
         // Zapora: reguła dodawana sama przy włączeniu sieci lokalnej lub
         // zmianie portu, gdy program ma uprawnienia administratora.
         let lan_before = self.applied.as_ref().map(|a| (a.enabled && a.lan, a.port));
-        if s.enabled && s.lan && self.elevated && self.server.is_some() && lan_before != Some((true, s.port)) && lan_before.is_some() {
+        if lan_before.is_some() && lan_before != Some((s.enabled && s.lan, s.port)) {
+            self.rule_wanted = s.enabled && s.lan;
+        }
+        if self.rule_wanted && self.elevated && self.server.is_some() {
+            self.rule_wanted = false;
             self.add_firewall_rule(s.port);
         }
         self.applied = Some(s.clone());

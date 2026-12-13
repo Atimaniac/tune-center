@@ -136,6 +136,12 @@ pub struct Settings {
 /// Znacznik w kopii ustawień: plan karty na czas gry jest włączony.
 const GPU_MARK: &str = "gpu_plan_active";
 
+/// Znacznik w kopii ustawień: plan zasilania na czas gry jest włączony.
+const CPU_MARK: &str = "cpu_plan_active";
+
+/// Przerwa po nieudanym powrocie na plan po grze, zanim spróbujemy ponownie.
+const RETRY: Duration = Duration::from_secs(30);
+
 fn gpu_idle(maker: crate::gpu_plan::Maker, s: &Settings) -> u32 {
     crate::gpu_plan::idle_plan(maker, s.gpu_idle, None, crate::gpu_plan::game_plan(maker, s.gpu_game))
 }
@@ -177,6 +183,7 @@ struct Shared {
 
 pub struct PowerPlan {
     shared: Arc<Mutex<Shared>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     /// Lista planów do interfejsu, odświeżana co kilka sekund.
     plans: Vec<Plan>,
     active: Option<String>,
@@ -193,24 +200,33 @@ pub struct PowerPlan {
 
 /// Nazwa gry, której proces działa: foldery gier (małymi literami) i nazwy.
 fn running_game(games: &[(String, String)]) -> Option<(String, Vec<u32>)> {
-    let procs = crate::game_watch::process_list();
-    let (dir, name) = games.iter().find(|(dir, _)| procs.iter().any(|(_, p)| crate::game_watch::matches(dir, p)))?;
-    // Wszystkie procesy z folderu tej gry (launcher, właściwa gra).
-    let pids = procs.iter().filter(|(_, p)| crate::game_watch::matches(dir, p)).map(|(pid, _)| *pid).collect();
-    Some((name.clone(), pids))
+    running_in(games, &crate::game_watch::process_list())
+}
+
+/// Nazwa pierwszej działającej gry i procesy ze wszystkich folderów gier: gdy
+/// działają dwie, żadna nie może zostać potraktowana jak program w tle.
+fn running_in(games: &[(String, String)], procs: &[(u32, String)]) -> Option<(String, Vec<u32>)> {
+    let of = |path: &str| games.iter().position(|(dir, _)| crate::game_watch::matches(dir, path));
+    let found: Vec<(u32, usize)> = procs.iter().filter_map(|(pid, p)| Some((*pid, of(p)?))).collect();
+    let first = found.iter().map(|f| f.1).min()?;
+    Some((games[first].1.clone(), found.into_iter().map(|f| f.0).collect()))
 }
 
 /// Przerwa między obiegami: 2 s, a przy włączonym planie karty co 0,2 s szuka
 /// nowego procesu z folderu gry i kończy przerwę od razu (`true`) - sterownik
 /// czyta plan karty, gdy gra uruchamia grafikę.
-fn pause(games: &[(String, String)], seen: &mut std::collections::HashSet<u32>, fast: bool) -> bool {
+/// Zamykanie programu budzi wątek wcześniej (`unpark`).
+fn pause(games: &[(String, String)], seen: &mut std::collections::HashSet<u32>, fast: bool, quit: &dyn Fn() -> bool) -> bool {
     if !fast {
         seen.clear();
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::park_timeout(Duration::from_secs(2));
         return false;
     }
     for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::park_timeout(Duration::from_millis(200));
+        if quit() {
+            return false;
+        }
         let now: std::collections::HashSet<u32> = crate::game_watch::pids().into_iter().collect();
         // Pierwszy obieg tylko zapamiętuje procesy: działającą już grę znajdzie
         // zwykłe sprawdzenie.
@@ -556,9 +572,9 @@ mod cores {
 impl PowerPlan {
     /// `dry` - tryb demonstracyjny: plan i rdzeń nie są ruszane także po zmianie ustawień.
     pub fn start(settings: Settings, dry: bool, repaint: impl Fn() + Send + 'static) -> Self {
-        let shared = Arc::new(Mutex::new(Shared { settings, gpu_switched: !dry && crate::tune::original(GPU_MARK).is_some(), ..Default::default() }));
+        let shared = Arc::new(Mutex::new(Shared { settings, gpu_switched: !dry && crate::tune::original(GPU_MARK).is_some(), switched: !dry && crate::tune::original(CPU_MARK).is_some(), ..Default::default() }));
         let s = shared.clone();
-        crate::spawn("power-plan", move || {
+        let worker = crate::spawn("power-plan", move || {
             let mut games: Vec<(String, String)> = Vec::new();
             let mut listed: Option<Instant> = None;
             // Podtrzymywanie rdzenia karty: działający wątek i czy w tej sesji
@@ -585,6 +601,9 @@ impl PowerPlan {
                 crate::gpu::eco::recover();
             }
             let mut started = false;
+            // Nieudane powroty na plan po grze (karta, procesor).
+            let mut gpu_retry: Option<Instant> = None;
+            let mut cpu_retry: Option<Instant> = None;
             let mut seen = std::collections::HashSet::new();
             loop {
                 let (settings, quit) = match s.lock() {
@@ -593,11 +612,20 @@ impl PowerPlan {
                 };
                 if quit {
                     crate::bridge::SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
+                    // Gra działająca dalej bez programu ma znów wszystkie rdzenie.
+                    #[cfg(windows)]
+                    for (pid, ok) in pinned.drain() {
+                        if ok {
+                            cores::set(pid, &[]);
+                        }
+                    }
                     break;
                 }
                 let found = if settings.gpu_plan || settings.enabled || settings.keep_awake || settings.p_cores || settings.slow_sensors || settings.no_eco || settings.e_prefetch || settings.gpu_bg_idle {
-                    // Lista gier odświeżana co 5 minut (nowo zainstalowane gry).
-                    if listed.is_none_or(|t| !started && t.elapsed() >= Duration::from_secs(300)) {
+                    // Lista gier odświeżana co 5 minut (nowo zainstalowane gry), tylko
+                    // poza grą - przeszukuje foldery na wszystkich dyskach.
+                    let playing = s.lock().is_ok_and(|g| g.running.is_some());
+                    if listed.is_none_or(|t| !started && !playing && t.elapsed() >= Duration::from_secs(300)) {
                         listed = Some(Instant::now());
                         games = crate::shaders::games::find_all()
                             .into_iter()
@@ -644,6 +672,7 @@ impl PowerPlan {
                     let chosen = now.is_none() && s.lock().map(|mut g| std::mem::take(&mut g.apply_idle.1)).unwrap_or(false);
                     let step = match decide(settings.gpu_plan, now.is_some(), gpu_switched, gpu_tried, true) {
                         Step::Nothing if chosen && settings.gpu_plan => Step::Idle,
+                        Step::Idle if gpu_retry.is_some_and(|t| t.elapsed() < RETRY) => Step::Nothing,
                         step => step,
                     };
                     let result = match (step, control) {
@@ -659,7 +688,12 @@ impl PowerPlan {
                         (Step::Idle, Ok(c)) => settings.gpu_restore.then(|| c.set(gpu_idle(c.maker(), &settings))),
                     };
                     let failed = result.as_ref().is_some_and(|r| r.is_err());
-                    if step == Step::Idle || (step == Step::Game && failed) {
+                    // Nieudany powrót zostawia znacznik i jest ponawiany.
+                    let back = step == Step::Idle && failed;
+                    if step != Step::Nothing {
+                        gpu_retry = back.then(Instant::now);
+                    }
+                    if step != Step::Nothing && (step == Step::Idle) != failed {
                         crate::tune::forget(GPU_MARK);
                     }
                     let active = match control {
@@ -670,7 +704,7 @@ impl PowerPlan {
                     if let Ok(mut g) = s.lock() {
                         match step {
                             Step::Game => g.gpu_switched = !failed,
-                            Step::Idle => g.gpu_switched = false,
+                            Step::Idle => g.gpu_switched = back,
                             Step::Nothing => {}
                         }
                         if let Some(r) = result {
@@ -783,17 +817,28 @@ impl PowerPlan {
                 let chosen = now.is_none() && s.lock().map(|mut g| std::mem::take(&mut g.apply_idle.0)).unwrap_or(false);
                 let step = match decide(settings.enabled, now.is_some(), switched, plan_tried, !settings.game.is_empty()) {
                     Step::Nothing if chosen && settings.enabled => Step::Idle,
+                    Step::Idle if cpu_retry.is_some_and(|t| t.elapsed() < RETRY) => Step::Nothing,
                     step => step,
                 };
                 let result = match step {
                     Step::Game => {
                         plan_tried = true;
+                        // Jak przy karcie: po awarii plan wróci przy starcie.
+                        crate::tune::remember(CPU_MARK, true.into());
                         Some(sys::set_active(&settings.game))
                     }
                     // Bez wybranego planu "po grze" zostaje bieżący.
                     Step::Idle if !settings.idle.is_empty() => Some(sys::set_active(&settings.idle)),
                     _ => None,
                 };
+                let plan_failed = result.as_ref().is_some_and(|r| r.is_err());
+                let plan_back = step == Step::Idle && plan_failed;
+                if step != Step::Nothing {
+                    cpu_retry = plan_back.then(Instant::now);
+                    if (step == Step::Idle) != plan_failed {
+                        crate::tune::forget(CPU_MARK);
+                    }
+                }
                 // Rdzeń karty: nie zasypia, dopóki działa gra.
                 let mut awake_error = None;
                 #[cfg(windows)]
@@ -834,7 +879,7 @@ impl PowerPlan {
                     }
                     match step {
                         Step::Game => g.switched = result.as_ref().is_some_and(|r| r.is_ok()),
-                        Step::Idle => g.switched = false,
+                        Step::Idle => g.switched = plan_back,
                         Step::Nothing => {}
                     }
                     if awake_error.is_some() || awake_cpu.is_some() || now.is_none() {
@@ -848,10 +893,10 @@ impl PowerPlan {
                     }
                 }
                 let idle = s.lock().map(|g| g.running.is_none()).unwrap_or(false);
-                started = pause(&games, &mut seen, settings.gpu_plan && idle);
+                started = pause(&games, &mut seen, settings.gpu_plan && idle, &|| s.lock().map(|g| g.quit).unwrap_or(true));
             }
         });
-        Self { shared, plans: Vec::new(), active: None, read: None, dry, gracemont: None, install_message: None, art: None, content: 0.0 }
+        Self { shared, worker: Some(worker), plans: Vec::new(), active: None, read: None, dry, gracemont: None, install_message: None, art: None, content: 0.0 }
     }
 
     /// Działająca gra, podtrzymywany rdzeń i błąd jego wykrycia.
@@ -909,9 +954,20 @@ impl PowerPlan {
 
 impl Drop for PowerPlan {
     fn drop(&mut self) {
-        // Program zamykany w trakcie gry: wracamy na plan "po grze".
+        // Najpierw kończy wątek planów - inaczej mógłby włączyć coś z powrotem
+        // już po przywróceniu. Zwykle trwa to milisekundy.
         if let Ok(mut s) = self.shared.lock() {
             s.quit = true;
+        }
+        if let Some(worker) = self.worker.take() {
+            let start = Instant::now();
+            while !worker.is_finished() && start.elapsed() < Duration::from_secs(4) {
+                worker.thread().unpark();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Program zamykany w trakcie gry: wracamy na plan "po grze".
+        if let Ok(mut s) = self.shared.lock() {
             // Prefetchery rdzeni E wracają do wartości sprzed gry.
             s.prefetch = None;
             #[cfg(windows)]
@@ -919,13 +975,11 @@ impl Drop for PowerPlan {
                 s.gpu_bg = None;
             }
             crate::gpu::eco::release();
-            if s.switched && !s.settings.idle.is_empty() {
-                let _ = sys::set_active(&s.settings.idle);
+            // Nieudany powrót zostawia znacznik: dokończy go następny start.
+            if s.switched && (s.settings.idle.is_empty() || sys::set_active(&s.settings.idle).is_ok()) {
+                crate::tune::forget(CPU_MARK);
             }
-            if s.gpu_switched && s.settings.gpu_restore {
-                if let Ok(c) = crate::gpu_plan::Control::open() {
-                    let _ = c.set(gpu_idle(c.maker(), &s.settings));
-                }
+            if s.gpu_switched && (!s.settings.gpu_restore || crate::gpu_plan::Control::open().is_ok_and(|c| c.set(gpu_idle(c.maker(), &s.settings)).is_ok())) {
                 crate::tune::forget(GPU_MARK);
             }
         }
@@ -950,6 +1004,15 @@ mod tests {
         assert_eq!(decide(true, false, false, false, true), Step::Nothing);
         assert_eq!(decide(false, true, false, false, true), Step::Nothing);
         assert_eq!(decide(true, true, false, false, false), Step::Nothing);
+    }
+
+    #[test]
+    fn processes_of_every_running_game() {
+        let games = [(r"d:\gry\a".to_owned(), "A".to_owned()), (r"d:\gry\b".to_owned(), "B".to_owned())];
+        let procs = [(1, r"C:\Windows\x.exe".to_owned()), (2, r"D:\Gry\B\b.exe".to_owned()), (3, r"D:\Gry\A\a.exe".to_owned())];
+        assert_eq!(running_in(&games, &procs), Some(("A".to_owned(), vec![2, 3])));
+        assert_eq!(running_in(&games, &procs[..2]), Some(("B".to_owned(), vec![2])));
+        assert_eq!(running_in(&games, &procs[..1]), None);
     }
 
     /// Przełączenie planu i powrót (zmienia aktywny plan na ułamek sekundy).

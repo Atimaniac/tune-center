@@ -167,8 +167,13 @@ fn download(latest: &Latest, set: &dyn Fn(State)) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{}.exe", latest.version));
     let part = dir.join(format!("{}.part", latest.version));
+    // Folder tymczasowy może zmieniać każdy program, a instalator działa jako
+    // administrator - liczy się tylko plik z ważnym podpisem NVIDIA.
     if path.exists() {
-        return Ok(path);
+        if signed(&path).is_ok() {
+            return Ok(path);
+        }
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
     let _ = std::fs::remove_file(&part);
     let mut child = crate::update::curl()
@@ -209,7 +214,27 @@ fn download(latest: &Latest, set: &dyn Fn(State)) -> Result<PathBuf, String> {
         .to_owned());
     }
     std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    if let Err(e) = signed(&path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
+}
+
+/// Plik ma ważny podpis cyfrowy firmy NVIDIA.
+fn signed(path: &Path) -> Result<(), String> {
+    match crate::nvcp::upscalers::signer(path) {
+        Ok(name) if nvidia_signer(&name) => Ok(()),
+        _ => Err(crate::i18n::tr(
+            "plik sterownika nie ma ważnego podpisu NVIDIA",
+            "the driver file has no valid NVIDIA signature",
+        )
+        .to_owned()),
+    }
+}
+
+fn nvidia_signer(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("nvidia corporation")
 }
 
 /// Składniki paczki instalowane przez program (sam sterownik).
@@ -238,7 +263,7 @@ fn extract(package: &Path, dir: &Path) -> Result<(), String> {
         cmd.status().map(|s| s.success()).unwrap_or(false)
     };
     // Pełna ścieżka: w PATH bywa inny tar (np. z Git), który nie zna 7z.
-    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:Windows".to_owned());
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
     let mut tar =
         std::process::Command::new(PathBuf::from(system).join("System32").join("tar.exe"));
     tar.arg("-xf").arg(package).arg("-C").arg(dir).args(PARTS);
@@ -284,6 +309,7 @@ fn extract(package: &Path, dir: &Path) -> Result<(), String> {
 
 /// Cicha instalacja z rozpakowanego katalogu.
 fn install(dir: &Path) -> Result<(), String> {
+    signed(&dir.join("setup.exe"))?;
     let status = std::process::Command::new(dir.join("setup.exe"))
         .args(["-s", "-noreboot", "-noeula", "-nofinish", "-nosplash"])
         .current_dir(dir)
@@ -390,7 +416,15 @@ impl Checker {
 
 #[cfg(test)]
 mod tests {
-    use super::{newer, parse_lookup, product_id, trusted};
+    use super::{newer, nvidia_signer, parse_lookup, product_id, trusted};
+
+    #[test]
+    fn signers() {
+        assert!(nvidia_signer("NVIDIA Corporation"));
+        assert!(nvidia_signer("NVIDIA Corporation PE Sign v2016"));
+        assert!(!nvidia_signer("Evil NVIDIA Corporation"));
+        assert!(!nvidia_signer("Microsoft Windows"));
+    }
 
     #[test]
     fn versions_and_ids() {

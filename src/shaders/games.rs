@@ -89,6 +89,10 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 /// Programy Steam, które nie są grami.
 const STEAM_TOOLS: &[&str] = &[
     "228980", "1070560", "1391110", "1628350", "1493710", "2180100",
+    // Działają w tle obok gry: wzięte za grę trzymałyby plan na czas gry, a
+    // prawdziwa gra byłaby dla programu zwykłym procesem w tle.
+    // Wallpaper Engine, Lossless Scaling, SteamVR, Soundpad, OBS Studio.
+    "431960", "993090", "250820", "629520", "1905180",
 ];
 
 /// Wartość pary `"klucz" "wartość"` z pliku VDF/ACF (pierwsze wystąpienie).
@@ -582,6 +586,8 @@ mod tests {
     #[test]
     fn skips_steam_tools() {
         let acf = "\"appid\" \"228980\"\n\"name\" \"Steamworks Common Redistributables\"\n\"installdir\" \"Steamworks Shared\"";
+        assert!(steam_game(acf, Path::new(r"D:\Steam")).is_none());
+        let acf = "\"appid\" \"431960\"\n\"name\" \"Wallpaper Engine\"\n\"installdir\" \"wallpaper_engine\"";
         assert!(steam_game(acf, Path::new(r"D:\Steam")).is_none());
     }
 

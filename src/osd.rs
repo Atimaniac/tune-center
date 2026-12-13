@@ -648,7 +648,8 @@ fn watch(shared: &Mutex<Shared>) {
             seen = None;
             continue;
         }
-        if games.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(600)) {
+        // Pełne przeszukanie dysków tylko poza grą.
+        if games.as_ref().is_none_or(|(at, _)| seen.is_none() && at.elapsed() > Duration::from_secs(600)) {
             let list = crate::shaders::games::find_all()
                 .into_iter()
                 .map(|g| (format!("{}\\", g.dir.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\')), g.dir, g.name))

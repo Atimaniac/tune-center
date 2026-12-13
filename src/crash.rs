@@ -223,6 +223,8 @@ mod native {
             describe(code)
         );
         super::write(&report);
+        // Po zapisie raportu: awaria mogła być w samym NVML.
+        crate::gpu::eco::release();
         super::show(
             &crate::trf!(
                 "Kod 0x{:08X} - {}\n{}{}",

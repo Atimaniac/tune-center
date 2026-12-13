@@ -611,6 +611,9 @@ impl Context {
 /// Nazwa procesu kompresji pamięci Windows - jego praca to objaw braku RAM.
 const MEMORY_COMPRESSION: &str = "Memory Compression";
 
+/// Po tylu ms od zacięcia jego przyczyna już się nie zmienia.
+const SETTLE_MS: f64 = 10_000.0;
+
 /// Prawdopodobna przyczyna zacięcia.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Cause {
@@ -936,14 +939,38 @@ impl Collector {
     }
 
     /// Przyczyny zacięć procesu `pid`, od najczęstszej.
+    #[cfg(test)]
     pub fn causes(&self, pid: u32, driver: &dyn Fn(u64) -> String) -> Vec<CauseCount> {
-        let Some(p) = self.procs.get(&pid) else { return Vec::new() };
-        let ticks_per_ms = if self.ms_per_tick > 0.0 { 1.0 / self.ms_per_tick } else { 0.0 };
-        summarize(p.hitches().iter().map(|h| classify(*h, pid, &self.context, ticks_per_ms, driver)))
+        summarize(self.classified(pid, &mut Vec::new(), driver).into_iter())
     }
 
-    /// Równy odstęp między zacięciami procesu `pid`, jeśli jest.
-    pub fn rhythm(&self, pid: u32, driver: &dyn Fn(u64) -> String) -> Option<crate::hitch_rhythm::Rhythm> {
+    /// Przyczyna każdego zacięcia procesu `pid`, po kolei. `known` pamięta
+    /// przyczyny zacięć sprzed co najmniej `SETTLE_MS` (zdarzenia tła, np.
+    /// dziennik Windows, przychodzą z opóźnieniem): każde zacięcie przegląda
+    /// zdarzenia raz, a nie przy każdym odświeżeniu całego pomiaru.
+    pub fn classified(&self, pid: u32, known: &mut Vec<(i64, Cause)>, driver: &dyn Fn(u64) -> String) -> Vec<Cause> {
+        let Some(p) = self.procs.get(&pid) else { return Vec::new() };
+        let ticks_per_ms = if self.ms_per_tick > 0.0 { 1.0 / self.ms_per_tick } else { 0.0 };
+        let hitches = p.hitches();
+        // Inny proces albo inne źródło klatek: pamiętane nie pasują.
+        let same = known.iter().zip(hitches).take_while(|(k, h)| k.0 == h.0).count();
+        known.truncate(same);
+        let now = p.last_api.max(p.last_kernel).unwrap_or(0);
+        let settled = now - (SETTLE_MS * ticks_per_ms) as i64;
+        let mut out: Vec<Cause> = known.iter().map(|k| k.1.clone()).collect();
+        for h in &hitches[same..] {
+            let cause = classify(*h, pid, &self.context, ticks_per_ms, driver);
+            if h.0 <= settled && known.len() == out.len() {
+                known.push((h.0, cause.clone()));
+            }
+            out.push(cause);
+        }
+        out
+    }
+
+    /// Równy odstęp między zacięciami procesu `pid`, jeśli jest; `causes` -
+    /// przyczyny z `classified`.
+    pub fn rhythm(&self, pid: u32, causes: &[Cause]) -> Option<crate::hitch_rhythm::Rhythm> {
         let hitches = self.procs.get(&pid)?.hitches();
         if self.ms_per_tick <= 0.0 {
             return None;
@@ -952,7 +979,7 @@ impl Collector {
         let base = hitches.first()?.0;
         let times: Vec<f64> = hitches.iter().map(|(end, ms)| ((end - base) as f64 * self.ms_per_tick - *ms as f64) / 1000.0).collect();
         let (period, hits) = crate::hitch_rhythm::find(&times)?;
-        let causes = hits.iter().map(|i| classify(hitches[*i], pid, &self.context, 1.0 / self.ms_per_tick, driver)).collect();
+        let causes = hits.iter().filter_map(|i| causes.get(*i).cloned()).collect();
         Some(crate::hitch_rhythm::Rhythm { period_s: period as f32, count: hits.len() as u32, cause: crate::hitch_rhythm::common(causes) })
     }
 
@@ -1934,6 +1961,11 @@ pub struct Meter {
     /// Ostatni odczyt na żywo i kiedy go zrobiono.
     live: Live,
     ticked: Option<Instant>,
+    /// Ile trwał ostatni odczyt: następny dopiero po 20 razy dłuższej przerwie
+    /// (przy milionach klatek liczenie całego pomiaru zajmuje już dużo czasu).
+    cost: std::time::Duration,
+    /// Ustalone przyczyny zacięć (patrz `Collector::classified`).
+    known_causes: Vec<(i64, Cause)>,
     /// Foldery gier (małymi literami) z nazwami - wczytywane w tle.
     games: Arc<Mutex<Vec<(String, String)>>>,
     /// Sterowniki jądra (adres bazowy, nazwa) z chwili startu pomiaru.
@@ -1995,6 +2027,8 @@ impl Default for Meter {
             started: None,
             live: Live::default(),
             ticked: None,
+            cost: Default::default(),
+            known_causes: Vec::new(),
             games: Arc::default(),
             modules: Vec::new(),
             engines: Arc::default(),
@@ -2068,6 +2102,8 @@ impl Meter {
                 self.error = None;
                 self.live = Live::default();
                 self.ticked = None;
+                self.cost = Default::default();
+                self.known_causes.clear();
                 // Sterowniki jądra - do nazwania winnego długich DPC.
                 self.modules = crate::dpc::kernel_modules();
                 if let Ok(mut state) = self.inspection.lock() {
@@ -2092,8 +2128,10 @@ impl Meter {
     /// Odczyt na żywo, odświeżany najwyżej dwa razy na sekundę: wybór procesu
     /// (działająca gra albo program z największą liczbą klatek) i statystyki.
     pub fn live(&mut self) -> Live {
-        if self.trace.is_some() && self.ticked.is_none_or(|t| t.elapsed().as_millis() >= 500) {
+        if self.trace.is_some() && self.ticked.is_none_or(|t| t.elapsed() >= (self.cost * 20).max(std::time::Duration::from_millis(500))) {
+            let start = Instant::now();
             self.refresh();
+            self.cost = start.elapsed();
         }
         self.live.clone()
     }
@@ -2130,8 +2168,9 @@ impl Meter {
                 live.stats.hitches = c.hitch_count(pid);
                 live.graph = graph(c.frames(pid), GRAPH_COLUMNS);
                 let modules = &self.modules;
-                live.causes = c.causes(pid, &|routine| crate::dpc::driver_of(modules, routine));
-                live.rhythm = c.rhythm(pid, &|routine| crate::dpc::driver_of(modules, routine));
+                let causes = c.classified(pid, &mut self.known_causes, &|routine| crate::dpc::driver_of(modules, routine));
+                live.rhythm = c.rhythm(pid, &causes);
+                live.causes = summarize(causes.into_iter());
                 live.diag = Some(c.diag(pid, self.refresh_ms, &|routine| crate::dpc::driver_of(modules, routine)));
             }
             live.log = c.context.log_notes();
@@ -2996,10 +3035,10 @@ mod cause_tests {
             next += if long { 60_000_000 } else { 0 };
             c.add(7, Source::Api, t);
         }
-        let r = c.rhythm(7, &|_| String::new()).unwrap();
+        let r = c.rhythm(7, &c.classified(7, &mut Vec::new(), &driver)).unwrap();
         assert!((r.period_s - 60.0).abs() < 0.1, "{r:?}");
         assert_eq!((r.count, r.cause), (5, None));
-        assert_eq!(c.rhythm(99, &|_| String::new()), None);
+        assert_eq!(c.rhythm(99, &[]), None);
     }
 
     #[test]

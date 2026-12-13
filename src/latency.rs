@@ -200,9 +200,7 @@ impl Tracker {
         }
         if let Some(t) = shown {
             let ms = ((at - t) as f64 * self.ms_per_tick) as f32;
-            if p.present_to_display.len() < SAMPLES_MAX * 50 {
-                p.present_to_display.push(ms);
-            }
+            crate::stutter::push_recent(&mut p.present_to_display, ms, SAMPLES_MAX * 50);
         }
         let mut frame = None;
         while p.waiting.front().is_some_and(|(t, _)| *t <= at) {
@@ -218,9 +216,7 @@ impl Tracker {
         if let (Some(start), Some(d)) = (f.sim_start, display) {
             let ms = self.ms(start, d);
             if let Some(p) = self.procs.get_mut(&pid) {
-                if p.frames_to_display.len() < SAMPLES_MAX * 50 {
-                    p.frames_to_display.push(ms);
-                }
+                crate::stutter::push_recent(&mut p.frames_to_display, ms, SAMPLES_MAX * 50);
             }
         }
         let (Some(input), Some(present)) = (f.input, f.present_end) else { return };
@@ -242,9 +238,7 @@ impl Tracker {
             present_to_display: display.map(|d| self.ms(present, d)),
         };
         if let Some(p) = self.procs.get_mut(&pid) {
-            if p.samples.len() < SAMPLES_MAX {
-                p.samples.push(sample);
-            }
+            crate::stutter::push_recent(&mut p.samples, sample, SAMPLES_MAX);
         }
     }
 

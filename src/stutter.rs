@@ -96,37 +96,37 @@ pub struct Sched {
     pub samples: Vec<Sample>,
 }
 
+/// Dopisuje na koniec; przy limicie `cap` znika starsza połowa, więc długi
+/// pomiar zawsze ma najnowsze zdarzenia. Zwraca liczbę usuniętych.
+pub fn push_recent<T>(list: &mut Vec<T>, item: T, cap: usize) -> usize {
+    let drop = if list.len() >= cap { (cap / 2).max(1).min(list.len()) } else { 0 };
+    list.drain(..drop);
+    list.push(item);
+    drop
+}
+
 impl Sched {
     pub fn wait(&mut self, w: Wait) {
-        if self.waits.len() < CAP {
-            self.waits.push(w);
-        }
+        self.resolved = self.resolved.saturating_sub(push_recent(&mut self.waits, w, CAP));
     }
 
     pub fn block(&mut self, b: Block) {
-        if self.blocks.len() < CAP {
-            self.blocks.push(b);
-        }
+        self.blocks_resolved = self.blocks_resolved.saturating_sub(push_recent(&mut self.blocks, b, CAP));
     }
 
     pub fn sample(&mut self, s: Sample) {
-        if self.samples.len() < CAP {
-            self.samples.push(s);
-        }
+        push_recent(&mut self.samples, s, CAP);
     }
 
     pub fn dpc(&mut self, d: Dpc) {
-        if d.ms >= 1.0 && self.dpcs.len() < CAP {
-            self.dpcs.push(d);
+        if d.ms >= 1.0 {
+            push_recent(&mut self.dpcs, d, CAP);
         }
     }
 
     /// Klatka procesu `pid` pokazana na ekranie w chwili `at`.
     pub fn shown(&mut self, pid: u32, at: i64) {
-        let v = self.shown.entry(pid).or_default();
-        if v.len() < CAP {
-            v.push(at);
-        }
+        push_recent(self.shown.entry(pid).or_default(), at, CAP);
     }
 
     /// Przypisuje nowe czekania do procesów (`threads`: wątek -> proces) i
@@ -294,12 +294,13 @@ pub fn report(s: &Sched, pid: u32, hitches: &[(i64, f32)], ticks_per_ms: f64, pe
     // Na co czekały wątki gry w oknach zacięć (bez zwykłego uśpienia).
     let window = |end: i64, ms: f32| (end - ((ms as f64 + 2.0) * ticks_per_ms) as i64, end);
     let mut best: Option<&Block> = None;
-    for (end, ms) in hitches {
-        let (from, to) = window(*end, *ms);
-        for b in s.blocks.iter().filter(|b| b.pid == pid && b.at >= from && b.at <= to && b.reason != SLEEP) {
-            if best.is_none_or(|x| b.ms > x.ms) {
-                best = Some(b);
-            }
+    // Zacięcia są w kolejności czasu, więc okno znajduje wyszukiwanie połówkowe
+    // (pełne porównanie zacięć z czekaniami rosłoby z kwadratem czasu pomiaru).
+    for b in s.blocks.iter().filter(|b| b.pid == pid && b.reason != SLEEP) {
+        let i = hitches.partition_point(|h| h.0 < b.at);
+        let inside = hitches.get(i).is_some_and(|(end, ms)| window(*end, *ms).0 <= b.at);
+        if inside && best.is_none_or(|x| b.ms > x.ms) {
+            best = Some(b);
         }
     }
     if let Some(b) = best {

@@ -234,10 +234,36 @@ pub fn lan_address() -> Option<Ipv4Addr> {
     }
 }
 
+/// Licznik zmniejszany także wtedy, gdy wątek połączenia zakończy się błędem.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Częstość strumienia z parametru `hz`: 1-10 na sekundę, domyślnie 2
+/// ("nan" i "inf" to też poprawne liczby dla `parse`).
+fn stream_hz(query: &HashMap<String, String>) -> f32 {
+    query.get("hz").and_then(|h| h.parse::<f32>().ok()).filter(|h| h.is_finite()).unwrap_or(2.0).clamp(1.0, 10.0)
+}
+
 /// Działający serwer; zatrzymuje się przy `drop`.
 pub struct Server {
     port: u16,
     stop: Arc<AtomicBool>,
+    lan: bool,
+    /// Wątki trzymające port: `drop` czeka na nie, żeby następny serwer mógł
+    /// od razu zająć ten sam port.
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
@@ -249,16 +275,18 @@ impl Server {
         let listener = TcpListener::bind(SocketAddr::from((ip, port)))?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
+        let lan = access.lan;
+        let mut threads = Vec::new();
         if access.lan {
             let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
             socket.set_read_timeout(Some(Duration::from_millis(500)))?;
             let (info, flag) = (info.clone(), stop.clone());
-            std::thread::Builder::new().name("companion-discovery".into()).spawn(move || answer_discovery(&socket, port, &info, &flag))?;
+            threads.push(std::thread::Builder::new().name("companion-discovery".into()).spawn(move || answer_discovery(&socket, port, &info, &flag))?);
         }
         let access = Arc::new(access);
         let flag = stop.clone();
         let open = Arc::new(AtomicUsize::new(0));
-        std::thread::Builder::new().name("companion-server".into()).spawn(move || {
+        threads.push(std::thread::Builder::new().name("companion-server".into()).spawn(move || {
             for conn in listener.incoming() {
                 if flag.load(Ordering::Relaxed) {
                     break;
@@ -268,19 +296,16 @@ impl Server {
                     let _ = respond(&conn, 503, "text/plain", b"busy");
                     continue;
                 }
-                open.fetch_add(1, Ordering::Relaxed);
-                let (board, info, flag, done, access) = (board.clone(), info.clone(), flag.clone(), open.clone(), access.clone());
-                let spawned = std::thread::Builder::new().name("companion-conn".into()).spawn(move || {
+                // Gdy wątek nie powstanie, licznik zmniejsza porzucone domknięcie.
+                let counted = Counted::new(&open);
+                let (board, info, flag, access) = (board.clone(), info.clone(), flag.clone(), access.clone());
+                let _ = std::thread::Builder::new().name("companion-conn".into()).spawn(move || {
+                    let _counted = counted;
                     let _ = handle(conn, port, &board, &info, &access, &flag);
-                    done.fetch_sub(1, Ordering::Relaxed);
                 });
-                if spawned.is_err() {
-                    // Wątek nie powstał, więc nie zmniejszy licznika sam.
-                    open.fetch_sub(1, Ordering::Relaxed);
-                }
             }
-        })?;
-        Ok(Self { port, stop })
+        })?);
+        Ok(Self { port, stop, lan, threads })
     }
 
     pub fn port(&self) -> u16 {
@@ -305,7 +330,16 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         // Połączenie budzi wątek czekający w `accept`.
-        let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(200));
+        let woken = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(200)).is_ok();
+        // Datagram budzi wątek wyszukiwania (inaczej do 0,5 s).
+        if self.lan {
+            let _ = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|s| s.send_to(b"stop", (Ipv4Addr::LOCALHOST, self.port)));
+        }
+        if woken {
+            for t in self.threads.drain(..) {
+                let _ = t.join();
+            }
+        }
     }
 }
 
@@ -490,10 +524,10 @@ fn handle(stream: TcpStream, port: u16, board: &Board, info: &Info, access: &Acc
             respond_json(&stream, &board.values(ids_of(&req.query).as_deref()))
         }
         "/api/v1/stream" => {
-            let hz = req.query.get("hz").and_then(|h| h.parse::<f32>().ok()).unwrap_or(2.0).clamp(1.0, 10.0);
-            board.streams.fetch_add(1, Ordering::Relaxed);
+            let hz = stream_hz(&req.query);
+            let counted = Counted::new(&board.streams);
             let result = stream_values(&stream, board, ids_of(&req.query), hz, stop);
-            board.streams.fetch_sub(1, Ordering::Relaxed);
+            drop(counted);
             board.touch();
             result
         }
@@ -589,6 +623,25 @@ mod tests {
         assert_eq!(decode("%zz"), "%zz");
         let (_, q) = parse_target("/api/v1/values?ids=");
         assert_eq!(ids_of(&q), None);
+    }
+
+    #[test]
+    fn stream_rate() {
+        let hz = |v: &str| stream_hz(&HashMap::from([("hz".to_owned(), v.to_owned())]));
+        assert_eq!((hz("4"), hz("0"), hz("99"), hz("x")), (4.0, 1.0, 10.0, 2.0));
+        assert_eq!((hz("nan"), hz("inf"), hz("-inf")), (2.0, 2.0, 2.0));
+        assert_eq!(stream_hz(&HashMap::new()), 2.0);
+    }
+
+    #[test]
+    fn restart_on_the_same_port() {
+        let access = || Access { lan: true, key: "424242".into() };
+        let mut server = Server::start(0, Board::default(), info(), access()).unwrap();
+        let port = server.port();
+        for _ in 0..3 {
+            drop(server);
+            server = Server::start(port, Board::default(), info(), access()).expect("port zajęty po zatrzymaniu");
+        }
     }
 
     #[test]

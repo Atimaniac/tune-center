@@ -1109,12 +1109,19 @@ impl GpuTab {
 
     fn tab_info(&mut self, ui: &mut egui::Ui, snap: Option<&Snapshot>) {
         theme::title(ui, &self.gpus.get(self.gpu).cloned().unwrap_or_default());
+        // Pod oknem gry nikt tego nie widzi: bez kosztownych odczytów (pomiar
+        // łącza PCIe zajmuje sterownik na ok. 60 ms) i bez własnego odświeżania.
+        let covered = crate::tray::covered_by_game();
         {
             let samples = self.sampler.samples.lock().unwrap();
-            self.sampler.want_detail();
+            if !covered {
+                self.sampler.want_detail();
+            }
             self.sensors.ui(ui, &samples, snap);
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(1000));
+        if !covered {
+            ui.ctx().request_repaint_after(Duration::from_millis(1000));
+        }
 
         ui.add_space(16.0);
         ui.heading(crate::i18n::tr("Aktywne ustawienia", "Active settings"));
