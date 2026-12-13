@@ -161,6 +161,27 @@ impl GpuWork {
         sum.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
     }
 
+    /// Zajęcie silnika gry `pid` (0-1) w kolejnych odcinkach po `window`
+    /// taktów od `from`: wszystkie programy razem, bo karta jest pełna także
+    /// wtedy, gdy dzieli ją ktoś jeszcze.
+    pub fn busy(&self, pid: u32, from: i64, window: i64, count: usize) -> Vec<f32> {
+        let Some(node) = self.total.iter().filter(|((p, _), _)| *p == pid).max_by(|a, b| a.1.total_cmp(b.1)).map(|((_, n), _)| *n) else {
+            return Vec::new();
+        };
+        if self.ms_per_tick <= 0.0 || window <= 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0.0f32; count];
+        let window_ms = (window as f64 * self.ms_per_tick) as f32;
+        let first = self.slots.partition_point(|s| s.at < from - window);
+        for s in self.slots[first..].iter().filter(|s| s.node == node && s.at >= from) {
+            if let Some(v) = out.get_mut(((s.at - from) / window) as usize) {
+                *v += s.ms / window_ms;
+            }
+        }
+        out
+    }
+
     /// Łączna praca każdego programu na silniku gry (ms), od największej.
     #[cfg(test)]
     pub fn totals(&self, pid: u32) -> Vec<(u32, f64)> {

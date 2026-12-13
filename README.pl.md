@@ -137,6 +137,14 @@ nie ma żaden znany nam darmowy program:
   i dziennikiem błędów sterownika - najlepsza wydajność na wat.
 - **Resizable BAR dla pojedynczej gry** - włączany w profilu sterownika,
   z różnicą FPS zmierzoną przed i po.
+- **Od myszy do ekranu, szarpanie i co ogranicza FPS** (strona FPS) - także w
+  grach bez NVIDIA Reflex: czas od odczytu myszy przez Windows do klatki na
+  ekranie, różnica między krokiem ruchu w grze a krokiem na ekranie oraz
+  podział czasu na ograniczenie przez kartę, procesor i limit FPS.
+- **Testy sprzętu** (TUNE) - prawdziwa częstotliwość myszy i zgubione raporty,
+  opóźnienie internetu pod obciążeniem (serwery Cloudflare, do 360 MB w każdą
+  stronę, tylko po kliknięciu Start), szukanie błędów pamięci karty po
+  podkręceniu i procesor sprawdzany rdzeń po rdzeniu po obniżeniu napięcia.
 - **Opóźnienie w pomiarze FPS** - PC Latency (ze znaczników Reflex gry, gdy
   je ma) albo czas od klatki do ekranu, obok średnich FPS, 1% low, 0.1% low,
   płynności i prawdopodobnej przyczyny każdego zacięcia (limit mocy, dysk,
@@ -942,6 +950,8 @@ Sprawdzone (Microsoft, producenci sprzętu):
   przez Windows).
 - Plan zasilania: USB Selective Suspend i PCI Express Link State Power
   Management wyłączone; plan Ultimate Performance (nie dla Ryzen X3D).
+- Optymalizacje dla gier w oknie (Windows 11, gry DirectX 10 i 11 w oknie i bez
+  ramki: mniejsze opóźnienie, VRR).
 - Przyspieszanie wskaźnika myszy wyłączone (ruch liniowy, działa od razu).
 - SysMain (Superfetch / Prefetch) wyłączony - tylko bez dysków HDD.
 - Procesor: parkowanie rdzeni P i E wyłączone (bez wybudzania rdzeni przy

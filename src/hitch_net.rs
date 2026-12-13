@@ -154,6 +154,9 @@ pub fn watch(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, now: fn() -> i
 }
 
 #[cfg(windows)]
+pub(crate) use sys::Router;
+
+#[cfg(windows)]
 mod sys {
     use std::ffi::c_void;
 
@@ -179,9 +182,18 @@ mod sys {
             if unsafe { GetBestRoute(u32::from_ne_bytes([1, 1, 1, 1]), 0, &mut row) } != 0 || row[3] == 0 {
                 return None;
             }
+            Self::with(row[3])
+        }
+
+        /// Dowolny adres IPv4.
+        pub fn to(address: [u8; 4]) -> Option<Self> {
+            Self::with(u32::from_ne_bytes(address))
+        }
+
+        fn with(address: u32) -> Option<Self> {
             // SAFETY: bez argumentów.
             let handle = unsafe { IcmpCreateFile() };
-            (handle != 0 && handle != -1).then_some(Self { handle, address: row[3] })
+            (handle != 0 && handle != -1).then_some(Self { handle, address })
         }
 
         pub fn ask(&mut self, timeout_ms: u32) -> bool {

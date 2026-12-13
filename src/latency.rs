@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::frame_flow::{Judder, Steps};
+
 /// Znaczniki klatki (typy znaczników NVIDIA Reflex / PCL).
 pub const SIMULATION_START: u64 = 0;
 pub const PRESENT_END: u64 = 5;
@@ -53,6 +55,16 @@ struct Frame {
     present_end: Option<i64>,
 }
 
+/// Wywołanie Present, które czeka na wyświetlenie.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shot {
+    at: i64,
+    /// Koniec poprzedniego Present - przybliżony początek pracy nad klatką.
+    start: Option<i64>,
+    /// Najnowszy odczyt myszy albo klawiatury, który gra pobrała przed klatką.
+    input: Option<i64>,
+}
+
 /// Jedna próbka opóźnienia (ms).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
@@ -76,8 +88,20 @@ struct Proc {
     /// Początek klatki → ekran (każda klatka z wyświetleniem), ms.
     frames_to_display: Vec<f32>,
     /// Present (DXGI/D3D9) czekające na wyświetlenie - dla wszystkich gier.
-    presents: VecDeque<i64>,
+    presents: VecDeque<Shot>,
     present_to_display: Vec<f32>,
+    /// Gra zgłasza wywołania Present; bez nich (Vulkan) liczą się klatki jądra.
+    api: bool,
+    /// Koniec ostatniego Present.
+    present_end: Option<i64>,
+    /// Odczyt urządzenia pobrany przez grę i czekający na najbliższą klatkę.
+    pending_input: Option<i64>,
+    /// Najnowszy odczyt przypisany już do jakiejś klatki.
+    used_input: i64,
+    input_to_display: Vec<f32>,
+    /// Kroki czasu: ze znaczników gry i przybliżone z wywołań Present.
+    game_steps: Steps,
+    cpu_steps: Steps,
     /// Odstępy między początkami kolejnych klatek gry (suma w taktach, liczba).
     last_start: Option<i64>,
     interval_sum: i64,
@@ -95,6 +119,8 @@ struct Proc {
 pub struct Tracker {
     procs: HashMap<u32, Proc>,
     ms_per_tick: f64,
+    /// Ostatni odczyt myszy albo klawiatury przez Windows.
+    device_read: Option<i64>,
 }
 
 impl Tracker {
@@ -180,27 +206,67 @@ impl Tracker {
         }
     }
 
-    /// Wywołanie Present (DXGI/D3D9) - dla „Present → ekran” każdej gry.
-    pub fn present(&mut self, pid: u32, at: i64) {
+    /// Windows odczytał ruch, kliknięcie albo klawisz z urządzenia.
+    pub fn device_read(&mut self, at: i64) {
+        self.device_read = Some(at);
+    }
+
+    /// Proces pobrał wejście z kolejki Windows: najnowszy odczyt urządzenia
+    /// trafi do jego najbliższej klatki.
+    pub fn input_taken(&mut self, pid: u32) {
+        let Some(read) = self.device_read else { return };
         let p = self.procs.entry(pid).or_default();
-        p.presents.push_back(at);
+        if read > p.used_input {
+            p.pending_input = Some(read);
+        }
+    }
+
+    /// Wywołanie Present (DXGI/D3D9, `api`) albo klatka z jądra grafiki.
+    pub fn present(&mut self, pid: u32, at: i64, api: bool) {
+        let p = self.procs.entry(pid).or_default();
+        if api && !p.api {
+            // Klatki jądra sprzed pierwszego wywołania byłyby liczone drugi raz.
+            p.presents.clear();
+        }
+        p.api |= api;
+        if p.api != api {
+            return;
+        }
+        let input = p.pending_input.take();
+        p.used_input = input.unwrap_or(p.used_input);
+        p.presents.push_back(Shot { at, start: p.present_end.filter(|e| *e < at), input });
         while p.presents.len() > KEEP {
             p.presents.pop_front();
         }
     }
 
-    /// Windows wstawił klatkę procesu na ekran (stan tokenu „InFrame”).
+    /// Powrót z wywołania Present: od tej chwili gra pracuje nad następną klatką.
+    pub fn present_returned(&mut self, pid: u32, at: i64) {
+        self.procs.entry(pid).or_default().present_end = Some(at);
+    }
+
+    /// Klatka procesu pojawiła się na ekranie (przerwanie karty albo stan
+    /// tokenu „InFrame”).
     /// Na ekran trafia najnowsza klatka oddana przed tą chwilą; starsze
     /// zostały zastąpione.
     pub fn displayed(&mut self, pid: u32, at: i64) {
         let Some(p) = self.procs.get_mut(&pid) else { return };
-        let mut shown = None;
-        while p.presents.front().is_some_and(|t| *t <= at) {
+        let mut shown: Option<Shot> = None;
+        // Klatka zastąpiona nowszą oddaje jej swój odczyt wejścia.
+        let mut input = None;
+        while p.presents.front().is_some_and(|t| t.at <= at) {
             shown = p.presents.pop_front();
+            input = shown.and_then(|s| s.input).or(input);
         }
         if let Some(t) = shown {
-            let ms = ((at - t) as f64 * self.ms_per_tick) as f32;
-            crate::stutter::push_recent(&mut p.present_to_display, ms, SAMPLES_MAX * 50);
+            let ms = |from: i64| ((at - from) as f64 * self.ms_per_tick) as f32;
+            crate::stutter::push_recent(&mut p.present_to_display, ms(t.at), SAMPLES_MAX * 50);
+            if let Some(i) = input.filter(|i| ms(*i) < 1000.0) {
+                crate::stutter::push_recent(&mut p.input_to_display, ms(i), SAMPLES_MAX * 50);
+            }
+            if let Some(start) = t.start {
+                p.cpu_steps.add(start, at, self.ms_per_tick, SAMPLES_MAX * 50);
+            }
         }
         let mut frame = None;
         while p.waiting.front().is_some_and(|(t, _)| *t <= at) {
@@ -217,6 +283,7 @@ impl Tracker {
             let ms = self.ms(start, d);
             if let Some(p) = self.procs.get_mut(&pid) {
                 crate::stutter::push_recent(&mut p.frames_to_display, ms, SAMPLES_MAX * 50);
+                p.game_steps.add(start, d, self.ms_per_tick, SAMPLES_MAX * 50);
             }
         }
         let (Some(input), Some(present)) = (f.input, f.present_end) else { return };
@@ -250,7 +317,17 @@ impl Tracker {
     /// Wyniki procesu.
     pub fn summary(&self, pid: u32) -> Option<Summary> {
         let p = self.procs.get(&pid)?;
-        summarize(&p.samples, &p.present_to_display, &p.frames_to_display, p.reflex)
+        let mut s = summarize(&p.samples, &p.present_to_display, &p.frames_to_display, p.reflex)?;
+        // Poniżej 20 klatek z wejściem średnia jest przypadkowa.
+        if p.input_to_display.len() >= 20 {
+            s.input_to_display = mean(p.input_to_display.iter().copied());
+            s.input_to_display_p95 = percentile(p.input_to_display.clone(), 0.95);
+            s.input_frames = p.input_to_display.len() as u32;
+        }
+        // Znaczniki gry, gdy opisują większość klatek; inaczej przybliżenie.
+        let from_game = p.game_steps.len() >= 100 && p.game_steps.len() * 4 >= p.cpu_steps.len();
+        s.judder = if from_game { p.game_steps.judder(true) } else { p.cpu_steps.judder(false) };
+        Some(s)
     }
 }
 
@@ -288,6 +365,17 @@ pub struct Summary {
     pub frame_to_display: Option<f32>,
     #[serde(default)]
     pub frame_to_display_p95: Option<f32>,
+    /// Odczyt myszy lub klawiatury przez Windows → ekran (każda gra).
+    #[serde(default)]
+    pub input_to_display: Option<f32>,
+    #[serde(default)]
+    pub input_to_display_p95: Option<f32>,
+    /// Ile klatek miało świeże wejście.
+    #[serde(default)]
+    pub input_frames: u32,
+    /// Szarpanie: krok czasu w grze wobec kroku na ekranie.
+    #[serde(default)]
+    pub judder: Option<Judder>,
 }
 
 impl Summary {
@@ -354,6 +442,7 @@ pub fn summarize(samples: &[Sample], queue: &[f32], frames: &[f32], reflex: bool
         queue_to_display,
         frame_to_display: mean(frames.iter().copied()),
         frame_to_display_p95: percentile(frames, 0.95),
+        ..Default::default()
     })
 }
 
@@ -369,6 +458,60 @@ mod tests {
     }
 
     #[test]
+    fn input_to_screen_without_reflex() {
+        let mut t = tracker();
+        for i in 1..=30i64 {
+            let at = i * 10;
+            t.device_read(at);
+            t.input_taken(1);
+            t.present_returned(1, at + 1);
+            t.present(1, at + 5, true);
+            // Klatki jądra tej samej gry się nie liczą.
+            t.present(1, at + 5, false);
+            t.displayed(1, at + 8);
+        }
+        let s = t.summary(1).unwrap();
+        assert_eq!((s.input_to_display, s.input_frames, s.reflex), (Some(8.0), 30, false));
+        // Bez nowego odczytu urządzenia klatka nie ma wejścia.
+        t.input_taken(1);
+        t.present(1, 1000, true);
+        t.displayed(1, 1003);
+        assert_eq!(t.summary(1).unwrap().input_frames, 30);
+        // Klatka zastąpiona nowszą przekazuje jej swoje wejście.
+        t.device_read(2000);
+        t.input_taken(1);
+        t.present(1, 2005, true);
+        t.present(1, 2015, true);
+        t.displayed(1, 2020);
+        assert_eq!(t.summary(1).unwrap().input_frames, 31);
+        // Inny proces, który nic nie pobrał.
+        t.present(2, 2030, true);
+        t.displayed(2, 2040);
+        assert_eq!(t.summary(2).unwrap().input_to_display, None);
+    }
+
+    #[test]
+    fn judder_source() {
+        let mut t = tracker();
+        for i in 0..200i64 {
+            let at = i * 10;
+            t.present_returned(1, at);
+            t.present(1, at + 6, true);
+            t.displayed(1, at + 8 + i % 2);
+        }
+        let j = t.summary(1).unwrap().judder.unwrap();
+        assert!(!j.from_game && (j.avg_ms - 1.0).abs() < 0.01, "{j:?}");
+        for i in 0..200i64 {
+            let at = 10_000 + i * 10;
+            t.marker(2, i as u64, SIMULATION_START, at);
+            t.marker(2, i as u64, PRESENT_END, at + 6);
+            t.displayed(2, at + 8);
+        }
+        let j = t.summary(2).unwrap().judder.unwrap();
+        assert!(j.from_game && j.avg_ms == 0.0, "{j:?}");
+    }
+
+    #[test]
     fn pc_latency_from_markers_and_display() {
         let mut t = tracker();
         // Sygnał w 100 ms, klatka 7: start 104, ping 105, Present 112, ekran 120.
@@ -376,7 +519,7 @@ mod tests {
         t.marker(1, 7, SIMULATION_START, 104);
         t.marker(1, 7, PC_LATENCY_PING, 105);
         t.marker(1, 7, PRESENT_END, 112);
-        t.present(1, 111);
+        t.present(1, 111, true);
         t.displayed(1, 120);
         let s = t.summary(1).unwrap();
         assert!(s.reflex);
@@ -406,9 +549,9 @@ mod tests {
     #[test]
     fn only_newest_frame_before_display_is_shown() {
         let mut t = tracker();
-        t.present(1, 10);
-        t.present(1, 15);
-        t.present(1, 30);
+        t.present(1, 10, true);
+        t.present(1, 15, true);
+        t.present(1, 30, true);
         t.displayed(1, 20);
         // Klatka z 10 zastąpiona przez 15, wyświetlona w 20; 30 czeka.
         assert_eq!(t.summary(1).unwrap().queue_to_display, Some(5.0));
@@ -434,7 +577,7 @@ mod tests {
     #[test]
     fn game_without_markers_has_only_queue() {
         let mut t = tracker();
-        t.present(2, 0);
+        t.present(2, 0, true);
         t.displayed(2, 12);
         let s = t.summary(2).unwrap();
         assert!(!s.reflex);

@@ -44,19 +44,21 @@ wyłącznie w pamięci.
 | Pobranie aktualizacji programu: po kliknięciu instalacji | `github.com` | Żądanie pliku instalatora |
 | Sprawdzanie sterownika NVIDIA: około 30 sekund po starcie i co 6 godzin | `www.nvidia.com`, `gfwsl.geforce.com` | Zapytanie o listę produktów NVIDIA, a potem identyfikator modelu Twojej karty graficznej i rodzina wersji Windows |
 | Pobranie sterownika NVIDIA: po kliknięciu instalacji | `download.nvidia.com` | Żądanie paczki sterownika |
+| Test łącza: po kliknięciu *Start* w części *Internet pod obciążeniem* (TUNE → Testy sprzętu) | `speed.cloudflare.com`, `1.1.1.1` (Cloudflare) | Żądania pobrania i wysłanie samych zer (do 360 MB w każdą stronę) z nagłówkiem `User-Agent: TuneCenter` oraz zwykłe pingi |
 | Instalacja, tylko dla brakujących składników | źródła `winget` firmy Microsoft | Żądania instalacji lub aktualizacji PawnIO, jeśli ją zaznaczysz |
 
 Jak przy każdym połączeniu z internetem, te serwery widzą Twój adres IP.
 Zapytania nie zawierają nazwy użytkownika, nazwy komputera, numerów seryjnych
-ani innych identyfikatorów. GitHub, NVIDIA i Microsoft przetwarzają te
+ani innych identyfikatorów. GitHub, NVIDIA, Cloudflare i Microsoft przetwarzają te
 zapytania według własnych polityk prywatności:
 
 - GitHub: https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement
 - NVIDIA: https://www.nvidia.com/en-us/about-nvidia/privacy-policy/
+- Cloudflare: https://www.cloudflare.com/privacypolicy/
 - Microsoft: https://privacy.microsoft.com/privacystatement
 
 Oba sprawdzania wyłączysz w OPTIONS. Po wyłączeniu obu program nie nawiązuje
-żadnych połączeń z internetem.
+połączeń z internetem poza tymi, które sam uruchomisz przyciskiem.
 
 W trakcie pomiaru FPS program pyta też co 250 ms Twój własny router, czy
 odpowiada (zwykły ping). Zostaje to w sieci domowej i nie zawiera żadnych

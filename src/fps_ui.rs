@@ -78,6 +78,18 @@ fn latency_text(l: &crate::latency::Summary) -> String {
     }
 }
 
+/// Mysz lub klawiatura → ekran: opis miary.
+fn input_hint(l: &crate::latency::Summary) -> String {
+    let ms = |v: Option<f32>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
+    crate::trf!(
+        "Od odczytu myszy lub klawiatury przez Windows do pojawienia się na ekranie pierwszej klatki, która mogła go użyć: średnio {}, 95. percentyl {}, klatek z ruchem: {}. Liczy się najświeższy ruch przed klatką. Działa także w grach bez NVIDIA Reflex. Nie obejmuje czasu w samej myszy i w matrycy monitora, a gra, która przygotowuje klatkę z wyprzedzeniem, może mieć o jedną klatkę więcej.",
+        "From Windows reading the mouse or keyboard to the first frame that could use it appearing on screen: {} on average, 95th percentile {}, frames with input: {}. The newest input before a frame counts. Works in games without NVIDIA Reflex too. Excludes the time inside the mouse and the monitor panel, and a game that prepares frames ahead can have one frame more.",
+        ms(l.input_to_display),
+        ms(l.input_to_display_p95),
+        l.input_frames
+    )
+}
+
 /// Rozbicie opóźnienia i opis miary.
 fn latency_hint(l: &crate::latency::Summary) -> String {
     let ms = |v: Option<f32>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
@@ -132,6 +144,9 @@ fn latency_hint(l: &crate::latency::Summary) -> String {
             "Present → screen: {q:.1} ms - from the game handing over a frame to it being put on screen: GPU render, frame queue and desktop composition. Lower = less latency; it changes with Low Latency, FPS limits, V-Sync and window mode. Measured in every game that is not in exclusive fullscreen.",
             q = q
         ));
+    }
+    if l.input_to_display.is_some() {
+        lines.push(format!("{} {}", tr("Mysz → ekran.", "Mouse → screen."), input_hint(l)));
     }
     lines.push(tr("W historii w nawiasie zmiana wobec poprzedniego pomiaru tej gry (ujemna = mniejsze opóźnienie).", "In the history, the change against the previous run of the same game is in brackets (negative = lower latency).").to_owned());
     lines.join("\n")
@@ -756,8 +771,18 @@ impl Meter {
                 if let Some(l) = live.latency.as_ref() {
                     tile(ui, tr("Opóźnienie", "Latency"), latency_text(l), theme::text(), &latency_hint(l));
                 }
+                if let Some((l, v)) = live.latency.as_ref().and_then(|l| l.input_to_display.map(|v| (l, v))) {
+                    tile(ui, tr("Mysz → ekran", "Mouse → screen"), format!("{v:.1} ms"), theme::text(), &input_hint(l));
+                }
                 tile(ui, tr("Czas", "Time"), duration(live.secs), theme::text(), tr("Czas od kliknięcia Start.", "Time since Start was clicked."));
             });
+            if let Some(l) = live.limits.as_ref() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(crate::trf!("Co ogranicza FPS: {}", "What limits FPS: {}", l.text())).size(12.5)).on_hover_text(crate::frame_flow::Limits::hint());
+            }
+            if let Some(j) = live.latency.as_ref().and_then(|l| l.judder) {
+                ui.label(RichText::new(crate::trf!("Ruch na ekranie: {}", "Motion on screen: {}", j.text())).size(12.5).color(theme::muted())).on_hover_text(j.hint());
+            }
             if !live.causes.is_empty() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
@@ -841,7 +866,7 @@ impl Meter {
         let mut remove: Option<usize> = None;
         egui::ScrollArea::both().id_salt("fps_history").auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::Grid::new("fps_runs").striped(true).num_columns(17).spacing([18.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("fps_runs").striped(true).num_columns(18).spacing([18.0, 6.0]).show(ui, |ui| {
                 for title in [
                     tr("Data", "Date"),
                     tr("Gra", "Game"),
@@ -854,6 +879,7 @@ impl Meter {
                     tr("Zacięcia", "Hitches"),
                     tr("Płynność", "Smoothness"),
                     tr("Opóźnienie", "Latency"),
+                    tr("Co ogranicza FPS", "FPS limited by"),
                     tr("Przyczyny zacięć", "Hitch causes"),
                     tr("Dziennik Windows", "Windows log"),
                     tr("Obraz", "Picture"),
@@ -919,7 +945,9 @@ impl Meter {
                             }
                             None => (jitter_text(r.stats.jitter_ms), theme::text()),
                         };
-                        ui.label(RichText::new(text).color(color)).on_hover_text(jitter_hint());
+                        let judder = r.latency.as_ref().and_then(|l| l.judder);
+                        let hint = judder.map_or(jitter_hint().to_owned(), |j| format!("{}\n\n{}\n{}", jitter_hint(), j.text(), j.hint()));
+                        ui.label(RichText::new(text).color(color)).on_hover_text(hint);
                     } else {
                         ui.label(RichText::new("-").color(theme::muted()));
                     }
@@ -948,6 +976,10 @@ impl Meter {
                             ui.label(RichText::new("-").color(theme::muted()));
                         }
                     }
+                    match r.limits.as_ref() {
+                        Some(l) => ui.label(RichText::new(l.text()).size(12.0)).on_hover_text(crate::frame_flow::Limits::hint()),
+                        None => ui.label(RichText::new("-").color(theme::muted())),
+                    };
                     let net = r.net.filter(|n| n.bad());
                     if r.causes.is_empty() {
                         match net {

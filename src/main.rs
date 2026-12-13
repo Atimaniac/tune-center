@@ -57,7 +57,9 @@ mod gsp;
 mod hags;
 mod hitch_apps;
 mod hitch_events;
+mod frame_flow;
 mod hitch_net;
+mod hwtest;
 mod hitch_rhythm;
 mod history;
 mod fastload;
@@ -391,6 +393,7 @@ struct App {
     dpc: dpc::Dpc,
     /// Zakładka TUNE: pomiar klatek gry i historia pomiarów.
     fps: fps::Meter,
+    hwtest: hwtest::HwTest,
     whea: whea::Panel,
     osd: osd::Osd,
     /// Drugi ekran: serwer odczytów dla tabletu po USB.
@@ -570,6 +573,7 @@ impl App {
             tune_page: 0,
             dpc: dpc::Dpc::new(),
             fps: fps::Meter::default(),
+            hwtest: hwtest::HwTest::default(),
             whea: whea::Panel::default(),
             repair: Default::default(),
             chain_check: Default::default(),
@@ -697,6 +701,7 @@ impl App {
                 "osd" => 5,
                 "autotune" => 6,
                 "settingtest" => 7,
+                "hwtest" => 8,
                 _ => 0,
             };
             self.gpu.open_page(&page);
@@ -1845,6 +1850,7 @@ impl eframe::App for App {
                             (2, Icon::Memory, "Fast Load (32GB RAM+)"),
                             (3, Icon::Power, "Power plan"),
                             (5, Icon::Monitor, "OSD"),
+                            (8, Icon::Sensors, crate::i18n::tr("Testy sprzętu", "Hardware tests")),
                         ] {
                             if theme::sub_tab_icon(ui, Some(icon), label, self.tune_page == page).clicked() {
                                 self.tune_page = page;
@@ -1883,6 +1889,7 @@ impl eframe::App for App {
                             }
                             self.fps.ui(ui, self.elevated, &setup.join(", "));
                         }
+                        8 => self.hwtest.ui(ui),
                         7 => {
                             if self.setting_test.ui(ui, self.elevated) {
                                 self.tune.refresh();

@@ -289,6 +289,8 @@ pub struct Context {
     pub sched: crate::stutter::Sched,
     /// Kto pracował na karcie graficznej.
     pub gpu: crate::hitch_events::GpuWork,
+    /// Klatki oddane karcie, czekające na przerwanie o pokazaniu.
+    pub flips: crate::frame_flow::Flips,
     /// Resety karty, zrzuty pamięci, zmiany ekranu i okna, urządzenia, dyski.
     moments: Vec<crate::hitch_events::Span>,
     /// Rozpoczęte przebudowy obrazu (proces, wątek) i zmiana trybu ekranu.
@@ -430,6 +432,12 @@ pub fn is_shader_cache(path: &str) -> bool {
 }
 
 impl Context {
+    /// Klatka procesu `pid` jest na ekranie.
+    pub fn on_screen(&mut self, pid: u32, at: i64) {
+        self.latency.displayed(pid, at);
+        self.sched.shown(pid, at);
+    }
+
     /// DPC albo ISR; krótsze niż 0,25 ms nie tłumaczą zacięcia i są pomijane.
     pub fn dpc(&mut self, end: i64, ms: f32, routine: u64) {
         if (0.25..1000.0).contains(&ms) && self.dpcs.len() < 2_000_000 {
@@ -1100,6 +1108,29 @@ impl Collector {
         crate::stutter::report(&self.context.sched, pid, hitches, ticks_per_ms, period_ms as f64 * ticks_per_ms, period_ms, driver)
     }
 
+    /// Co ograniczało proces `pid`: karta czy reszta (procesor, limit FPS).
+    pub fn limits(&self, pid: u32) -> Option<crate::frame_flow::Limits> {
+        use crate::frame_flow::WINDOW_MS;
+        let p = self.procs.get(&pid)?;
+        let frames = p.frames();
+        let api = std::ptr::eq(frames, p.api.as_slice());
+        let last = if api { p.last_api } else { p.last_kernel }?;
+        if self.ms_per_tick <= 0.0 {
+            return None;
+        }
+        let total: f64 = frames.iter().map(|v| *v as f64).sum();
+        let from = last - (total / self.ms_per_tick) as i64;
+        let busy = self.context.gpu.busy(pid, from, (WINDOW_MS / self.ms_per_tick) as i64, (total / WINDOW_MS) as usize + 1);
+        let mut at = 0.0f64;
+        crate::frame_flow::limits(
+            frames.iter().map(|ms| {
+                at += *ms as f64;
+                (at - 0.001, *ms)
+            }),
+            &busy,
+        )
+    }
+
     /// Liczba zacięć procesu `pid` (próg zależny od tempa gry).
     pub fn hitch_count(&self, pid: u32) -> u32 {
         self.procs.get(&pid).map(|p| p.hitches().len() as u32).unwrap_or(0)
@@ -1271,6 +1302,9 @@ pub struct Run {
     /// Opóźnienie: PC Latency (gry z NVIDIA Reflex) i Present → ekran.
     #[serde(default)]
     pub latency: Option<crate::latency::Summary>,
+    /// Co ograniczało grę: karta, procesor albo limit FPS.
+    #[serde(default)]
+    pub limits: Option<crate::frame_flow::Limits>,
     /// Średnie użycie karty graficznej w trakcie pomiaru (%).
     #[serde(default)]
     pub gpu_load: Option<f32>,
@@ -1386,7 +1420,8 @@ mod sys {
     /// (201 - proces oddał ramkę, 301 - zmiana jej stanu) do ustalenia, czy
     /// klatka gry szła na ekran bezpośrednio, czy przez kompozycję pulpitu.
     const WIN32K: GUID = GUID::from_u128(0x8C416C79_D49B_4F01_A467_E56D3AA8234C);
-    const WIN32K_KEYWORDS: u64 = 0x1000;
+    /// "Updates" oraz odczyt i pobieranie wejścia (0x800000, 0x400000).
+    const WIN32K_KEYWORDS: u64 = 0x1000 | 0x80_0000 | 0x40_0000;
     const WIN32K_SURFACE: u16 = 201;
     const WIN32K_TOKEN_STATE: u16 = 301;
     /// Aktywne okno przeszło do innego procesu: SessionId, OldProcessId, NewProcessId.
@@ -1394,12 +1429,20 @@ mod sys {
     /// Zmiana trybu ekranu: początek i koniec (mają tylko znacznik kanału).
     const WIN32K_MODE_START: u16 = 194;
     const WIN32K_MODE_STOP: u16 = 195;
+    /// Proces pobrał wejście z kolejki (63); Windows odczytał urządzenie (73,
+    /// DeviceType: 0 mysz, 1 klawiatura).
+    const WIN32K_INPUT_TAKEN: u16 = 63;
+    const WIN32K_DEVICE_READ: u16 = 73;
     const WIN32K_TRACING: u64 = 0x8000_0000_0000_0000;
     /// DXGI: przebudowa obrazu (ResizeBuffers 45/46) i pełny ekran (49/50).
     const DXGI_SWAP: [u16; 4] = [45, 46, 49, 50];
     /// DxgKrnl: kopia klatki do bufora DWM (Blit) i flip klasyczny (Flip).
     const DXGKRNL_BLIT: u16 = 166;
     const DXGKRNL_FLIP: u16 = 168;
+    /// DxgKrnl: wysyłka klatki wprost na ekran i przerwania karty o pokazaniu
+    /// (przy odświeżeniu i w trakcie rysowania ekranu).
+    const DXGKRNL_INDEPENDENT_FLIP: u16 = 266;
+    const DXGKRNL_SHOWN: [u16; 2] = [273, 382];
     /// Znaczniki opóźnienia gier z NVIDIA Reflex (biblioteka PCL, TraceLogging).
     const PCL: GUID = GUID::from_u128(0x0D216F06_82A6_4D49_BC4F_8F38AE56EFAB);
 
@@ -1440,13 +1483,14 @@ mod sys {
     }
 
     /// Włącza Win32k tylko dla zdarzeń ramek kompozycji (201, 301), aktywnego
-    /// okna (26) i trybu ekranu (194, 195) - filtr numerów zdarzeń;
+    /// okna (26), trybu ekranu (194, 195) i wejścia (63, 73) - filtr numerów zdarzeń;
     /// bez filtra słowo kluczowe "Updates" przysyłałoby też inne zdarzenia
     /// okien, które wywołanie zwrotne i tak pomija.
     fn enable_win32k(handle: CONTROLTRACE_HANDLE) {
-        const IDS: [u16; 5] = [WIN32K_SURFACE, WIN32K_TOKEN_STATE, WIN32K_FOCUS, WIN32K_MODE_START, WIN32K_MODE_STOP];
+        const IDS: [u16; 7] =
+            [WIN32K_SURFACE, WIN32K_TOKEN_STATE, WIN32K_FOCUS, WIN32K_MODE_START, WIN32K_MODE_STOP, WIN32K_INPUT_TAKEN, WIN32K_DEVICE_READ];
         if !enable_ids(handle, &WIN32K, WIN32K_KEYWORDS | WIN32K_TRACING, &IDS) {
-            let _ = unsafe { EnableTraceEx2(handle, &WIN32K, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, WIN32K_KEYWORDS, 0, 0, None) };
+            let _ = unsafe { EnableTraceEx2(handle, &WIN32K, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, 0x1000, 0, 0, None) };
         }
     }
 
@@ -1638,13 +1682,18 @@ mod sys {
         };
         if let Some(source) = source {
             if let Ok(mut c) = collector.lock() {
-                if source == Source::Api {
-                    c.context.latency.present(h.ProcessId, h.TimeStamp);
-                }
+                c.context.latency.present(h.ProcessId, h.TimeStamp, source == Source::Api);
                 c.add(h.ProcessId, source, h.TimeStamp);
                 c.context.sched.presented(h.ProcessId, h.ThreadId);
             }
             presenter(h.ThreadId).store(h.ThreadId, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        // Powrót z Present: początek pracy nad następną klatką.
+        if (h.ProviderId == DXGI && id == DXGI_PRESENT + 1) || (h.ProviderId == D3D9 && id == D3D9_PRESENT + 1) {
+            if let Ok(mut c) = collector.lock() {
+                c.context.latency.present_returned(h.ProcessId, h.TimeStamp);
+            }
             return;
         }
         if h.ProviderId == STORPORT {
@@ -1720,6 +1769,21 @@ mod sys {
             return;
         }
         if h.ProviderId == WIN32K {
+            if matches!(id, WIN32K_INPUT_TAKEN | WIN32K_DEVICE_READ) {
+                // Tylko mysz i klawiatura; pad i dotyk mają inne numery.
+                let device = id == WIN32K_DEVICE_READ;
+                if device && !matches!(u32_at(data, 0), Some(0 | 1)) {
+                    return;
+                }
+                if let Ok(mut c) = collector.lock() {
+                    if device {
+                        c.context.latency.device_read(h.TimeStamp);
+                    } else {
+                        c.context.latency.input_taken(h.ProcessId);
+                    }
+                }
+                return;
+            }
             if matches!(id, WIN32K_FOCUS | WIN32K_MODE_START | WIN32K_MODE_STOP) {
                 if let Ok(mut c) = collector.lock() {
                     if id != WIN32K_FOCUS {
@@ -1744,14 +1808,39 @@ mod sys {
                 } else if let Some(state) = field("NewState") {
                     let independent = field("IndependentFlip").is_some_and(|v| v != 0);
                     if let Some(pid) = c.context.display.state(luid, count as u32, bind, state, independent) {
-                        c.context.latency.displayed(pid, h.TimeStamp);
-                        c.context.sched.shown(pid, h.TimeStamp);
+                        for (pid, at) in c.context.flips.in_frame(pid, (luid, count as u32, bind), h.TimeStamp) {
+                            c.context.on_screen(pid, at);
+                        }
                     }
                 }
             }
             return;
         }
         if h.ProviderId == DXGKRNL {
+            // Klatka oddana karcie wprost na ekran i przerwanie o jej pokazaniu.
+            if id == DXGKRNL_INDEPENDENT_FLIP {
+                if let Some(layout) = event_layout(r) {
+                    let field = |name: &str| layout.uint(data, name);
+                    if let (Some(seq), Some(luid), Some(bind), Some(count)) =
+                        (field("SubmitSequence"), field("CompositionSurfaceLuid"), field("BindId"), field("PresentCount"))
+                    {
+                        if let Ok(mut c) = collector.lock() {
+                            c.context.flips.submitted(seq as u32, (luid, count as u32, bind));
+                        }
+                    }
+                }
+                return;
+            }
+            if DXGKRNL_SHOWN.contains(&id) {
+                for seq in crate::frame_flow::completed(data) {
+                    if let Ok(mut c) = collector.lock() {
+                        if let Some((pid, at)) = c.context.flips.shown(seq, h.TimeStamp) {
+                            c.context.on_screen(pid, at);
+                        }
+                    }
+                }
+                return;
+            }
             if matches!(id, DXGKRNL_BLIT | DXGKRNL_FLIP) {
                 if let Ok(mut c) = collector.lock() {
                     if id == DXGKRNL_FLIP {
@@ -2249,6 +2338,8 @@ pub struct Live {
     pub display: Option<crate::present_mode::Modes>,
     /// Opóźnienie: PC Latency (gry z NVIDIA Reflex) i Present → ekran.
     pub latency: Option<crate::latency::Summary>,
+    /// Co ograniczało grę: karta, procesor albo limit FPS.
+    pub limits: Option<crate::frame_flow::Limits>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
     /// Czekanie gry na procesor, pominięte odświeżenia ekranu, DPC/ISR przed zacięciami.
@@ -2537,6 +2628,7 @@ impl Meter {
             live.display = live.pid.and_then(|pid| c.context.display.modes(pid));
             live.audio = live.pid.and_then(|pid| c.procs.get(&pid)).map(|p| c.context.audio_gaps(p.hitches(), 1.0 / c.ms_per_tick)).filter(|a| a.total > 0);
             live.net = live.pid.and_then(|pid| c.context.net.summary(pid, c.ms_per_tick));
+            live.limits = live.pid.and_then(|pid| c.limits(pid));
             live.latency = live.pid.and_then(|pid| c.context.latency.summary(pid));
         }
         let mut game_dir = String::new();
@@ -2688,6 +2780,7 @@ impl Meter {
             unsigned: live.unsigned,
             display: live.display,
             latency: live.latency,
+            limits: live.limits,
             gpu_load: (self.gpu_load.1 >= 5).then(|| (self.gpu_load.0 / self.gpu_load.1 as f64) as f32),
             background: live.background,
             diag: live.diag,
@@ -3762,5 +3855,41 @@ mod gpu_busy_live {
             println!("moment {:.0} ms {:?}", (m.to - m.from) as f64 * c.ms_per_tick, m.what);
         }
         println!("przyczyny {:?}", c.causes(pid, &|_| "sterownik".into()));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod flow_live {
+    /// Opóźnienie, szarpanie i ograniczenie na Tune Marku (administrator):
+    /// `TC_ARGS="-ResX=640|-ResY=360|-windowed" cargo test fps_flow_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn fps_flow_live() {
+        let args: Vec<String> = std::env::var("TC_ARGS").unwrap_or_default().split('|').map(str::to_owned).collect();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut trace = None;
+        let t0 = std::time::Instant::now();
+        let _ = crate::tunemark::run_blocking_with(&stop, std::time::Duration::from_secs(120), &args, || {
+            let s = t0.elapsed().as_secs();
+            if s >= 18 && trace.is_none() {
+                trace = Some(super::Trace::start().expect("trace"));
+            }
+            if std::env::var("TC_MOUSE").is_ok() && trace.is_some() {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_MOVE};
+                for i in 0..20 {
+                    // SAFETY: ruch kursora o piksel w tę i z powrotem.
+                    unsafe { mouse_event(MOUSEEVENTF_MOVE, if i % 2 == 0 { 1 } else { -1 }, 0, 0, 0) };
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            stop.store(s >= 38, std::sync::atomic::Ordering::Relaxed);
+        });
+        let trace = trace.expect("Tune Mark skończył się za wcześnie");
+        let c = trace.collector.lock().unwrap();
+        for (pid, n) in c.counts() {
+            let s = super::stats(c.frames(pid));
+            println!("{pid}: {n} klatek, {:.0} FPS, płynność {:.2} ms, {:?}", s.avg, s.jitter_ms, c.limits(pid));
+            println!("   {:?}", c.context.latency.summary(pid));
+        }
     }
 }

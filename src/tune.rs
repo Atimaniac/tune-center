@@ -2427,8 +2427,8 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
             "Optimizations for windowed games (Windows 11)",
         ),
         desc: crate::i18n::tr(
-            "Gry DirectX 10 i 11 w oknie i w oknie bez ramki dostają nowoczesny model wyświetlania: mniejsze opóźnienie klatek, działające VRR (G-SYNC / FreeSync) i Auto HDR. To samo co przełącznik w Ustawieniach > System > Ekran > Grafika. Działa po ponownym uruchomieniu gry.",
-            "DirectX 10 and 11 games in windowed and borderless mode get the modern presentation model: lower frame latency, working VRR (G-SYNC / FreeSync) and Auto HDR. Same as the switch in Settings > System > Display > Graphics. Takes effect after restarting the game.",
+            "Gry DirectX 10 i 11 w oknie i w oknie bez ramki dostają nowoczesny model wyświetlania: mniejsze opóźnienie klatek, działające VRR (G-SYNC / FreeSync) i Auto HDR. To samo co przełącznik w Ustawieniach > System > Ekran > Grafika. Gry DirectX 12 mają to od razu. Działa po ponownym uruchomieniu gry; gdyby któraś źle działała, wyłącz to dla niej w tych samych Ustawieniach.",
+            "DirectX 10 and 11 games in windowed and borderless mode get the modern presentation model: lower frame latency, working VRR (G-SYNC / FreeSync) and Auto HDR. Same as the switch in Settings > System > Display > Graphics. DirectX 12 games have it already. Takes effect after restarting the game; if a game misbehaves, turn it off for that game in the same Settings page.",
         ),
         group: Group::Proven,
         restart: false,
@@ -2749,9 +2749,23 @@ fn revert_retired() {
     }
 }
 
+/// Program działa z pakietu (MSIX, np. Microsoft Store): zapis do rejestru
+/// użytkownika zostaje wtedy w pakiecie i Windows go nie widzi.
+#[cfg(windows)]
+fn packaged() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFullName(length: *mut u32, name: *mut u16) -> i32;
+    }
+    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+    let mut length = 0u32;
+    // SAFETY: pytanie o samą długość, bez bufora.
+    unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+}
+
 /// Pozycje zapisujące ustawienia użytkownika w HKEY_CURRENT_USER: Tryb gry,
 /// nagrywanie Game Bar, dane myszy dla okien w tle, Dynamic Lighting
-/// i optymalizacje gier w oknie.
+/// i (tylko w pakiecie) optymalizacje gier w oknie.
 ///
 /// Od 0.32.2 nie ma ich w zakładce TUNE: pakiet do Microsoft Store nie może
 /// zapisywać do rejestru użytkownika (zapis jest wirtualizowany w pakiecie),
@@ -2761,7 +2775,7 @@ fn revert_retired() {
 #[cfg(windows)]
 fn user_registry_item(key: &str) -> bool {
     // SystemResponsiveness: pozycja wycofana - brak pomiarów korzyści.
-    key == "windowed_games"
+    (key == "windowed_games" && packaged())
         || key == "responsiveness"
         || REG_TWEAKS
             .iter()
@@ -3669,5 +3683,18 @@ mod dx_tests {
         );
         assert_eq!(with(&on, "SwapEffectUpgradeEnable", None), t);
         assert_eq!(with("", "A", Some("1")), "A=1;");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod listed {
+    /// Optymalizacje gier w oknie są na liście poza pakietem; pozostałe
+    /// wycofane pozycje użytkownika nadal można tylko cofnąć.
+    #[test]
+    fn windowed_games_are_back() {
+        assert!(!super::packaged());
+        assert!(!super::user_registry_item("windowed_games"));
+        assert!(super::user_registry_item("game_mode") && super::user_registry_item("responsiveness"));
+        assert!(super::set("game_mode", true).is_err());
     }
 }

@@ -43,19 +43,21 @@ only in memory.
 | GPU benchmark download: when you click *Download GPU test* in BENCH | `github.com` (repository `Atimaniac/tunemark`) | A request for the benchmark's description file and package, with the header `User-Agent: TuneCenter` |
 | NVIDIA driver check: about 30 seconds after startup and every 6 hours | `www.nvidia.com`, `gfwsl.geforce.com` | A request for the list of NVIDIA products, then the product identifier of your graphics card model and the Windows version family |
 | NVIDIA driver download: when you click install | `download.nvidia.com` | A request for the driver package |
+| Internet test: when you click *Start* under *Internet under load* (TUNE → Hardware tests) | `speed.cloudflare.com`, `1.1.1.1` (Cloudflare) | Download requests and zero-filled data sent up (up to 360 MB each way), with the header `User-Agent: TuneCenter`, plus ordinary pings |
 | Installation, only for missing components | Microsoft `winget` sources | Requests to install or update PawnIO, if you select it |
 
 As with any internet connection, these servers see your IP address. The
 requests contain no user name, computer name, serial numbers or other
-identifiers. GitHub, NVIDIA and Microsoft process these requests under their
+identifiers. GitHub, NVIDIA, Cloudflare and Microsoft process these requests under their
 own privacy policies:
 
 - GitHub: https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement
 - NVIDIA: https://www.nvidia.com/en-us/about-nvidia/privacy-policy/
+- Cloudflare: https://www.cloudflare.com/privacypolicy/
 - Microsoft: https://privacy.microsoft.com/privacystatement
 
 You can turn off both checks in OPTIONS. With both off, the program makes no
-internet connections.
+internet connections except those you start yourself with a button.
 
 While an FPS measurement runs, the program also asks your own router every
 250 ms whether it answers (an ordinary ping). This stays inside your home
