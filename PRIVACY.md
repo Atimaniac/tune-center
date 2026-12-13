@@ -57,6 +57,10 @@ own privacy policies:
 You can turn off both checks in OPTIONS. With both off, the program makes no
 internet connections.
 
+While an FPS measurement runs, the program also asks your own router every
+250 ms whether it answers (an ordinary ping). This stays inside your home
+network and contains no data.
+
 ## Compatibility and crash reports
 
 The compatibility check only reads data and writes

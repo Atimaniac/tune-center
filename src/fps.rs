@@ -267,9 +267,11 @@ pub struct Context {
     pub memory: Option<MemoryPeak>,
     /// Procesy mocno zajmujące procesor w kolejnych odcinkach pomiaru.
     cpu: Vec<CpuSample>,
+    /// Wszystkie odcinki pomiaru, także te bez niczego w `cpu`.
+    samples: usize,
     /// Długie odczyty z dysku: koniec, czas w ms, wątek, proces (0 - jeszcze
-    /// nieustalony).
-    slow_io: Vec<(i64, f32, u32, u32)>,
+    /// nieustalony), numer zlecenia.
+    slow_io: Vec<(i64, f32, u32, u32, u64)>,
     /// Ile wpisów `slow_io` ma już ustalony proces.
     io_resolved: usize,
     /// Ostrzeżenia i błędy z dziennika Windows zapisane w trakcie pomiaru.
@@ -292,7 +294,35 @@ pub struct Context {
     /// Rozpoczęte przebudowy obrazu (proces, wątek) i zmiana trybu ekranu.
     swap_open: HashMap<(u32, u32), i64>,
     mode_open: Option<i64>,
+    /// Przerwy w odpowiedziach routera i ponowne wysyłki TCP.
+    pub net: crate::hitch_net::Net,
+    /// Pamięć RAM zabrana procesowi: od, do, proces, MB.
+    trims: Vec<(i64, i64, u32, u32)>,
+    /// Przenoszenie danych w pamięci karty graficznej (chwile).
+    moves: Vec<i64>,
+    /// Szukanie shaderów w pamięci podręcznej Direct3D 12: chwila, proces,
+    /// szukane i nieznalezione.
+    lookups: Vec<(i64, u32, u32, u32)>,
+    /// Okresy, w których na żadnym rdzeniu nic się nie działo (od, do).
+    freezes: Vec<(i64, i64)>,
+    /// Chwile, w których Windows zgubił zdarzenia - cisza nic wtedy nie znaczy.
+    lost: Vec<i64>,
+    /// Przerwy w dźwięku samego urządzenia audio.
+    audio: Vec<i64>,
+    /// Czas pracy dysku nad operacjami od 1 ms: koniec, ms, numer zlecenia.
+    device_io: Vec<(i64, f32, u64)>,
 }
+
+/// Przerwy w dźwięku w trakcie pomiaru: wszystkie i w chwili zacięcia.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioGaps {
+    pub total: u32,
+    pub with_hitch: u32,
+}
+
+/// Cisza na wszystkich rdzeniach od tylu ms to zatrzymanie komputera.
+#[cfg(windows)]
+const FREEZE_MS: f64 = 10.0;
 
 /// Ustalony powód ograniczenia szybkości procesora.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,12 +542,104 @@ impl Context {
         }
     }
 
+    /// Windows zabrał procesowi `mb` pamięci RAM w odcinku `from..to`.
+    pub fn trimmed(&mut self, from: i64, to: i64, pid: u32, mb: u32) {
+        crate::stutter::push_recent(&mut self.trims, (from, to, pid, mb), 10_000);
+    }
+
+    /// Sterownik pamięci karty zaczął przenosić zasób w inne miejsce.
+    pub fn vram_moved(&mut self, at: i64) {
+        crate::stutter::push_recent(&mut self.moves, at, 1_000_000);
+    }
+
+    /// Wynik szukania shaderów potoku w pamięci podręcznej.
+    pub fn looked_up(&mut self, at: i64, pid: u32, wanted: u32, missed: u32) {
+        if wanted > 0 {
+            crate::stutter::push_recent(&mut self.lookups, (at, pid, wanted, missed), 1_000_000);
+        }
+    }
+
+    /// Na żadnym rdzeniu nic się nie działo od `from` do `to`.
+    pub fn frozen(&mut self, from: i64, to: i64) {
+        crate::stutter::push_recent(&mut self.freezes, (from, to), 10_000);
+    }
+
+    /// Windows zgubił zdarzenia.
+    pub fn events_lost(&mut self, at: i64) {
+        crate::stutter::push_recent(&mut self.lost, at, 10_000);
+    }
+
+    pub fn audio_gap(&mut self, at: i64) {
+        crate::stutter::push_recent(&mut self.audio, at, 100_000);
+    }
+
+    /// Dysk pracował nad zleceniem `irp` przez `ms`.
+    pub fn device_io(&mut self, end: i64, ms: f32, irp: u64) {
+        crate::stutter::push_recent(&mut self.device_io, (end, ms, irp), 500_000);
+    }
+
+    /// Przerwy w dźwięku; `hitches` - (koniec, ms) zacięć, po kolei.
+    pub fn audio_gaps(&self, hitches: &[(i64, f32)], ticks_per_ms: f64) -> AudioGaps {
+        // Bufor dźwięku opróżnia się chwilę po zatrzymaniu.
+        let near = (100.0 * ticks_per_ms) as i64;
+        let hit = |at: i64| {
+            let i = hitches.partition_point(|h| h.0 + near < at);
+            hitches.get(i).is_some_and(|(end, ms)| end - (*ms as f64 * ticks_per_ms) as i64 <= at)
+        };
+        AudioGaps { total: self.audio.len() as u32, with_hitch: self.audio.iter().filter(|at| hit(**at)).count() as u32 }
+    }
+
+    /// Cały komputer stał przez co najmniej 30 % okna zacięcia.
+    fn stopped(&self, start: i64, end: i64, ticks_per_ms: f64) -> bool {
+        let near = (2000.0 * ticks_per_ms) as i64;
+        if self.lost.iter().any(|t| *t >= start - near && *t <= end + near) {
+            return false;
+        }
+        let still: i64 = self.freezes.iter().map(|(a, b)| ((*b).min(end) - (*a).max(start)).max(0)).sum();
+        still > 0 && still * 10 >= (end - start) * 3
+    }
+
+    /// Wszystkie shadery szukane przez grę w oknie były już gotowe; `None` -
+    /// Direct3D nie podał wyniku szukania.
+    fn shaders_ready(&self, pid: u32, start: i64, end: i64) -> Option<bool> {
+        let mut seen = self.lookups.iter().filter(|l| l.1 == pid && l.0 >= start && l.0 <= end).peekable();
+        seen.peek()?;
+        Some(seen.all(|l| l.3 == 0))
+    }
+
+    /// Czas samego dysku w odczycie, który skończył się w `end` i trwał `ms`
+    /// razem z kolejką; `None` - brak pary.
+    fn device_ms(&self, end: i64, ms: f32, irp: u64, ticks_per_ms: f64) -> Option<f32> {
+        // Dysk kończy przed zgłoszeniem odczytu, najwcześniej na jego początku.
+        let from = end - ((ms as f64 + 1.0) * ticks_per_ms) as i64;
+        let to = end + ticks_per_ms as i64;
+        self.device_io.iter().filter(|d| d.2 == irp && d.0 >= from && d.0 <= to).map(|d| d.1).reduce(f32::max)
+    }
+
+    /// Czy w oknie przenoszono dane w pamięci karty wyraźnie częściej niż
+    /// zwykle (co najmniej 4 razy i 5 razy gęściej niż w całym pomiarze).
+    fn vram_moving(&self, start: i64, end: i64) -> bool {
+        let inside = self.moves.iter().filter(|t| **t >= start && **t <= end).count() as f64;
+        let (Some(first), Some(last)) = (self.moves.first(), self.moves.last()) else { return false };
+        let usual = self.moves.len() as f64 * (end - start) as f64 / (last - first).max(end - start).max(1) as f64;
+        // Krótka seria to cały zapis: nie ma z czym porównać.
+        inside >= 4.0 && (inside >= usual * 5.0 || inside == self.moves.len() as f64)
+    }
+
     /// Procesy zajmujące procesor w odcinku pomiaru (tylko odcinki, w
     /// których któryś proces coś znaczył).
     pub fn cpu_sample(&mut self, sample: CpuSample) {
+        self.samples += 1;
         if (!sample.top.is_empty() || !sample.known.is_empty()) && self.cpu.len() < 400_000 {
             self.cpu.push(sample);
         }
+    }
+
+    /// Program z katalogu pracował w co najmniej połowie całego pomiaru: to,
+    /// że pracował też w chwili zacięcia, niczego wtedy nie dowodzi.
+    fn always_active(&self, name: &str) -> bool {
+        let active = self.cpu.iter().filter(|s| s.known.iter().any(|h| h.name == name)).count();
+        self.samples >= 20 && active * 2 >= self.samples
     }
 
     /// Programy w tle z katalogu `hitch_apps` działające teraz.
@@ -535,9 +657,9 @@ impl Context {
     }
 
     /// Odczyt z dysku trwający `ms`, zlecony przez wątek `tid`.
-    pub fn slow_read(&mut self, end: i64, ms: f32, tid: u32) {
+    pub fn slow_read(&mut self, end: i64, ms: f32, tid: u32, irp: u64) {
         if (SLOW_READ_MS..60_000.0).contains(&ms) && self.slow_io.len() < 1_000_000 {
-            self.slow_io.push((end, ms, tid, 0));
+            self.slow_io.push((end, ms, tid, 0, irp));
         }
     }
 
@@ -669,6 +791,24 @@ pub enum Cause {
     /// Wątek gry był gotowy do pracy, ale czekał na procesor - zajmował go inny
     /// program (nazwa pliku), a pusty tekst: rdzeń budził się z uśpienia.
     Starved(String),
+    /// Wczytywanie gotowych shaderów z pamięci podręcznej (bez kompilacji).
+    ShaderLoad,
+    /// Na żadnym rdzeniu procesora nic się nie działo: stał cały komputer.
+    Freeze,
+    /// Odczyt gry czekał w kolejce Windows, sam dysk odpowiadał szybko.
+    DiskQueue,
+    /// Przerwa w sieci: router nie odpowiadał albo gra wysyłała pakiety ponownie.
+    Network,
+    /// Wątek gry oddający klatki sam liczył przez większość klatki.
+    GameWork,
+    /// Wątek gry oddający klatki czekał na inny wątek tej samej gry.
+    GameWait,
+    /// Wątek gry czekał, aż obudzi go inny program (nazwa pliku).
+    WaitedFor(String),
+    /// Windows zabrał grze pamięć RAM, która potem musiała wrócić.
+    Trimmed,
+    /// Sterownik przenosił dane w pamięci karty graficznej.
+    VramMove,
     /// Pracował program w tle znany z powodowania zacięć (RGB, monitorowanie
     /// sprzętu, nagrywanie, launcher, ukryta aplikacja WWW) - nazwa produktu.
     Background(String),
@@ -711,9 +851,14 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
         }
     }
 
+    // Cały komputer stał: żaden program ani sterownik nie jest wtedy winny.
+    if ctx.stopped(start, end, ticks_per_ms) {
+        return Cause::Freeze;
+    }
     // Pamięć podręczna shaderów: zapis lub odczyt przez grę w tym oknie.
+    let shader = || if ctx.shaders_ready(pid, start, end) == Some(true) { Cause::ShaderLoad } else { Cause::Shader };
     if ctx.io.iter().any(|(t, p, _, kind)| *kind == Io::Shader && *p == pid && inside(*t)) {
-        return Cause::Shader;
+        return shader();
     }
     // Część operacji `(koniec, czas ms)` przypadająca na okno, w ms.
     let overlap = |op_end: i64, op_ms: f32| {
@@ -729,11 +874,14 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     // 5 ms i 20 % klatki.
     let compiling: f32 = ctx.psos.iter().filter(|p| p.2 == pid).map(|p| overlap(p.0, p.1)).sum();
     if compiling >= 5.0 && compiling >= ms * 0.2 {
-        return Cause::Shader;
+        return shader();
     }
     // Pamięć karty: sterownik wyrzucał z niej zasoby gry.
     if ctx.vram.iter().any(|(t, p)| *p == pid && inside(*t)) {
         return Cause::Vram;
+    }
+    if ctx.vram_moving(start, end) {
+        return Cause::VramMove;
     }
     // Dysk bez odpowiedzi albo urządzenie blokujące sterowniki.
     for m in moments() {
@@ -792,6 +940,11 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     // Pamięć: twarde błędy stron przy niedoborze pamięci albo kompresja
     // pamięci zajmująca procesor; samo stronicowanie od 30 błędów stron.
     let faults = ctx.faults.iter().filter(|t| inside(**t)).count();
+    // Pamięć zabrana grze wraca przez błędy stron jeszcze przez chwilę (2 s).
+    let returning = (2000.0 * ticks_per_ms) as i64;
+    if ctx.trims.iter().any(|t| t.2 == pid && touches(t.0, t.1 + returning)) {
+        return Cause::Trimmed;
+    }
     let short = ctx.low_memory.iter().any(|(from, to)| touches(*from, *to));
     if (faults >= 10 && short) || hogs().any(|(_, h)| h.name.eq_ignore_ascii_case(MEMORY_COMPRESSION) && h.cores >= 0.5) {
         return Cause::LowMemory;
@@ -801,9 +954,13 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     }
     // Wolny dysk: odczyt zlecony przez grę trwał w oknie co najmniej 8 ms i
     // 20 % klatki (odczyty równoległe nie sumują się).
-    let waiting = ctx.slow_io.iter().filter(|io| io.3 == pid).map(|io| overlap(io.0, io.1)).fold(0.0f32, f32::max);
-    if waiting >= 8.0 && waiting >= ms * 0.2 {
-        return Cause::SlowDisk;
+    let waiting = ctx.slow_io.iter().filter(|io| io.3 == pid).map(|io| (overlap(io.0, io.1), io)).max_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((_, io)) = waiting.filter(|w| w.0 >= 8.0 && w.0 >= ms * 0.2) {
+        // Dysk zajmował najwyżej trzecią część czasu odczytu: reszta to kolejka.
+        return match ctx.device_ms(io.0, io.1, io.4, ticks_per_ms) {
+            Some(device) if device * 3.0 <= io.1 => Cause::DiskQueue,
+            _ => Cause::SlowDisk,
+        };
     }
     // Przejście między oknem gry a innym programem (z zapasem 100 ms).
     let near = (100.0 * ticks_per_ms) as i64;
@@ -813,6 +970,10 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
         _ => None,
     }) {
         return Cause::Focus(ctx.sched.name(other));
+    }
+    // Sieć: przerwa w odpowiedziach routera albo ponowne wysyłki gry.
+    if ctx.net.explains(pid, start, end, ticks_per_ms) {
+        return Cause::Network;
     }
     // Dysk: gra czytała co najmniej 4 MiB albo zapisała 256 KiB.
     let bytes = |want: Io| ctx.io.iter().filter(|(t, p, _, kind)| *kind == want && *p == pid && inside(*t)).map(|x| x.2).sum::<u64>();
@@ -866,12 +1027,18 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
         .iter()
         .filter(|s| touches(s.from, s.to))
         .flat_map(|s| s.known.iter())
-        .filter(|h| h.pid != pid)
+        .filter(|h| h.pid != pid && !ctx.always_active(&h.name))
         .max_by(|a, b| a.cores.total_cmp(&b.cores).then(b.name.cmp(&a.name)))
     {
         return Cause::Background(h.name.clone());
     }
-    Cause::Unknown
+    // Nic z zewnątrz: co robił wątek gry oddający klatki.
+    match ctx.sched.own(pid, start, end, ticks_per_ms) {
+        Some(crate::stutter::Own::Worked) => Cause::GameWork,
+        Some(crate::stutter::Own::Waited) => Cause::GameWait,
+        Some(crate::stutter::Own::For(name)) => Cause::WaitedFor(name),
+        None => Cause::Unknown,
+    }
 }
 
 /// Zestawienie przyczyn od najczęstszej.
@@ -1069,6 +1236,12 @@ pub struct Run {
     /// Zacięcia powtarzające się w równych odstępach.
     #[serde(default)]
     pub rhythm: Option<crate::hitch_rhythm::Rhythm>,
+    /// Router i ponowne wysyłki pakietów gry w trakcie pomiaru.
+    #[serde(default)]
+    pub net: Option<crate::hitch_net::Summary>,
+    /// Przerwy w dźwięku urządzenia audio.
+    #[serde(default)]
+    pub audio: Option<AudioGaps>,
     /// Silnik gry (i API grafiki), jeśli udało się go rozpoznać.
     #[serde(default)]
     pub engine: String,
@@ -1169,6 +1342,36 @@ mod sys {
     /// VidMmProcessDemotedCommitmentChange: Commitment, OldCommitment,
     /// pDxgAdapter, ProcessId - ile zasobów procesu leży poza pamięcią karty.
     const DXGKRNL_DEMOTED: u16 = 370;
+    /// Początek przenoszenia zasobu w pamięci karty (MigrateAllocation).
+    const DXGKRNL_MIGRATE: u16 = 47;
+
+    /// Microsoft-Windows-Kernel-Network: ponowna wysyłka TCP po IPv4 (14) i
+    /// IPv6 (30); pierwsze pole - proces.
+    const KERNEL_NETWORK: GUID = GUID::from_u128(0x7DD42A49_5329_4832_8DFD_43D979153A88);
+    const NETWORK_KEYWORDS: u64 = 0x10 | 0x20;
+    const NETWORK_RESENT: [u16; 2] = [14, 30];
+
+    /// Wynik szukania shaderów w pamięci podręcznej (tworzenie potoku, obiektu
+    /// stanu i dokładanie do niego): osiem liczb u32 - szukane wymagane,
+    /// znalezione w bazie gry, znalezione w pamięci podręcznej...
+    const D3D12_LOOKUPS: std::ops::RangeInclusive<u16> = 161..=163;
+
+    /// Microsoft-Windows-StorPort, zdarzenie 201: czas pracy dysku nad
+    /// zleceniem (100 ns), numer zlecenia w sterowniku i - na bajcie 18 -
+    /// numer zlecenia, które wydał system.
+    const STORPORT: GUID = GUID::from_u128(0xC4636A1E_7986_4646_BF10_7BC3B4A76E8E);
+    const STORPORT_KEYWORDS: u64 = 0x10_0000;
+    const STORPORT_DONE: u16 = 201;
+
+    /// Microsoft-Windows-Audio: przerwy po stronie urządzenia (19, 36, 37, 41,
+    /// 48, 49) i silnika dźwięku (142). Przerwy po stronie programów są
+    /// pomijane - gra, która sama stanęła, też przestaje podawać dźwięk.
+    const AUDIO: GUID = GUID::from_u128(0xAE4BD3BE_F36F_45B6_8D21_BDD6FB832853);
+    const AUDIO_KEYWORDS: u64 = 0x1000_0000_0000_0000 | 0x0400_0000_0000_0000 | 0x0200_0000_0000_0000;
+    const AUDIO_GAPS: [u16; 7] = [19, 36, 37, 41, 48, 49, 142];
+
+    /// Zgubione zdarzenia sesji (RT_LostEvent).
+    const LOST_EVENTS: GUID = GUID::from_u128(0x6A399AE0_4BC6_4DE9_870B_3657F8947E7E);
     /// Microsoft-Windows-Direct3D12, słowo kluczowe "APIs": tworzenie potoku
     /// graficznego (155 start, 156 stop) i obiektu stanu (157, 158).
     const D3D12: GUID = GUID::from_u128(0x5D8087DD_3A9B_4F56_90DF_49196CDC4F11);
@@ -1241,16 +1444,20 @@ mod sys {
     /// bez filtra słowo kluczowe "Updates" przysyłałoby też inne zdarzenia
     /// okien, które wywołanie zwrotne i tak pomija.
     fn enable_win32k(handle: CONTROLTRACE_HANDLE) {
+        const IDS: [u16; 5] = [WIN32K_SURFACE, WIN32K_TOKEN_STATE, WIN32K_FOCUS, WIN32K_MODE_START, WIN32K_MODE_STOP];
+        if !enable_ids(handle, &WIN32K, WIN32K_KEYWORDS | WIN32K_TRACING, &IDS) {
+            let _ = unsafe { EnableTraceEx2(handle, &WIN32K, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, WIN32K_KEYWORDS, 0, 0, None) };
+        }
+    }
+
+    /// Włącza dostawcę tylko dla zdarzeń o podanych numerach.
+    fn enable_ids(handle: CONTROLTRACE_HANDLE, provider: &GUID, keywords: u64, list: &[u16]) -> bool {
         use windows::Win32::System::Diagnostics::Etw::{ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_FILTER_DESCRIPTOR};
         const EVENT_FILTER_TYPE_EVENT_ID: u32 = 0x8000_0200;
         // EVENT_FILTER_EVENT_ID: FilterIn, Reserved, Count, Events[].
-        const IDS: [u16; 5] = [WIN32K_SURFACE, WIN32K_TOKEN_STATE, WIN32K_FOCUS, WIN32K_MODE_START, WIN32K_MODE_STOP];
-        let mut ids = [0u8; 4 + 2 * IDS.len()];
-        ids[0] = 1;
-        ids[2..4].copy_from_slice(&(IDS.len() as u16).to_le_bytes());
-        for (i, id) in IDS.iter().enumerate() {
-            ids[4 + 2 * i..6 + 2 * i].copy_from_slice(&id.to_le_bytes());
-        }
+        let mut ids = vec![1u8, 0];
+        ids.extend((list.len() as u16).to_le_bytes());
+        ids.extend(list.iter().flat_map(|id| id.to_le_bytes()));
         let mut filter = EVENT_FILTER_DESCRIPTOR { Ptr: ids.as_ptr() as u64, Size: ids.len() as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
         let params = ENABLE_TRACE_PARAMETERS {
             Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
@@ -1258,11 +1465,7 @@ mod sys {
             FilterDescCount: 1,
             ..Default::default()
         };
-        let code =
-            unsafe { EnableTraceEx2(handle, &WIN32K, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, WIN32K_KEYWORDS | WIN32K_TRACING, 0, 0, Some(&params)) }.0;
-        if code != 0 {
-            let _ = unsafe { EnableTraceEx2(handle, &WIN32K, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, WIN32K_KEYWORDS, 0, 0, None) };
-        }
+        unsafe { EnableTraceEx2(handle, provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, keywords, 0, 0, Some(&params)) }.0 == 0
     }
 
 
@@ -1403,6 +1606,14 @@ mod sys {
         Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?))
     }
 
+    /// Wątki oddające ostatnio klatki - miejsce w tablicy wynika z numeru
+    /// wątku, więc sprawdzenie przy każdym przełączeniu kontekstu jest tanie.
+    static PRESENTERS: [std::sync::atomic::AtomicU32; 64] = [const { std::sync::atomic::AtomicU32::new(0) }; 64];
+
+    fn presenter(tid: u32) -> &'static std::sync::atomic::AtomicU32 {
+        &PRESENTERS[(tid / 4) as usize % PRESENTERS.len()]
+    }
+
     unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
         let r = unsafe { &*record };
         if r.UserContext.is_null() {
@@ -1431,6 +1642,43 @@ mod sys {
                     c.context.latency.present(h.ProcessId, h.TimeStamp);
                 }
                 c.add(h.ProcessId, source, h.TimeStamp);
+                c.context.sched.presented(h.ProcessId, h.ThreadId);
+            }
+            presenter(h.ThreadId).store(h.ThreadId, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if h.ProviderId == STORPORT {
+            if let (STORPORT_DONE, Some(time), Some(own)) = (id, u64_at(data, 0), u64_at(data, 8)) {
+                let ms = (time as f64 / 10_000.0) as f32;
+                // Krótkie operacje odrzucamy przed wzięciem blokady.
+                if ms >= 0.2 && ms < 60_000.0 {
+                    let irp = u64_at(data, 18).filter(|i| *i != 0).unwrap_or(own);
+                    if let Ok(mut c) = collector.lock() {
+                        c.context.device_io(h.TimeStamp, ms, irp);
+                    }
+                }
+            }
+            return;
+        }
+        if h.ProviderId == AUDIO {
+            if AUDIO_GAPS.contains(&id) {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.audio_gap(h.TimeStamp);
+                }
+            }
+            return;
+        }
+        if h.ProviderId == LOST_EVENTS {
+            if let Ok(mut c) = collector.lock() {
+                c.context.events_lost(h.TimeStamp);
+            }
+            return;
+        }
+        if h.ProviderId == KERNEL_NETWORK {
+            if let (true, Some(pid)) = (NETWORK_RESENT.contains(&id), u32_at(data, 0)) {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.net.resent(h.TimeStamp, pid);
+                }
             }
             return;
         }
@@ -1453,9 +1701,13 @@ mod sys {
         if h.ProviderId == D3D12 {
             if let Ok(mut c) = collector.lock() {
                 c.context.raw[0] += 1;
-                if matches!(id, 155..=158) {
+                if matches!(id, 155..=160) {
                     let per_tick = c.ms_per_tick;
                     c.context.pso(h.TimeStamp, h.ProcessId, h.ThreadId, id % 2 == 1, per_tick);
+                } else if D3D12_LOOKUPS.contains(&id) {
+                    if let (Some(wanted), Some(game), Some(cache)) = (u32_at(data, 0), u32_at(data, 4), u32_at(data, 8)) {
+                        c.context.looked_up(h.TimeStamp, h.ProcessId, wanted, wanted.saturating_sub(game.saturating_add(cache)));
+                    }
                 }
             }
             return;
@@ -1553,6 +1805,12 @@ mod sys {
                 }
                 return;
             }
+            if id == DXGKRNL_MIGRATE {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.vram_moved(h.TimeStamp);
+                }
+                return;
+            }
             if id == DXGKRNL_DEMOTED {
                 if let (Some(now), Some(old)) = (u64_at(data, 0), u64_at(data, 8)) {
                     let pid = u32_at(data, 24).filter(|p| *p != 0).unwrap_or(h.ProcessId);
@@ -1623,17 +1881,42 @@ mod sys {
 
         // Jądro: twarde błędy stron oraz DPC/ISR (czas wejścia, adres procedury).
         let opcode = h.EventDescriptor.Opcode;
+        // Cisza na wszystkich rdzeniach: w trakcie gry przełączenia wątków i
+        // procedury DPC przychodzą wiele razy na milisekundę. Liczą się tylko
+        // zdarzenia jądra - inne (np. DXGI) przychodzą raz na klatkę.
+        if h.ProviderId == THREAD || h.ProviderId == PERF_INFO {
+            thread_local! {
+                static LAST: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+            }
+            let last = LAST.with(|l| l.replace(l.get().max(h.TimeStamp)));
+            let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+            let gap = (h.TimeStamp - last) as f64 * per_tick;
+            if last != 0 && (super::FREEZE_MS..10_000.0).contains(&gap) {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.frozen(last, h.TimeStamp);
+                }
+            }
+        }
         if h.ProviderId == THREAD {
             // Tysiące zdarzeń na sekundę: mapa gotowych wątków jest w pamięci
             // wątku odbierającego (zdarzenia sesji przychodzą po kolei), a
             // blokada zbieracza tylko przy długim czekaniu.
             thread_local! {
-                // Wątek gotowy do pracy: od kiedy i kto go wybudził (proces).
-                static READY: std::cell::RefCell<HashMap<u32, (i64, u32)>> = std::cell::RefCell::new(HashMap::new());
+                // Wątek gotowy do pracy: od kiedy.
+                static READY: std::cell::RefCell<HashMap<u32, i64>> = std::cell::RefCell::new(HashMap::new());
+                // Wątek działający teraz na każdym rdzeniu - zdarzenia jądra nie
+                // podają, kto wybudził wątek.
+                static CURRENT: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+                // Kto ostatnio zajmował każdy rdzeń i jak długo.
+                static CORES: std::cell::RefCell<Vec<crate::stutter::Core>> = const { std::cell::RefCell::new(Vec::new()) };
+                // Praca wątków oddających klatki: od kiedy i do kiedy (sąsiednie
+                // odcinki sklejone; 0 - właśnie pracuje).
+                static RUN: std::cell::RefCell<HashMap<u32, (i64, i64)>> = std::cell::RefCell::new(HashMap::new());
                 // Wątek, który oddał procesor, czekając na coś: od kiedy i na co.
                 static OUT: std::cell::RefCell<HashMap<u32, (i64, u8)>> = std::cell::RefCell::new(HashMap::new());
             }
             let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+            let cpu = unsafe { r.BufferContext.Anonymous.ProcessorIndex } as usize;
             match opcode {
                 OP_READY => {
                     let Some(tid) = u32_at(data, 0) else { return };
@@ -1642,20 +1925,67 @@ mod sys {
                         if r.len() > 200_000 {
                             r.clear();
                         }
-                        r.entry(tid).or_insert((h.TimeStamp, h.ProcessId));
+                        r.entry(tid).or_insert(h.TimeStamp);
                     });
                     // Czekanie na zdarzenie: od oddania procesora do wybudzenia.
                     if let Some((out, reason)) = OUT.with(|o| o.borrow_mut().remove(&tid)) {
                         let ms = ((h.TimeStamp - out) as f64 * per_tick) as f32;
                         if (crate::stutter::BLOCK_MS..1000.0).contains(&ms) {
+                            // Flaga 1: wybudzenie z procedury DPC - wątek na tym
+                            // rdzeniu nie ma z nim nic wspólnego.
+                            let interrupt = data.get(6).is_none_or(|f| f & 1 != 0);
+                            let waker = if interrupt { 0 } else { CURRENT.with(|c| c.borrow().get(cpu).copied().unwrap_or(0)) };
                             if let Ok(mut c) = collector.lock() {
-                                c.context.sched.block(crate::stutter::Block { at: h.TimeStamp, ms, tid, reason, readier: h.ProcessId, pid: 0 });
+                                c.context.sched.block(crate::stutter::Block { at: h.TimeStamp, ms, tid, reason, waker, readier: 0, pid: 0 });
                             }
                         }
                     }
                 }
                 OP_CSWITCH => {
                     let (Some(new), Some(old)) = (u32_at(data, 0), u32_at(data, 4)) else { return };
+                    if cpu < 4096 {
+                        CURRENT.with(|c| {
+                            let mut c = c.borrow_mut();
+                            if c.len() <= cpu {
+                                c.resize(cpu + 1, 0);
+                            }
+                            c[cpu] = new;
+                        });
+                        CORES.with(|c| {
+                            let mut c = c.borrow_mut();
+                            if c.len() <= cpu {
+                                c.resize(cpu + 1, Default::default());
+                            }
+                            c[cpu].switched(old, h.TimeStamp);
+                        });
+                    }
+                    // Praca wątków oddających klatki (przerwy do 0,5 ms sklejone).
+                    let presents = |tid: u32| tid != 0 && presenter(tid).load(std::sync::atomic::Ordering::Relaxed) == tid;
+                    if presents(old) {
+                        RUN.with(|r| {
+                            r.borrow_mut().entry(old).and_modify(|s| s.1 = h.TimeStamp);
+                        });
+                    }
+                    if presents(new) {
+                        let done = RUN.with(|r| {
+                            let mut r = r.borrow_mut();
+                            if r.len() > 1000 {
+                                r.clear();
+                            }
+                            let s = r.entry(new).or_insert((h.TimeStamp, 0));
+                            if s.1 != 0 && (h.TimeStamp - s.1) as f64 * per_tick > 0.5 {
+                                let done = *s;
+                                *s = (h.TimeStamp, 0);
+                                return Some(done);
+                            }
+                            None
+                        });
+                        if let Some((from, to)) = done.filter(|s| (s.1 - s.0) as f64 * per_tick >= 1.0) {
+                            if let Ok(mut c) = collector.lock() {
+                                c.context.sched.ran(from, to, new);
+                            }
+                        }
+                    }
                     // Stary wątek przechodzi w czekanie (stan 5): zapamiętujemy powód.
                     if data.get(14) == Some(&5) && old != crate::stutter::IDLE {
                         let reason = data.get(12).copied().unwrap_or(0);
@@ -1667,15 +1997,15 @@ mod sys {
                             o.insert(old, (h.TimeStamp, reason));
                         });
                     }
-                    let Some((readied, readier)) = READY.with(|r| r.borrow_mut().remove(&new)) else { return };
+                    let Some(readied) = READY.with(|r| r.borrow_mut().remove(&new)) else { return };
                     let ms = ((h.TimeStamp - readied) as f64 * per_tick) as f32;
                     if (crate::stutter::WAIT_MS..1000.0).contains(&ms) {
                         let cstate = data.get(10).copied().unwrap_or(0);
+                        let taker = CORES.with(|c| c.borrow().get(cpu).and_then(|c| c.holder(readied, h.TimeStamp))).unwrap_or(old);
                         if let Ok(mut c) = collector.lock() {
-                            c.context.sched.wait(crate::stutter::Wait { at: h.TimeStamp, ms, tid: new, taker: old, cstate, pid: 0, taker_pid: 0 });
+                            c.context.sched.wait(crate::stutter::Wait { at: h.TimeStamp, ms, tid: new, taker, cstate, pid: 0, taker_pid: 0 });
                         }
                     }
-                    let _ = readier;
                 }
                 _ => {}
             }
@@ -1688,7 +2018,7 @@ mod sys {
                 let ms = (ticks as f64 * per_tick) as f32;
                 if ms >= super::SLOW_READ_MS {
                     if let Ok(mut c) = collector.lock() {
-                        c.context.slow_read(h.TimeStamp, ms, u32_at(data, 48).unwrap_or(0));
+                        c.context.slow_read(h.TimeStamp, ms, u32_at(data, 48).unwrap_or(0), u64_at(data, 32).unwrap_or(0));
                     }
                 }
             }
@@ -1778,6 +2108,10 @@ mod sys {
             // Spis istniejących urządzeń, kontekstów i kolejek karty.
             let _ = unsafe { EnableTraceEx2(handle, &DXGKRNL, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 4, DXGKRNL_KEYWORDS, 0, 0, None) };
             enable_win32k(handle);
+            // Bez filtra numerów przychodziłby każdy pakiet - wtedy wcale.
+            let _ = enable_ids(handle, &KERNEL_NETWORK, NETWORK_KEYWORDS, &NETWORK_RESENT);
+            let _ = enable_ids(handle, &STORPORT, STORPORT_KEYWORDS, &[STORPORT_DONE]);
+            let _ = enable_ids(handle, &AUDIO, AUDIO_KEYWORDS, &AUDIO_GAPS);
             // Gry z NVIDIA Reflex: znaczniki opóźnienia (włączenie dostawcy
             // uruchamia w grze wysyłanie sygnałów wejścia, jak w FrameView).
             let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, u64::MAX, 0, 0, None) };
@@ -1889,6 +2223,10 @@ pub struct Live {
     pub causes: Vec<CauseCount>,
     /// Zacięcia powtarzające się w równych odstępach.
     pub rhythm: Option<crate::hitch_rhythm::Rhythm>,
+    /// Router i ponowne wysyłki pakietów gry w trakcie pomiaru.
+    pub net: Option<crate::hitch_net::Summary>,
+    /// Przerwy w dźwięku urządzenia audio.
+    pub audio: Option<AudioGaps>,
     /// Wykres czasu klatek całego pomiaru.
     pub graph: Graph,
     /// Silnik gry (i API grafiki), jeśli udało się go rozpoznać.
@@ -1979,6 +2317,8 @@ pub struct Meter {
     pub error: Option<String>,
     /// Okres odświeżania głównego ekranu (ms), odczytany przy Start.
     refresh_ms: Option<f32>,
+    /// Opóźnienia dysków z ostatniej doby (dziennik Windows), czytane w tle.
+    disks: Option<Arc<Mutex<Vec<crate::disk_latency::Disk>>>>,
     /// Użycie karty w trakcie pomiaru: suma odczytów, ich liczba i chwila ostatniego.
     gpu_load: (f64, u32, Option<Instant>),
 }
@@ -2036,6 +2376,7 @@ impl Default for Meter {
             history: History::load(),
             error: None,
             refresh_ms: None,
+            disks: None,
             gpu_load: (0.0, 0, None),
         }
     }
@@ -2060,6 +2401,23 @@ fn game_pids(games: &[(String, String)], processes: &[(u32, String)]) -> (Vec<u3
 impl Meter {
     pub fn running(&self) -> bool {
         self.trace.is_some()
+    }
+
+    /// Dyski z ostatniej doby; pierwsze pytanie (i pierwsze po pomiarze)
+    /// uruchamia odczyt dziennika w tle.
+    pub fn slow_disks(&mut self) -> Vec<crate::disk_latency::Disk> {
+        let slot = self.disks.get_or_insert_with(|| {
+            let slot: Arc<Mutex<Vec<crate::disk_latency::Disk>>> = Arc::default();
+            let out = slot.clone();
+            crate::spawn("disk-latency", move || {
+                let found = crate::disk_latency::last_day();
+                if let Ok(mut o) = out.lock() {
+                    *o = found;
+                }
+            });
+            slot
+        });
+        slot.lock().map(|d| d.clone()).unwrap_or_default()
     }
 
     /// Wykres i nazwa programu z ostatniego odczytu (także po zatrzymaniu).
@@ -2177,6 +2535,8 @@ impl Meter {
             live.memory = c.context.memory;
             live.background = c.context.background_list();
             live.display = live.pid.and_then(|pid| c.context.display.modes(pid));
+            live.audio = live.pid.and_then(|pid| c.procs.get(&pid)).map(|p| c.context.audio_gaps(p.hitches(), 1.0 / c.ms_per_tick)).filter(|a| a.total > 0);
+            live.net = live.pid.and_then(|pid| c.context.net.summary(pid, c.ms_per_tick));
             live.latency = live.pid.and_then(|pid| c.context.latency.summary(pid));
         }
         let mut game_dir = String::new();
@@ -2317,6 +2677,8 @@ impl Meter {
             setup: setup.to_owned(),
             causes: live.causes,
             rhythm: live.rhythm,
+            net: live.net,
+            audio: live.audio,
             engine: live.engine,
             log: live.log,
             memory: live.memory,
@@ -2331,6 +2693,7 @@ impl Meter {
             diag: live.diag,
         };
         self.history.push(run.clone());
+        self.disks = None;
         Some(run)
     }
 }
@@ -2846,18 +3209,18 @@ mod cause_tests {
         let threads: HashMap<u32, u32> = [(55, 7), (66, 9)].into();
         assert_eq!(
             run(&|c| {
-                c.slow_read(980, 40.0, 55);
+                c.slow_read(980, 40.0, 55, 0);
                 c.resolve_reads(&threads);
             }),
             Cause::SlowDisk
         );
-        assert_eq!(run(&|c| c.slow_read(980, 40.0, 55)), Cause::Unknown);
+        assert_eq!(run(&|c| c.slow_read(980, 40.0, 55, 0)), Cause::Unknown);
         assert_eq!(
             run(&|c| {
-                c.slow_read(980, 40.0, 66);
-                c.slow_read(980, 10.0, 55);
-                c.slow_read(960, 10.0, 55);
-                c.slow_read(980, 2.0, 55);
+                c.slow_read(980, 40.0, 66, 0);
+                c.slow_read(980, 10.0, 55, 0);
+                c.slow_read(960, 10.0, 55, 0);
+                c.slow_read(980, 2.0, 55, 0);
                 c.resolve_reads(&threads);
             }),
             Cause::Unknown
@@ -2866,7 +3229,7 @@ mod cause_tests {
         // to za mało wobec 20 % klatki.
         assert_eq!(
             run(&|c| {
-                c.slow_read(906, 300.0, 55);
+                c.slow_read(906, 300.0, 55, 0);
                 c.resolve_reads(&threads);
             }),
             Cause::Unknown
@@ -3169,6 +3532,114 @@ mod event_cause_tests {
     fn cause(ctx: &Context) -> Cause {
         // Zacięcie 900-1000 ms gry 7; takt = 1 ms.
         classify((1000, 100.0), 7, ctx, 1.0, &|_| String::new())
+    }
+
+    #[test]
+    fn network_memory_and_the_game_itself() {
+        // Przerwa routera 600-950 ms, po co najmniej 8 odpowiedziach.
+        let mut ctx = Context::default();
+        (0..20).for_each(|i| ctx.net.ping(i * 10, i * 10 + 1, true));
+        [600, 700, 800].into_iter().for_each(|t| ctx.net.ping(t, t + 90, false));
+        ctx.net.ping(945, 950, true);
+        assert_eq!(cause(&ctx), Cause::Network);
+        // Mocniejszy ślad wygrywa.
+        ctx.dpc(980, 30.0, 1);
+        assert_eq!(cause(&ctx), Cause::Driver(String::new()));
+
+        let mut ctx = Context::default();
+        ctx.trimmed(0, 500, 7, 4000);
+        assert_eq!(cause(&ctx), Cause::Trimmed);
+        let mut ctx = Context::default();
+        ctx.trimmed(0, 500, 8, 4000);
+        assert_eq!(cause(&ctx), Cause::Unknown);
+
+        // Dane karty: rzadko przez cały pomiar, seria w zacięciu.
+        let mut ctx = Context::default();
+        (0..100).for_each(|i| ctx.vram_moved(i * 1000));
+        assert_eq!(cause(&ctx), Cause::Unknown);
+        let mut ctx = Context::default();
+        (0..9).for_each(|i| ctx.vram_moved(i * 100));
+        (0..6).for_each(|i| ctx.vram_moved(950 + i));
+        (1..100).for_each(|i| ctx.vram_moved(1000 + i * 1000));
+        assert_eq!(cause(&ctx), Cause::VramMove);
+
+        let mut ctx = Context::default();
+        ctx.sched.presented(7, 4);
+        ctx.sched.ran(880, 990, 4);
+        assert_eq!(cause(&ctx), Cause::GameWork);
+    }
+
+    #[test]
+    fn freeze_shader_cache_and_disk_queue() {
+        // Stał cały komputer: wygrywa nawet z długą procedurą sterownika.
+        let mut ctx = Context::default();
+        ctx.dpc(980, 60.0, 1);
+        ctx.frozen(920, 970);
+        assert_eq!(cause(&ctx), Cause::Freeze);
+        // Za krótko albo zgubione zdarzenia: cisza nic nie znaczy.
+        let mut ctx = Context::default();
+        ctx.frozen(920, 940);
+        assert_eq!(cause(&ctx), Cause::Unknown);
+        let mut ctx = Context::default();
+        ctx.frozen(920, 970);
+        ctx.events_lost(1500);
+        assert_eq!(cause(&ctx), Cause::Unknown);
+
+        // Shadery: wszystkie gotowe, jeden nowy, brak wyniku szukania, inna gra.
+        let shaders = |pid: u32, missed: &[u32]| {
+            let mut ctx = Context::default();
+            ctx.psos.push((970, 50.0, 7));
+            missed.iter().for_each(|m| ctx.looked_up(960, pid, 4, *m));
+            cause(&ctx)
+        };
+        assert_eq!(shaders(7, &[0, 0]), Cause::ShaderLoad);
+        assert_eq!(shaders(7, &[0, 1]), Cause::Shader);
+        assert_eq!(shaders(7, &[]), Cause::Shader);
+        assert_eq!(shaders(8, &[0]), Cause::Shader);
+
+        // Odczyt 40 ms: praca dysku 35 ms, 2 ms i nieznana.
+        let disk = |device: Option<(f32, u64)>| {
+            let mut ctx = Context::default();
+            ctx.slow_read(980, 40.0, 5, 0xAB);
+            ctx.resolve_reads(&HashMap::from([(5, 7)]));
+            if let Some((ms, irp)) = device {
+                ctx.device_io(979, ms, irp);
+            }
+            cause(&ctx)
+        };
+        assert_eq!(disk(Some((35.0, 0xAB))), Cause::SlowDisk);
+        assert_eq!(disk(Some((2.0, 0xAB))), Cause::DiskQueue);
+        assert_eq!(disk(Some((2.0, 0xCD))), Cause::SlowDisk);
+        assert_eq!(disk(None), Cause::SlowDisk);
+    }
+
+    #[test]
+    fn sound_gaps_next_to_hitches() {
+        let mut ctx = Context::default();
+        // Zacięcia: 900-1000 i 4950-5000; dźwięk także chwilę po nich.
+        [300, 950, 1080, 3000, 5001].into_iter().for_each(|t| ctx.audio_gap(t));
+        let gaps = ctx.audio_gaps(&[(1000, 100.0), (5000, 50.0)], 1.0);
+        assert_eq!(gaps, AudioGaps { total: 5, with_hitch: 3 });
+        assert_eq!(ctx.audio_gaps(&[], 1.0), AudioGaps { total: 5, with_hitch: 0 });
+    }
+
+    #[test]
+    fn always_active_background_program_is_not_blamed() {
+        let sample = |i: i64, active: bool| CpuSample {
+            from: i * 100,
+            to: i * 100 + 100,
+            load: 0.2,
+            cpus: 8.0,
+            top: Vec::new(),
+            known: if active { vec![Hog { pid: 9, name: "HWiNFO".into(), cores: 0.1 }] } else { Vec::new() },
+        };
+        // Zacięcie leży w odcinkach 8-10.
+        let mut rare = Context::default();
+        (0..40).for_each(|i| rare.cpu_sample(sample(i, i == 9)));
+        assert_eq!(cause(&rare), Cause::Background("HWiNFO".into()));
+        let mut always = Context::default();
+        (0..40).for_each(|i| always.cpu_sample(sample(i, true)));
+        assert_eq!(cause(&always), Cause::Unknown);
     }
 
     fn named() -> Context {

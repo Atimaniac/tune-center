@@ -478,6 +478,8 @@ mod tests {
             setup: String::new(),
             causes: Vec::new(),
             rhythm: None,
+            net: None,
+            audio: None,
             engine: String::new(),
             log: Vec::new(),
             memory: None,

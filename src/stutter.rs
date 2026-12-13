@@ -26,6 +26,41 @@ pub const WAIT_MS: f32 = 1.0;
 pub const IDLE: u32 = 0;
 /// Najkrótsze czekanie wątku na zdarzenie (I/O, inny wątek) zapisywane do analizy (ms).
 pub const BLOCK_MS: f32 = 4.0;
+/// Proces wątku, który zniknął, zanim udało się go ustalić.
+const ENDED: u32 = u32::MAX;
+
+/// Ostatnie wątki na jednym rdzeniu: kto i w jakim czasie na nim działał.
+#[derive(Clone, Default)]
+pub struct Core {
+    runs: [(u32, i64, i64); 16],
+    next: usize,
+    /// Początek pracy obecnego wątku.
+    since: i64,
+}
+
+impl Core {
+    /// W chwili `at` wątek `old` oddał rdzeń następnemu.
+    pub fn switched(&mut self, old: u32, at: i64) {
+        if self.since != 0 {
+            self.runs[self.next] = (old, self.since, at);
+            self.next = (self.next + 1) % self.runs.len();
+        }
+        self.since = at;
+    }
+
+    /// Wątek, który najdłużej zajmował rdzeń od `from` do `to`.
+    pub fn holder(&self, from: i64, to: i64) -> Option<u32> {
+        let mut best: Option<(i64, u32)> = None;
+        for (tid, ..) in self.runs {
+            let time: i64 = self.runs.iter().filter(|r| r.0 == tid).map(|r| (r.2.min(to) - r.1.max(from)).max(0)).sum();
+            if time > 0 && best.is_none_or(|b| time > b.0) {
+                best = Some((time, tid));
+            }
+        }
+        best.map(|b| b.1)
+    }
+}
+
 /// Limit zapisanych zdarzeń jednego rodzaju (pomiar może trwać godzinami).
 const CAP: usize = 500_000;
 
@@ -36,7 +71,8 @@ pub struct Wait {
     pub at: i64,
     pub ms: f32,
     pub tid: u32,
-    /// Wątek, który zajmował rdzeń tuż przed nim (0 - rdzeń był bezczynny).
+    /// Wątek, który najdłużej zajmował rdzeń w czasie tego czekania (0 - rdzeń
+    /// był bezczynny).
     pub taker: u32,
     /// Stan uśpienia rdzenia przed przełączeniem (C0, C1...), gdy był bezczynny.
     pub cstate: u8,
@@ -54,7 +90,10 @@ pub struct Block {
     pub tid: u32,
     /// Powód czekania (KWAIT_REASON) z przełączenia kontekstu.
     pub reason: u8,
-    /// Proces, w którym wykonywał się kod wybudzający (4 i 0 - jądro systemu).
+    /// Wątek, który go wybudził (0 - przerwanie albo procedura DPC: zegar,
+    /// koniec pracy karty, dysku, sieci).
+    pub waker: u32,
+    /// Proces wątku wybudzającego (4 i 0 - jądro systemu).
     pub readier: u32,
     /// Proces czekającego wątku (0 - jeszcze nieustalony).
     pub pid: u32,
@@ -94,6 +133,21 @@ pub struct Sched {
     pub blocks: Vec<Block>,
     blocks_resolved: usize,
     pub samples: Vec<Sample>,
+    /// Praca wątków oddających klatki: od, do, wątek (odcinki od 1 ms).
+    runs: Vec<(i64, i64, u32)>,
+    /// Wątki, które oddawały klatki procesu, i ile ich oddały.
+    presenters: HashMap<u32, HashMap<u32, u32>>,
+}
+
+/// Co robił wątek gry oddający klatki w czasie zacięcia.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Own {
+    /// Liczył przez co najmniej 60 % klatki.
+    Worked,
+    /// Co najmniej połowę klatki czekał na inny wątek tej samej gry.
+    Waited,
+    /// Co najmniej połowę klatki czekał na inny program.
+    For(String),
 }
 
 /// Dopisuje na koniec; przy limicie `cap` znika starsza połowa, więc długi
@@ -124,6 +178,40 @@ impl Sched {
         }
     }
 
+    /// Wątek `tid` oddał klatkę procesu `pid`.
+    pub fn presented(&mut self, pid: u32, tid: u32) {
+        let threads = self.presenters.entry(pid).or_default();
+        if threads.len() < 64 || threads.contains_key(&tid) {
+            *threads.entry(tid).or_default() += 1;
+        }
+    }
+
+    /// Wątek oddający klatki pracował od `from` do `to`.
+    pub fn ran(&mut self, from: i64, to: i64, tid: u32) {
+        push_recent(&mut self.runs, (from, to, tid), CAP);
+    }
+
+    /// Co robił wątek gry oddający klatki w oknie zacięcia; `None` - brak
+    /// danych albo czekał na sprzęt i jądro.
+    pub fn own(&self, pid: u32, start: i64, end: i64, ticks_per_ms: f64) -> Option<Own> {
+        let tid = self.presenters.get(&pid)?.iter().max_by_key(|(tid, n)| (**n, **tid)).map(|(tid, _)| *tid)?;
+        let span = end - start;
+        if span <= 0 {
+            return None;
+        }
+        let overlap = |from: i64, to: i64| (to.min(end) - from.max(start)).max(0);
+        let worked: i64 = self.runs.iter().filter(|r| r.2 == tid).map(|r| overlap(r.0, r.1)).sum();
+        if worked * 10 >= span * 6 {
+            return Some(Own::Worked);
+        }
+        let mut by: HashMap<u32, i64> = HashMap::new();
+        for b in self.blocks.iter().filter(|b| b.tid == tid && b.pid == pid && b.reason != SLEEP && b.readier > 4) {
+            *by.entry(b.readier).or_default() += overlap(b.at - (b.ms as f64 * ticks_per_ms) as i64, b.at);
+        }
+        let (who, waited) = by.into_iter().max_by_key(|(p, t)| (*t, *p))?;
+        (waited * 2 >= span).then(|| if who == pid { Own::Waited } else { Own::For(self.name(who)) })
+    }
+
     /// Klatka procesu `pid` pokazana na ekranie w chwili `at`.
     pub fn shown(&mut self, pid: u32, at: i64) {
         push_recent(self.shown.entry(pid).or_default(), at, CAP);
@@ -137,16 +225,20 @@ impl Sched {
         }
         for w in &mut self.waits[self.resolved..] {
             w.pid = threads.get(&w.tid).copied().unwrap_or(0);
-            w.taker_pid = if w.taker == IDLE { 0 } else { threads.get(&w.taker).copied().unwrap_or(0) };
+            w.taker_pid = if w.taker == IDLE { 0 } else { threads.get(&w.taker).copied().unwrap_or(ENDED) };
         }
         self.resolved = self.waits.len();
         for b in &mut self.blocks[self.blocks_resolved..] {
             b.pid = threads.get(&b.tid).copied().unwrap_or(0);
+            b.readier = if b.waker == 0 { 0 } else { threads.get(&b.waker).copied().unwrap_or(0) };
         }
         self.blocks_resolved = self.blocks.len();
     }
 
     pub fn name(&self, pid: u32) -> String {
+        if pid == ENDED {
+            return crate::i18n::tr("program już zakończony", "a program that has ended").to_owned();
+        }
         self.names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}"))
     }
 }
@@ -491,10 +583,10 @@ mod tests {
     fn blocks_clock_and_threads() {
         let mut s = Sched::default();
         // Gra (pid 10, wątek 1): zacięcie 50 ms kończące się w 1000 (1 tik = 1 ms).
-        s.block(Block { at: 990, ms: 30.0, tid: 1, reason: 13, readier: 4, pid: 0 });
-        s.block(Block { at: 995, ms: 40.0, tid: 1, reason: SLEEP, readier: 10, pid: 0 });
-        s.block(Block { at: 100, ms: 90.0, tid: 1, reason: 13, readier: 4, pid: 0 });
-        s.resolve(&[(1, 10)].into(), std::iter::empty());
+        s.block(Block { at: 990, ms: 30.0, tid: 1, reason: 13, waker: 99, readier: 0, pid: 0 });
+        s.block(Block { at: 995, ms: 40.0, tid: 1, reason: SLEEP, waker: 1, readier: 0, pid: 0 });
+        s.block(Block { at: 100, ms: 90.0, tid: 1, reason: 13, waker: 99, readier: 0, pid: 0 });
+        s.resolve(&[(1, 10), (99, 4)].into(), std::iter::empty());
         s.sample(Sample { from: 900, to: 1000, busy: vec![(10, 0.97)] });
         s.sample(Sample { from: 0, to: 500, busy: vec![(10, 0.6)] });
         let r = report(&s, 10, &[(1000, 50.0)], 1.0, 0.0, 0.0, &|_| String::new());
@@ -502,6 +594,51 @@ mod tests {
         assert_eq!((r.block_ms, r.block_reason, r.block_by.as_str()), (30.0, 13, ""));
         assert_eq!((r.thread_peak, r.thread_bound_pct), (0.97, 50.0));
         assert!(line(&r).contains("50"));
+    }
+
+    #[test]
+    fn who_held_the_core() {
+        let mut c = Core::default();
+        // Pierwsze przełączenie tylko zaczyna pomiar; potem 5, 9, 5, 0.
+        for (old, at) in [(1, 100), (5, 190), (9, 210), (5, 260), (IDLE, 400)] {
+            c.switched(old, at);
+        }
+        // Czekanie 120-262: wątek 5 łącznie 120, choć ostatni był bezczynny.
+        assert_eq!(c.holder(120, 262), Some(5));
+        assert_eq!(c.holder(192, 208), Some(9));
+        assert_eq!(c.holder(270, 400), Some(IDLE));
+        assert_eq!(c.holder(500, 600), None);
+        // Wątek, którego już nie ma, to nie budzenie rdzenia.
+        let mut s = Sched::default();
+        s.wait(Wait { at: 100, ms: 6.0, tid: 1, taker: 77, cstate: 0, pid: 0, taker_pid: 0 });
+        s.resolve(&[(1, 10)].into(), std::iter::empty());
+        assert!(starved(&s, 10, 0, 200).unwrap().2.is_some());
+    }
+
+    #[test]
+    fn presenting_thread() {
+        // Gra 10: wątek 1 oddaje klatki, wątek 2 liczy; program 20 ma wątek 5.
+        let wait = |waker: u32, ms: f32| {
+            let mut s = Sched::default();
+            (0..50).for_each(|_| s.presented(10, 1));
+            s.presented(10, 2);
+            s.block(Block { at: 980, ms, tid: 1, reason: 13, waker, readier: 0, pid: 0 });
+            s.resolve(&[(1, 10), (2, 10), (5, 20), (7, 4)].into(), [(20, "x.exe".to_owned())].into_iter());
+            s
+        };
+        let own = |s: &Sched| s.own(10, 900, 1000, 1.0);
+        assert_eq!(own(&wait(2, 70.0)), Some(Own::Waited));
+        assert_eq!(own(&wait(5, 70.0)), Some(Own::For("x.exe".into())));
+        // Przerwanie (koniec pracy karty), jądro albo krótkie czekanie: nic pewnego.
+        assert_eq!(own(&wait(0, 70.0)), None);
+        assert_eq!(own(&wait(7, 70.0)), None);
+        assert_eq!(own(&wait(2, 30.0)), None);
+        // Wątek liczył prawie całą klatkę (odcinek zaczął się przed nią).
+        let mut s = wait(2, 20.0);
+        s.ran(850, 965, 1);
+        s.ran(0, 2000, 2);
+        assert_eq!(own(&s), Some(Own::Worked));
+        assert_eq!(s.own(99, 900, 1000, 1.0), None);
     }
 
     #[test]

@@ -58,6 +58,10 @@ zapytania według własnych polityk prywatności:
 Oba sprawdzania wyłączysz w OPTIONS. Po wyłączeniu obu program nie nawiązuje
 żadnych połączeń z internetem.
 
+W trakcie pomiaru FPS program pyta też co 250 ms Twój własny router, czy
+odpowiada (zwykły ping). Zostaje to w sieci domowej i nie zawiera żadnych
+danych.
+
 ## Raporty zgodności i awarii
 
 Diagnostyka zgodności wyłącznie odczytuje dane i zapisuje plik

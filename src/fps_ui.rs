@@ -184,6 +184,15 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         Cause::DiskStall => tr("dysk przestał odpowiadać", "drive stopped responding").to_owned(),
         Cause::SlowDisk => tr("długi odczyt z dysku", "slow disk read").to_owned(),
         Cause::App(name) => crate::trf!("program {name}", "program {name}"),
+        Cause::ShaderLoad => tr("wczytywanie gotowych shaderów", "loading ready shaders").to_owned(),
+        Cause::Freeze => tr("stał cały komputer", "the whole computer stopped").to_owned(),
+        Cause::DiskQueue => tr("odczyt czekał w kolejce Windows", "a read waited in the Windows queue").to_owned(),
+        Cause::Network => tr("przerwa w sieci", "network gap").to_owned(),
+        Cause::GameWork => tr("sama gra: długie obliczenia", "the game itself: long computation").to_owned(),
+        Cause::GameWait => tr("sama gra: czekanie na własny wątek", "the game itself: waiting for its own thread").to_owned(),
+        Cause::WaitedFor(name) => crate::trf!("gra czekała na {name}", "the game waited for {name}"),
+        Cause::Trimmed => tr("Windows zabrał grze pamięć RAM", "Windows took RAM from the game").to_owned(),
+        Cause::VramMove => tr("porządkowanie pamięci karty", "video memory being rearranged").to_owned(),
         Cause::Log(label) => crate::trf!("dziennik Windows: {label}", "Windows log: {label}"),
         Cause::Background(name) => crate::trf!("program w tle {name}", "background program {name}"),
         Cause::Starved(name) if name.is_empty() => tr("budzenie rdzenia procesora", "processor core waking up").to_owned(),
@@ -201,6 +210,42 @@ fn cause_hint(cause: &Cause) -> &'static str {
         Cause::Vram => tr(
             "W trakcie długiej klatki sterownik przenosił zasoby gry z pamięci karty graficznej do pamięci RAM - zabrakło VRAM. Pomaga niższa jakość tekstur albo rozdzielczość i zamknięcie programów używających karty.",
             "During the long frame the driver was moving the game's resources from video memory to RAM - VRAM ran out. Lower texture quality or resolution helps, and so does closing programs that use the graphics card.",
+        ),
+        Cause::ShaderLoad => tr(
+            "W trakcie długiej klatki gra tworzyła potoki graficzne, ale według Direct3D wszystkie potrzebne shadery były już gotowe w pamięci podręcznej. To nie kompilacja, tylko samo wczytywanie i przygotowanie gotowych - potrafi trwać kilka milisekund i zwykle nie powtarza się w tej samej scenie. Kompilowanie z góry tu nie pomoże.",
+            "During the long frame the game was creating pipeline states, but according to Direct3D every shader it needed was already in the cache. This is not compilation, only loading and preparing ready ones - it can take a few milliseconds and usually does not repeat in the same scene. Precompiling will not help here.",
+        ),
+        Cause::Freeze => tr(
+            "Przez co najmniej 30 % długiej klatki na żadnym rdzeniu procesora nic się nie działo: nie pracował żaden program ani sterownik. Coś zatrzymało cały komputer na poziomie niższym niż Windows: firmware płyty (SMI), maszyna wirtualna albo sprzęt. Program nie wie, co dokładnie, więc nikogo nie obwinia. Sprawdź aktualizację BIOS-u, wyłącz na próbę programy producenta płyty głównej i podkręcanie.",
+            "For at least 30 % of the long frame nothing happened on any processor core: no program and no driver was working. Something stopped the whole computer at a level below Windows: motherboard firmware (SMI), a virtual machine or hardware. The program does not know exactly what, so it blames no one. Look for a BIOS update, and try without the motherboard vendor's programs and without overclocking.",
+        ),
+        Cause::DiskQueue => tr(
+            "Odczyt, na który czekała gra, trwał co najmniej 8 ms, ale sam dysk zajął najwyżej trzecią część tego czasu. Resztę zlecenie czekało w Windows: w kolejce za innymi operacjami, w antywirusie albo w sterowniku szyfrowania. Szybszy dysk tego nie poprawi; sprawdź, co jeszcze używa dysku w trakcie gry, i wykluczenia antywirusa.",
+            "The read the game was waiting for took at least 8 ms, but the drive itself needed at most a third of that time. The rest of it the request waited inside Windows: queued behind other operations, in the antivirus or in an encryption driver. A faster drive will not fix it; check what else uses the drive while playing, and the antivirus exclusions.",
+        ),
+        Cause::Network => tr(
+            "Zacięcie przypadło na przerwę w sieci: Twój router przestał odpowiadać (zwykły ping w sieci domowej) albo gra musiała w ciągu sekundy kilka razy wysłać pakiety ponownie. Gra online czeka wtedy na serwer, a potem nadrabia zaległości. Uruchom router ponownie, zmień kabel lub gniazdo, sprawdź, czy inny komputer nie obciąża sieci. W grze bez sieci to raczej zbieg okoliczności.",
+            "The hitch fell on a network gap: your router stopped answering (an ordinary ping inside the home network) or the game had to send packets again several times within a second. An online game then waits for its server and catches up afterwards. Restart the router, change the cable or port, check whether another computer is loading the network. In an offline game this is more likely a coincidence.",
+        ),
+        Cause::GameWork => tr(
+            "Program nie zobaczył żadnej przyczyny poza grą, a wątek gry oddający klatki liczył prawie bez przerwy przez co najmniej 60 % długiej klatki. To praca samej gry: fizyka, pojawianie się postaci, sprzątanie pamięci albo sterownik karty działający w tym wątku. Pomaga aktualizacja gry i niższe ustawienia obciążające procesor.",
+            "The program saw no cause outside the game, and the game thread that delivers frames was computing almost without a break for at least 60 % of the long frame. This is the game's own work: physics, spawning characters, memory clean-up, or the graphics driver running in that thread. A game update and lower settings that load the processor help.",
+        ),
+        Cause::GameWait => tr(
+            "Program nie zobaczył żadnej przyczyny poza grą, a wątek oddający klatki przez co najmniej połowę długiej klatki czekał, aż obudzi go inny wątek tej samej gry. Zator powstał więc wewnątrz gry (wczytywanie, logika, obliczenia w tle). Zmiana ustawień Windows raczej tego nie usunie; pomaga aktualizacja gry i niższe ustawienia obciążające procesor.",
+            "The program saw no cause outside the game, and the thread that delivers frames waited for at least half of the long frame until another thread of the same game woke it. The jam formed inside the game (loading, logic, background computation). Changing Windows settings is unlikely to remove it; a game update and lower settings that load the processor help.",
+        ),
+        Cause::WaitedFor(_) => tr(
+            "Wątek gry oddający klatki przez co najmniej połowę długiej klatki czekał i obudził go dopiero ten program. Gra była więc od niego zależna: dźwięk, nakładka, launcher albo zabezpieczenie gry. Sprawdź, czy zacięcie znika po jego zamknięciu albo wyłączeniu jego nakładki.",
+            "The game thread that delivers frames was waiting for at least half of the long frame and only this program woke it. So the game depended on it: sound, an overlay, a launcher or the game's protection. Check whether the hitch goes away after closing it or turning off its overlay.",
+        ),
+        Cause::Trimmed => tr(
+            "Tuż przed zacięciem gra straciła naraz co najmniej 256 MB i jedną piątą swojej pamięci RAM, choć sama jej nie zwolniła. Robią to programy „czyszczące RAM” i Windows przy braku pamięci. Gra musi potem te dane odzyskać. Wyłącz programy czyszczące pamięć.",
+            "Just before the hitch the game lost at least 256 MB and a fifth of its RAM at once, although it did not free it. \"RAM cleaner\" programs do this, and so does Windows when memory is short. The game then has to get the data back. Turn off memory cleaning programs.",
+        ),
+        Cause::VramMove => tr(
+            "W trakcie długiej klatki Windows przenosił dane w pamięci karty graficznej dużo częściej niż zwykle w tym pomiarze. Na czas przenoszenia praca karty jest wstrzymywana. Dzieje się tak, gdy pamięć karty jest prawie pełna albo pofragmentowana. Pomaga niższa jakość tekstur, zamknięcie programów używających karty i ponowne uruchomienie gry po długiej sesji.",
+            "During the long frame Windows was moving data inside video memory far more often than usual in this measurement. The card's work is suspended while data is moved. It happens when video memory is nearly full or fragmented. Lower texture quality, closing programs that use the card and restarting the game after a long session help.",
         ),
         Cause::Antivirus => tr(
             "W trakcie długiej klatki antywirus Windows skanował pliki przez co najmniej 5 ms i 20 % czasu klatki albo proces antywirusa (także innego producenta) zajmował co najmniej pół rdzenia procesora. Może pomóc dodanie folderu gry do wykluczeń.",
@@ -306,8 +351,8 @@ fn cause_hint(cause: &Cause) -> &'static str {
             "During the long frame a game thread was ready to run but waited at least 4 ms (and 20 % of the frame) for the processor, because this program held the core. Windows shows this in thread switches (the \"ready time\" method of the Windows Performance Toolkit). Close the program or lower its priority while playing.",
         ),
         Cause::Unknown => tr(
-            "W trakcie długiej klatki program nie zobaczył żadnego z powyższych zdarzeń. Przyczyną jest wtedy zwykle sama gra (silnik, wczytywanie zasobów z pamięci) albo zajęty procesor.",
-            "During the long frame the program saw none of the events above. The cause is then usually the game itself (engine, loading assets from memory) or a busy processor.",
+            "W trakcie długiej klatki program nie zobaczył żadnego ze znanych zdarzeń. Zwykle wątek gry czekał wtedy na sprzęt albo jądro Windows (karta, sterownik, zegar), a program nie wie, na co dokładnie.",
+            "During the long frame the program saw none of the known events. Usually the game thread was then waiting for hardware or the Windows kernel (card, driver, timer), and the program does not know for what exactly.",
         ),
     }
 }
@@ -315,6 +360,18 @@ fn cause_hint(cause: &Cause) -> &'static str {
 /// Przyczyny w jednym wierszu: "nazwa 12, nazwa 3".
 fn causes_text(causes: &[CauseCount]) -> String {
     causes.iter().map(|c| format!("{} {}", cause_name(&c.cause), c.count)).collect::<Vec<_>>().join(", ")
+}
+
+/// "Dźwięk: 4 przerwy, 3 razem z zacięciem obrazu".
+fn audio_text(a: &crate::fps::AudioGaps) -> String {
+    crate::trf!("Przerwy w dźwięku: {}, razem z zacięciem obrazu: {}", "Sound gaps: {}, together with a picture hitch: {}", a.total, a.with_hitch)
+}
+
+fn audio_hint() -> &'static str {
+    tr(
+        "Liczone są tylko przerwy samego urządzenia dźwięku w Windows, nie te, gdy to gra przestała podawać dźwięk. Gdy obraz i dźwięk zacinają się razem, zaciął się cały system (sterownik, procesor, firmware), a nie sama gra. Szukaj wtedy przyczyny na stronie Stutter.",
+        "Only gaps of the Windows sound device itself are counted, not those where the game stopped supplying sound. When picture and sound hitch together, the whole system stalled (a driver, the processor, firmware), not just the game. Look for the cause on the Stutter page then.",
+    )
 }
 
 /// "Zacięcia powtarzają się co 60 s (5 razy)" i wspólna przyczyna, jeśli jest znana.
@@ -636,6 +693,12 @@ impl Meter {
                 .color(theme::warn()),
             );
         }
+        let disks = self.slow_disks();
+        let slow = crate::disk_latency::line(&disks);
+        if !slow.is_empty() {
+            ui.label(RichText::new(crate::trf!("Dysk, ostatnia doba: {slow}", "Drive, last 24 hours: {slow}")).size(12.5).color(theme::muted()))
+                .on_hover_text(crate::disk_latency::hint(&disks));
+        }
         ui.add_space(6.0);
         let running = self.running();
         ui.horizontal(|ui| {
@@ -702,6 +765,13 @@ impl Meter {
             }
             if let Some(r) = live.rhythm.as_ref() {
                 ui.label(RichText::new(rhythm_text(r)).color(theme::warn())).on_hover_text(rhythm_hint(r));
+            }
+            if let Some(a) = live.audio {
+                ui.label(RichText::new(audio_text(&a)).size(12.5).color(if a.with_hitch > 0 { theme::warn() } else { theme::muted() })).on_hover_text(audio_hint());
+            }
+            if let Some(n) = live.net.as_ref().filter(|n| !n.text().is_empty()) {
+                let color = if n.bad() { theme::warn() } else { theme::muted() };
+                ui.label(RichText::new(crate::trf!("Sieć: {}", "Network: {}", n.text())).size(12.5).color(color)).on_hover_text(n.hint());
             }
             if let Some(d) = live.diag.as_ref() {
                 let text = crate::stutter::line(d);
@@ -878,14 +948,26 @@ impl Meter {
                             ui.label(RichText::new("-").color(theme::muted()));
                         }
                     }
+                    let net = r.net.filter(|n| n.bad());
                     if r.causes.is_empty() {
-                        ui.label(RichText::new("-").color(theme::muted()));
+                        match net {
+                            Some(n) => ui.label(RichText::new(n.text()).size(12.0)).on_hover_text(n.hint()),
+                            None => ui.label(RichText::new("-").color(theme::muted())),
+                        };
                     } else {
                         let (mut text, mut hint) = (causes_text(&r.causes), causes_hint(&r.causes, &r.engine));
                         if let Some(rhythm) = r.rhythm.as_ref() {
                             let period = crate::hitch_rhythm::period_text(rhythm.period_s);
                             text = crate::trf!("co {period}: {}, razem: {text}", "every {period}: {}, all: {text}", rhythm.count);
                             hint = format!("{}. {}\n\n{hint}", rhythm_text(rhythm), rhythm_hint(rhythm));
+                        }
+                        if let Some(a) = r.audio.filter(|a| a.with_hitch > 0) {
+                            text = format!("{text}; {}", audio_text(&a));
+                            hint = format!("{hint}\n\n{}", audio_hint());
+                        }
+                        if let Some(n) = net {
+                            text = format!("{text}; {}", n.text());
+                            hint = format!("{hint}\n\n{}", n.hint());
                         }
                         ui.label(RichText::new(text).size(12.0)).on_hover_text(hint);
                     }

@@ -99,7 +99,7 @@ pub fn commit_pct(commit_limit: u64, commit_free: u64) -> u8 {
 }
 
 /// Proces z migawki systemu.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcTimes {
     pub pid: u32,
     pub name: String,
@@ -108,6 +108,16 @@ pub struct ProcTimes {
     pub threads: Vec<u32>,
     /// Czas procesora każdego wątku (jądro + użytkownik, 100 ns), jak `threads`.
     pub thread_cpu: Vec<u64>,
+    /// Pamięć RAM zajęta przez proces i jego pamięć prywatna (bajty).
+    pub memory: (u64, u64),
+}
+
+/// Windows zabrał procesowi pamięć RAM między migawkami: ile MB. Od zwykłego
+/// zwolnienia pamięci odróżnia to pamięć prywatna - wtedy maleje razem z RAM.
+pub fn trimmed(before: (u64, u64), now: (u64, u64)) -> Option<u32> {
+    let lost = before.0.checked_sub(now.0)?;
+    let freed = before.1.saturating_sub(now.1);
+    (lost >= 256 << 20 && lost >= before.0 / 5 && freed < lost / 4).then_some((lost >> 20) as u32)
 }
 
 /// Rozmiar nagłówka procesu i opisu wątku w migawce (Windows 64-bit).
@@ -144,7 +154,7 @@ pub fn parse_processes(buf: &[u8], base: usize) -> Vec<ProcTimes> {
                 None => break,
             }
         }
-        out.push(ProcTimes { pid: pid as u32, name, cpu: user.wrapping_add(kernel), threads, thread_cpu });
+        out.push(ProcTimes { pid: pid as u32, name, cpu: user.wrapping_add(kernel), threads, thread_cpu, memory: (u64_at(at + 144).unwrap_or(0), u64_at(at + 200).unwrap_or(0)) });
         if next == 0 {
             break;
         }
@@ -562,11 +572,18 @@ mod sys {
             let ticks_per_ms = freq.max(1) as f64 / 1000.0;
             let stop = Arc::new(AtomicBool::new(false));
             let log = Arc::new(Mutex::new(Log { start: (qpc(), now_100ns()), ticks_per_ms, seen: vec![0; CHANNELS.len() + EXTRA.len()] }));
+            let net = collector.clone();
+            crate::hitch_net::watch(stop.clone(), qpc, move |sent, now, ok| {
+                if let Ok(mut c) = net.lock() {
+                    c.context.net.ping(sent, now, ok);
+                }
+            });
             let (s, l, c) = (stop.clone(), log.clone(), collector.clone());
             let thread = crate::spawn("fps-watch", move || {
                 let mut probe = Probe::open();
                 let mut tracker = CpuTracker::default();
                 let mut thread_prev: HashMap<u32, u64> = HashMap::new();
+                let mut memory_prev: HashMap<u32, (u64, u64)> = HashMap::new();
                 let mut buf = Vec::new();
                 let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
                 let mut last = qpc();
@@ -589,6 +606,9 @@ mod sys {
                     let (load, top, known) = tracker.sample(&procs, secs, cpus);
                     let threads: HashMap<u32, u32> = procs.iter().flat_map(|p| p.threads.iter().map(|t| (*t, p.pid))).collect();
                     let busy = busy_threads(&procs, &mut thread_prev, secs);
+                    let trims: Vec<(u32, u32)> =
+                        procs.iter().filter_map(|p| Some((p.pid, trimmed(*memory_prev.get(&p.pid)?, p.memory)?))).collect();
+                    memory_prev = procs.iter().map(|p| (p.pid, p.memory)).collect();
                     if let Ok(mut c) = c.lock() {
                         let ctx = &mut c.context;
                         if let Some(limit) = limit {
@@ -605,6 +625,9 @@ mod sys {
                         }
                         ctx.cpu_sample(CpuSample { from: last, to: now, load, cpus: cpus as f32, top, known });
                         ctx.background_running(procs.iter().filter_map(|p| crate::hitch_apps::background(&p.name)));
+                        for (pid, mb) in trims {
+                            ctx.trimmed(last, now, pid, mb);
+                        }
                         ctx.resolve_reads(&threads);
                         ctx.sched.resolve(&threads, procs.iter().map(|p| (p.pid, p.name.clone())));
                         ctx.sched.sample(crate::stutter::Sample { from: last, to: now, busy });
@@ -658,6 +681,18 @@ pub use sys::Watcher;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_taken_from_the_game() {
+        let gb = |v: f64| (v * (1u64 << 30) as f64) as u64;
+        // RAM znika, pamięć prywatna zostaje: zabrał ją system albo "czyściciel RAM".
+        assert_eq!(trimmed((gb(8.0), gb(10.0)), (gb(2.0), gb(10.0))), Some(6144));
+        // Gra sama zwolniła pamięć (koniec poziomu).
+        assert_eq!(trimmed((gb(8.0), gb(10.0)), (gb(5.0), gb(7.0))), None);
+        // Drobne wahania i wzrost.
+        assert_eq!(trimmed((gb(8.0), gb(10.0)), (gb(7.9), gb(10.0))), None);
+        assert_eq!(trimmed((gb(1.0), gb(1.0)), (gb(2.0), gb(2.0))), None);
+    }
     use crate::cpu::amd::{layout, Generation};
 
     #[test]
@@ -763,7 +798,7 @@ mod tests {
 
     #[test]
     fn busiest_thread() {
-        let p = |cpu: [u64; 2]| ProcTimes { pid: 7, name: "game.exe".into(), cpu: 0, threads: vec![1, 2], thread_cpu: cpu.to_vec() };
+        let p = |cpu: [u64; 2]| ProcTimes { pid: 7, name: "game.exe".into(), cpu: 0, threads: vec![1, 2], thread_cpu: cpu.to_vec(), ..Default::default() };
         let mut prev = HashMap::new();
         // Pierwsza migawka nic nie mierzy; potem wątek 2 zużył 0,45 s w 0,5 s (90 % rdzenia).
         assert!(busy_threads(&[p([0, 0])], &mut prev, 0.5).is_empty());
@@ -776,8 +811,8 @@ mod tests {
     fn process_snapshot() {
         let procs = parse_processes(&snapshot(0x7000_0000), 0x7000_0000);
         assert_eq!(procs.len(), 2);
-        assert_eq!(procs[0], ProcTimes { pid: 0, name: String::new(), cpu: 900, threads: vec![8], thread_cpu: vec![0] });
-        assert_eq!(procs[1], ProcTimes { pid: 1234, name: "game.exe".into(), cpu: 500, threads: vec![77, 78], thread_cpu: vec![0, 42] });
+        assert_eq!(procs[0], ProcTimes { pid: 0, name: String::new(), cpu: 900, threads: vec![8], thread_cpu: vec![0], ..Default::default() });
+        assert_eq!(procs[1], ProcTimes { pid: 1234, name: "game.exe".into(), cpu: 500, threads: vec![77, 78], thread_cpu: vec![0, 42], ..Default::default() });
         // Ucięty bufor nie powoduje błędu.
         assert_eq!(parse_processes(&snapshot(0)[..0x160], 0).len(), 1);
         assert!(parse_processes(&[], 0).is_empty());
@@ -785,7 +820,7 @@ mod tests {
 
     #[test]
     fn cpu_usage() {
-        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new(), thread_cpu: Vec::new() };
+        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new(), thread_cpu: Vec::new(), ..Default::default() };
         let mut t = CpuTracker::default();
         // Pierwszy odczyt tylko zapamiętuje liczniki.
         assert_eq!(t.sample(&[p(0, "", 0), p(10, "a.exe", 0), p(11, "b.exe", 0), p(4, "", 0)], 0.5, 8), (0.0, Vec::new(), Vec::new()));
@@ -808,7 +843,7 @@ mod tests {
 
     #[test]
     fn known_background_programs() {
-        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new(), thread_cpu: Vec::new() };
+        let p = |pid: u32, name: &str, cpu: u64| ProcTimes { pid, name: name.into(), cpu, threads: Vec::new(), thread_cpu: Vec::new(), ..Default::default() };
         let mut t = CpuTracker::default();
         let start = [p(20, "iCUE.exe", 0), p(21, "msedgewebview2.exe", 0), p(22, "msedgewebview2.exe", 0), p(23, "HWiNFO64.EXE", 0), p(24, "game.exe", 0)];
         t.sample(&start, 0.5, 8);

@@ -1197,6 +1197,28 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
   najmniej 8 ms i 20 % czasu klatki (dysk talerzowy, zapełniony albo
   przegrzany SSD, dysk zajęty przez inny program),
 - **doczytywanie z dysku** - gra przeczytała co najmniej 4 MB,
+- **odczyt czekał w kolejce Windows** - odczyt trwał co najmniej 8 ms, ale sam
+  dysk zajął najwyżej trzecią część tego czasu,
+- **wczytywanie gotowych shaderów** - gra tworzyła potoki graficzne, ale według
+  Direct3D 12 wszystkie shadery były już w pamięci podręcznej (gdy Direct3D
+  nie podaje wyniku szukania, zostaje "kompilacja shaderów"),
+- **stał cały komputer** - przez co najmniej 30 % klatki na żadnym rdzeniu nic
+  się nie działo; program nikogo wtedy nie obwinia,
+- **przerwa w sieci** - w trakcie pomiaru program co 250 ms pyta router, czy
+  odpowiada (zwykły ping w sieci domowej); zacięcie przypadło na co najmniej
+  dwa kolejne pytania bez odpowiedzi (albo do 1,5 s po nich) albo gra w ciągu
+  sekundy co najmniej dwa razy wysłała pakiety ponownie. Gra online potrafi
+  wtedy stanąć mimo płynnych klatek, więc przerwy są też pokazane osobno,
+- **sama gra** - nic spoza gry nie tłumaczy zacięcia, a wątek oddający klatki
+  liczył przez co najmniej 60 % klatki albo co najmniej połowę klatki czekał
+  na inny wątek tej samej gry,
+- **gra czekała na (nazwa)** - jak wyżej, ale wątek gry obudził dopiero inny
+  program,
+- **Windows zabrał grze pamięć RAM** - gra straciła naraz co najmniej 256 MB i
+  jedną piątą pamięci, choć sama jej nie zwolniła (np. programy "czyszczące
+  RAM"),
+- **porządkowanie pamięci karty** - Windows przenosił dane w pamięci karty
+  graficznej co najmniej 5 razy częściej niż zwykle w tym pomiarze,
 - **zapis na dysk** - gra zapisała co najmniej 256 KB,
 - **program (nazwa pliku)** - procesor był zajęty w co najmniej 80 %, a inny
   program niż gra zużywał co najmniej 20 % całego procesora,
@@ -1270,6 +1292,14 @@ powtarzają się co 60 s (5 razy)". Równy odstęp wskazuje na zegar: najczęśc
 program w tle, zadanie systemu albo regularny zapis samej gry. Jeśli większość
 tych zacięć ma wspólną przyczynę, program ją podaje. Potrzebne są co najmniej
 cztery takie zacięcia, więc przy odstępie 60 s pomiar musi trwać kilka minut.
+
+Osobno liczone są przerwy w dźwięku samego urządzenia audio i to, ile z nich
+wypadło razem z zacięciem obrazu. Gdy zacina się jedno i drugie, zaciął się
+cały system, a nie sama gra.
+
+Nad przyciskami strony FPS program pokazuje też dyski, które w ostatniej dobie
+miały operacje dłuższe niż 128 ms: ile ich było i ile trwała najdłuższa.
+Windows sam zapisuje takie podsumowanie mniej więcej co godzinę.
 
 Przyczyny widać pod kafelkami w trakcie pomiaru i w kolumnie "Przyczyny
 zacięć" historii; podpowiedź przy każdej wyjaśnia, co oznacza i co może pomóc.

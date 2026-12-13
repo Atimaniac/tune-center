@@ -226,6 +226,15 @@ Windows and driver settings recommended by Microsoft, NVIDIA and hardware vendor
 
 **Evenly spaced hitches** (FPS page) – when hitches keep coming at the same interval, the program says so, for example "Hitches repeat every 60 s (5 times)". An even interval points to a timer: usually a background program, a system task or the game's own regular save. If most of these hitches share a cause, it is named. At least four evenly spaced hitches are needed, so an interval of 60 s takes a measurement of a few minutes.
 
+**Network, the game itself, memory, drive, shaders and sound** (FPS page) – more answers to "why did it hitch":
+- **Network gap** – while measuring, the program asks your router every 250 ms whether it answers (an ordinary ping inside the home network) and counts the packets the game had to send again. An online game without data from its server can freeze even when frames are smooth, so the gaps are also shown on their own, for example "the router did not answer 3 times, 12.0 s in total".
+- **The game itself** – when nothing outside the game explains a hitch, the program checks the thread that delivers frames: it was computing for at least 60 % of the frame, or waited at least half of it for another thread of the same game or for another program (named). Before, such hitches were only "undetermined".
+- **Memory** – Windows or a "RAM cleaner" took at least 256 MB and a fifth of the game's RAM at once, or Windows was moving data inside video memory far more often than usual.
+- **Drive** – how many operations took over 128 ms in the last 24 hours and how long the slowest one took, from the summaries Windows writes about once an hour. For a slow read in the game the program also tells whether the drive itself was slow or the request waited in the Windows queue.
+- **Shaders** – when Direct3D 12 reports its cache lookups, loading shaders that were already compiled is told apart from compiling new ones.
+- **The whole computer stopped** – nothing happened on any processor core for at least 30 % of the long frame. No program is blamed; look at the motherboard firmware and hardware.
+- **Sound** – gaps of the Windows sound device itself, and how many of them came together with a picture hitch. Both at once mean the whole system stalled, not just the game.
+
 **Hardware vs latency and stutter: more checks** (System page) – graphics card resets from the last 30 days, and on AMD computers: fTPM firmware from before AMD's stutter fix (PA-410), a missing or disabled 3D V-Cache service on Ryzen X3D processors with two core blocks, and a Radeon driver with stutters listed in AMD's release notes. The AMD checks rest on published data and have not been tried on AMD hardware.
 
 **FPS cap hint** (FPS page) – every measurement also records the average graphics card load. When the card ran at 95% or more and the game does not use NVIDIA Reflex, a note above the history suggests turning Reflex on in the game or setting a limit about 5% below the average FPS: a fully loaded card queues frames and latency rises.

@@ -242,7 +242,7 @@ pub struct Meaning {
 }
 
 /// Wartość pola wpisu z zamienionymi znakami XML.
-fn field(xml: &str, name: &str) -> Option<String> {
+pub(crate) fn field(xml: &str, name: &str) -> Option<String> {
     crate::whea::data(xml, name).map(|v| v.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
 }
 
