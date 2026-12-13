@@ -18,7 +18,6 @@
 //!
 //! Tryb 4 = stały kolor; wyłączenie = stały czarny. Liczba diod na kanale
 //! nie jest znana z urządzenia - ustawiamy 96 (więcej niż typowe zestawy).
-//! Nietestowane na sprzęcie.
 
 use super::hid::{self, Hid, HidDevice};
 

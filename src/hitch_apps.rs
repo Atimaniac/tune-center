@@ -140,6 +140,8 @@ const BACKGROUND: &[(&str, &str, Group)] = &[
     ("obs64.exe", "OBS Studio", Group::Capture),
     ("obs32.exe", "OBS Studio", Group::Capture),
     ("streamlabs obs.exe", "Streamlabs", Group::Capture),
+    ("tiktok live studio.exe", "TikTok LIVE Studio", Group::Capture),
+    ("mediasdk_server.exe", "TikTok LIVE Studio", Group::Capture),
     ("medal.exe", "Medal", Group::Capture),
     ("overwolf.exe", "Overwolf", Group::Capture),
     ("overwolfbrowser.exe", "Overwolf", Group::Capture),

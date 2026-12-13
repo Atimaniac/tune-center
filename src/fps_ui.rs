@@ -317,6 +317,32 @@ fn causes_text(causes: &[CauseCount]) -> String {
     causes.iter().map(|c| format!("{} {}", cause_name(&c.cause), c.count)).collect::<Vec<_>>().join(", ")
 }
 
+/// "Zacięcia powtarzają się co 60 s (5 razy)" i wspólna przyczyna, jeśli jest znana.
+fn rhythm_text(r: &crate::hitch_rhythm::Rhythm) -> String {
+    let period = crate::hitch_rhythm::period_text(r.period_s);
+    let mut text = crate::trf!("Zacięcia powtarzają się co {} ({} razy)", "Hitches repeat every {} ({} times)", period, r.count);
+    if let Some(cause) = &r.cause {
+        text += " - ";
+        text += &cause_name(cause);
+    }
+    text
+}
+
+fn rhythm_hint(r: &crate::hitch_rhythm::Rhythm) -> String {
+    let mut text = tr(
+        "Te zacięcia pojawiają się w równych odstępach, więc uruchamia je jakiś zegar: najczęściej program w tle, który co pewien czas coś sprawdza, zadanie systemu albo regularny zapis samej gry. Zamykaj programy w tle po jednym i mierz ponownie - zacięcia znikną po zamknięciu winnego. Jeśli zostają przy zamkniętych programach, robi to raczej gra.",
+        "These hitches come at even intervals, so some timer starts them: usually a background program that checks something every so often, a system task or the game's own regular save. Close background programs one at a time and measure again - the hitches disappear once the right one is closed. If they stay with the programs closed, it is more likely the game.",
+    )
+    .to_owned();
+    if let Some(cause) = &r.cause {
+        text += "\n\n";
+        text += &crate::trf!("Wspólny ślad co najmniej 3/4 tych zacięć: {}.", "Shared by at least 3/4 of these hitches: {}.", cause_name(cause));
+        text += " ";
+        text += cause_hint(cause);
+    }
+    text
+}
+
 /// Zacięcia typowe dla silnika gry - dopisek do wyjaśnienia przyczyn.
 fn engine_hint(engine: &str) -> Option<String> {
     let note = if engine.starts_with("Unreal") {
@@ -674,6 +700,9 @@ impl Meter {
                 ui.label(RichText::new(crate::trf!("Przyczyny zacięć: {}", "Hitch causes: {}", causes_text(&live.causes))).color(theme::warn()))
                     .on_hover_text(causes_hint(&live.causes, &live.engine));
             }
+            if let Some(r) = live.rhythm.as_ref() {
+                ui.label(RichText::new(rhythm_text(r)).color(theme::warn())).on_hover_text(rhythm_hint(r));
+            }
             if let Some(d) = live.diag.as_ref() {
                 let text = crate::stutter::line(d);
                 if !text.is_empty() {
@@ -852,7 +881,13 @@ impl Meter {
                     if r.causes.is_empty() {
                         ui.label(RichText::new("-").color(theme::muted()));
                     } else {
-                        ui.label(RichText::new(causes_text(&r.causes)).size(12.0)).on_hover_text(causes_hint(&r.causes, &r.engine));
+                        let (mut text, mut hint) = (causes_text(&r.causes), causes_hint(&r.causes, &r.engine));
+                        if let Some(rhythm) = r.rhythm.as_ref() {
+                            let period = crate::hitch_rhythm::period_text(rhythm.period_s);
+                            text = crate::trf!("co {period}: {}, razem: {text}", "every {period}: {}, all: {text}", rhythm.count);
+                            hint = format!("{}. {}\n\n{hint}", rhythm_text(rhythm), rhythm_hint(rhythm));
+                        }
+                        ui.label(RichText::new(text).size(12.0)).on_hover_text(hint);
                     }
                     if r.log.is_empty() {
                         ui.label(RichText::new("-").color(theme::muted()));

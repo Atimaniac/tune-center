@@ -20,7 +20,6 @@
 //!
 //! Tryb 0 = wyłączone, 1 = stały kolor. Zatwierdzenia w pamięci (0x3F) nie
 //! wysyłamy - po wyłączeniu zasilania wraca efekt ustawiony w urządzeniu.
-//! Nietestowane na sprzęcie.
 
 use super::hid::{self, Hid, HidDevice, Iface};
 

@@ -8,7 +8,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! ASRock Polychrome na USB: kontroler podświetlenia płyt głównych ASRock
-//! (26CE:01A2) i taśmy DeskMini (26CE:01A6). Nietestowane na sprzęcie.
+//! (26CE:01A2) i taśmy DeskMini (26CE:01A6).
 //!
 //! Zapis: raport 0 + 64 bajty, po każdym odpowiedź 64 bajty. Polecenia
 //! (bajt 1 raportu):

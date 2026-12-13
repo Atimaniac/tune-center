@@ -383,7 +383,7 @@ pub mod gpu_bg {
         "csrss.exe", "dwm.exe", "winlogon.exe", "fontdrvhost.exe", "audiodg.exe", "ctfmon.exe", "sihost.exe", "explorer.exe",
         "svchost.exe", "smss.exe", "lsass.exe", "services.exe", "wininit.exe", "conhost.exe", "textinputhost.exe",
         "startmenuexperiencehost.exe", "shellexperiencehost.exe", "searchhost.exe", "taskmgr.exe", "applicationframehost.exe",
-        "obs64.exe", "obs32.exe", "streamlabs obs.exe", "nvidia overlay.exe", "nvcontainer.exe", "nvidia app.exe",
+        "obs64.exe", "obs32.exe", "streamlabs obs.exe", "tiktok live studio.exe", "mediasdk_server.exe", "nvidia overlay.exe", "nvcontainer.exe", "nvidia app.exe",
         "nvsphelper64.exe", "gamebar.exe", "gamebarftserver.exe", "xboxgamebarwidgets.exe", "broadcastdvrserver.exe",
         "medal.exe", "rtss.exe", "msiafterburner.exe", "amdrsserv.exe", "radeonsoftware.exe", "steam.exe", "steamwebhelper.exe",
     ];

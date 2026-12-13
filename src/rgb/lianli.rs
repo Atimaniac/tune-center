@@ -10,7 +10,7 @@
 
 //! Huby wentylatorów Lian Li UNI FAN (SL, AL, SL Infinity, SL V2, AL V2) na
 //! USB (0CF2:A100-A106): obroty czterech grup, sterowanie ich prędkością i
-//! podświetlenie (tylko AL V2). Nietestowane na sprzęcie.
+//! podświetlenie (tylko AL V2).
 //!
 //! Raporty funkcyjne z numerem raportu 0xE0:
 //! - 0xE0 0x50 0x00 → potem raport wejściowy 0xE0: obroty grup (4 × u16

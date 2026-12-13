@@ -12,7 +12,6 @@
 //! huby wentylatorów Lian Li UNI FAN (obroty i sterowanie czterema grupami)
 //! oraz chłodzenia wodne ASUS ROG Ryujin II / III (temperatura cieczy, obroty
 //! pompy - tylko odczyt; wentylator bloku - odczyt i sterowanie).
-//! Nietestowane na sprzęcie.
 //!
 //! Ryujin, raporty z numerem 0xEC:
 //! - 0x99 → odpowiedź 0x19: temperatura cieczy (stopnie i dziesiąte w dwóch

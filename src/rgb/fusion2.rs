@@ -20,7 +20,7 @@
 //! - 0xCC 0x28 0xFF 0x00 (5711: 0x07): zastosowanie.
 //!
 //! Typ 0 = brak efektu (wyłączone), 1 = stały kolor. Nic nie jest zapisywane
-//! w pamięci kontrolera. Nietestowane na sprzęcie.
+//! w pamięci kontrolera.
 
 use super::hid::{self, Hid, HidDevice};
 

@@ -477,6 +477,7 @@ mod tests {
             stats: Stats { avg: 100.0, low1, hitches: 6, ..Default::default() },
             setup: String::new(),
             causes: Vec::new(),
+            rhythm: None,
             engine: String::new(),
             log: Vec::new(),
             memory: None,

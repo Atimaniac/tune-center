@@ -831,14 +831,9 @@ fn rgb(r: &mut Report, live: &Live) {
             None => String::new(),
         };
         let line = format!(
-            "{} [{}{}] {} ({}){st}",
+            "{} [{}] {} ({}){st}",
             info.name,
             info.family.label(),
-            if info.family.tested() {
-                ""
-            } else {
-                ", untested"
-            },
             info.detail,
             info.id
         );

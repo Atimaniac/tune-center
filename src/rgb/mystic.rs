@@ -9,7 +9,7 @@
 //! Program czyta raport, zmienia efekt i kolor stref, i zapisuje go z
 //! powrotem - pozostałe ustawienia zostają. Oryginalny raport jest
 //! zapamiętywany, więc oddanie sterowania przywraca poprzedni efekt.
-//! Efekt 0 = wyłączone, 1 = stały kolor. Nietestowane na sprzęcie.
+//! Efekt 0 = wyłączone, 1 = stały kolor.
 
 use super::hid::{self, Hid, HidDevice};
 

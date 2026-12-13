@@ -942,6 +942,20 @@ impl Collector {
         summarize(p.hitches().iter().map(|h| classify(*h, pid, &self.context, ticks_per_ms, driver)))
     }
 
+    /// Równy odstęp między zacięciami procesu `pid`, jeśli jest.
+    pub fn rhythm(&self, pid: u32, driver: &dyn Fn(u64) -> String) -> Option<crate::hitch_rhythm::Rhythm> {
+        let hitches = self.procs.get(&pid)?.hitches();
+        if self.ms_per_tick <= 0.0 {
+            return None;
+        }
+        // Chwila początku długiej klatki, w sekundach od pierwszego zacięcia.
+        let base = hitches.first()?.0;
+        let times: Vec<f64> = hitches.iter().map(|(end, ms)| ((end - base) as f64 * self.ms_per_tick - *ms as f64) / 1000.0).collect();
+        let (period, hits) = crate::hitch_rhythm::find(&times)?;
+        let causes = hits.iter().map(|i| classify(hitches[*i], pid, &self.context, 1.0 / self.ms_per_tick, driver)).collect();
+        Some(crate::hitch_rhythm::Rhythm { period_s: period as f32, count: hits.len() as u32, cause: crate::hitch_rhythm::common(causes) })
+    }
+
     /// Odstęp sklejania operacji na plikach: 10 ms w tikach.
     pub fn io_merge_ticks(&self) -> i64 {
         if self.ms_per_tick > 0.0 {
@@ -1025,6 +1039,9 @@ pub struct Run {
     /// Prawdopodobne przyczyny zacięć, od najczęstszej.
     #[serde(default)]
     pub causes: Vec<CauseCount>,
+    /// Zacięcia powtarzające się w równych odstępach.
+    #[serde(default)]
+    pub rhythm: Option<crate::hitch_rhythm::Rhythm>,
     /// Silnik gry (i API grafiki), jeśli udało się go rozpoznać.
     #[serde(default)]
     pub engine: String,
@@ -1843,6 +1860,8 @@ pub struct Live {
     pub secs: f32,
     /// Prawdopodobne przyczyny zacięć, od najczęstszej.
     pub causes: Vec<CauseCount>,
+    /// Zacięcia powtarzające się w równych odstępach.
+    pub rhythm: Option<crate::hitch_rhythm::Rhythm>,
     /// Wykres czasu klatek całego pomiaru.
     pub graph: Graph,
     /// Silnik gry (i API grafiki), jeśli udało się go rozpoznać.
@@ -2112,6 +2131,7 @@ impl Meter {
                 live.graph = graph(c.frames(pid), GRAPH_COLUMNS);
                 let modules = &self.modules;
                 live.causes = c.causes(pid, &|routine| crate::dpc::driver_of(modules, routine));
+                live.rhythm = c.rhythm(pid, &|routine| crate::dpc::driver_of(modules, routine));
                 live.diag = Some(c.diag(pid, self.refresh_ms, &|routine| crate::dpc::driver_of(modules, routine)));
             }
             live.log = c.context.log_notes();
@@ -2257,6 +2277,7 @@ impl Meter {
             stats: live.stats,
             setup: setup.to_owned(),
             causes: live.causes,
+            rhythm: live.rhythm,
             engine: live.engine,
             log: live.log,
             memory: live.memory,
@@ -2962,6 +2983,23 @@ mod cause_tests {
         assert_eq!(s[0], CauseCount { cause: Cause::Shader, count: 2 });
         assert_eq!(s.len(), 3);
         assert!(summarize(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn collector_finds_even_spacing() {
+        // 100 klatek/s przez 5 minut, co 60 s klatka 60 ms (1 tik = 1 us).
+        let mut c = Collector::new(0.001);
+        let (mut t, mut next) = (0i64, 20_000_000i64);
+        while t < 300_000_000 {
+            let long = t >= next;
+            t += if long { 60_000 } else { 10_000 };
+            next += if long { 60_000_000 } else { 0 };
+            c.add(7, Source::Api, t);
+        }
+        let r = c.rhythm(7, &|_| String::new()).unwrap();
+        assert!((r.period_s - 60.0).abs() < 0.1, "{r:?}");
+        assert_eq!((r.count, r.cause), (5, None));
+        assert_eq!(c.rhythm(99, &|_| String::new()), None);
     }
 
     #[test]

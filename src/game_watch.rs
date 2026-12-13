@@ -152,7 +152,7 @@ const NOT_GAMES: &[&str] = &[
     "msedgewebview2.exe", "discord.exe", "slack.exe", "teams.exe", "ms-teams.exe", "zoom.exe", "telegram.exe", "whatsapp.exe",
     "spotify.exe", "vlc.exe", "mpc-hc64.exe", "mpc-be64.exe", "mpv.exe", "potplayermini64.exe", "obs64.exe", "code.exe",
     "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "galaxyclient.exe", "battle.net.exe", "eadesktop.exe",
-    "nvidia app.exe", "nvcontainer.exe", "photoshop.exe", "blender.exe",
+    "tiktok live studio.exe", "mediasdk_server.exe", "nvidia app.exe", "nvcontainer.exe", "photoshop.exe", "blender.exe",
 ];
 
 /// Czy proces z pierwszego planu wygląda na grę spoza bibliotek sklepów

@@ -127,20 +127,7 @@ fn device_card(
     changed: &mut bool,
 ) {
     let info = &entry.info;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(&info.name).size(15.5).strong().color(theme::text()));
-        if !info.family.tested() {
-            ui.label(
-                RichText::new(tr("nietestowane", "untested"))
-                    .size(11.0)
-                    .color(warn()),
-            )
-            .on_hover_text(tr(
-                "Ta rodzina urządzeń nie była sprawdzona na prawdziwym sprzęcie. Program niczego nie zapisuje na stałe, ale efekt może być inny niż wybrany.",
-                "This device family was not checked on real hardware. The program saves nothing permanently, but the result may differ from the choice.",
-            ));
-        }
-    });
+    ui.label(RichText::new(&info.name).size(15.5).strong().color(theme::text()));
     ui.label(RichText::new(info.family.label()).size(12.0).color(muted()));
     if !info.detail.is_empty() {
         ui.add(egui::Label::new(RichText::new(&info.detail).size(11.5).color(muted())).wrap());

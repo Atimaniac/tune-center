@@ -12,9 +12,7 @@
 //!   zasilania wracają do swoich efektów, a program ustawia kolor ponownie
 //!   przy każdym starcie,
 //! - wykrywanie urządzeń to wyłącznie odczyty (lista USB, zapytania o
-//!   konfigurację); pierwszy zapis następuje dopiero po wyborze trybu,
-//! - urządzenia, których nie dało się sprawdzić na prawdziwym sprzęcie, są
-//!   oznaczone w interfejsie jako „nietestowane”.
+//!   konfigurację); pierwszy zapis następuje dopiero po wyborze trybu.
 
 pub mod aura;
 pub mod corsair;
@@ -230,14 +228,6 @@ pub enum Family {
 }
 
 impl Family {
-    /// Sprawdzone na prawdziwym sprzęcie.
-    pub fn tested(self) -> bool {
-        matches!(
-            self,
-            Family::EneRam | Family::CorsairRam | Family::Skydimo | Family::Logitech
-        )
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Family::EneRam => crate::i18n::tr("Pamięć RAM (ENE, SMBus)", "RAM (ENE, SMBus)"),

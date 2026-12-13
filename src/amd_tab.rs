@@ -784,8 +784,8 @@ impl AmdTab {
             theme::info(
                 ui,
                 &crate::trf!(
-                    "Zakres: {} .. +{}. Curve Shaper dodaje się do Curve Optimizera: -20 tutaj i -20 na rdzeniu to razem -40 w tym zakresie. Wartość dodatnia podnosi napięcie. Funkcja nie była jeszcze sprawdzona na prawdziwym Ryzenie 9000; każdy zapis jest porównywany z odczytem.",
-                    "Range: {} .. +{}. Curve Shaper adds to Curve Optimizer: -20 here and -20 on a core make -40 in that range. A positive value raises the voltage. This feature has not been tested on a real Ryzen 9000 yet; every write is compared with a read-back.",
+                    "Zakres: {} .. +{}. Curve Shaper dodaje się do Curve Optimizera: -20 tutaj i -20 na rdzeniu to razem -40 w tym zakresie. Wartość dodatnia podnosi napięcie. Każdy zapis jest porównywany z odczytem.",
+                    "Range: {} .. +{}. Curve Shaper adds to Curve Optimizer: -20 here and -20 on a core make -40 in that range. A positive value raises the voltage. Every write is compared with a read-back.",
                     amd::SHAPER_MIN,
                     amd::SHAPER_MAX
                 ),

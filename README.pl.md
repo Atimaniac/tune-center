@@ -1265,6 +1265,12 @@ pokazują też:
 - **w tle** - wszystkie programy z powyższej listy, które działały w trakcie
   pomiaru, nawet jeśli nie trafiły w żadne zacięcie.
 
+Gdy zacięcia wracają w równych odstępach, program o tym pisze, np. "Zacięcia
+powtarzają się co 60 s (5 razy)". Równy odstęp wskazuje na zegar: najczęściej
+program w tle, zadanie systemu albo regularny zapis samej gry. Jeśli większość
+tych zacięć ma wspólną przyczynę, program ją podaje. Potrzebne są co najmniej
+cztery takie zacięcia, więc przy odstępie 60 s pomiar musi trwać kilka minut.
+
 Przyczyny widać pod kafelkami w trakcie pomiaru i w kolumnie "Przyczyny
 zacięć" historii; podpowiedź przy każdej wyjaśnia, co oznacza i co może pomóc.
 Kompilację shaderów program rozpoznaje pewnie tylko wtedy, gdy plik pamięci
