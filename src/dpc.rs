@@ -22,12 +22,17 @@ pub enum Kind {
     Isr,
 }
 
+/// Progi, od których procedury są liczone osobno (µs).
+pub const SLOW_US: [f64; 4] = [100.0, 500.0, 1000.0, 2000.0];
+
 /// Liczniki jednej procedury albo sterownika (czasy w mikrosekundach).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Times {
     pub count: u64,
     pub max_us: f64,
     pub total_us: f64,
+    /// Ile razy procedura trwała co najmniej tyle, co kolejne progi `SLOW_US`.
+    pub slow: [u64; SLOW_US.len()],
 }
 
 impl Times {
@@ -35,12 +40,18 @@ impl Times {
         self.count += 1;
         self.total_us += us;
         self.max_us = self.max_us.max(us);
+        for (n, limit) in self.slow.iter_mut().zip(SLOW_US) {
+            *n += (us >= limit) as u64;
+        }
     }
 
     fn merge(&mut self, o: &Times) {
         self.count += o.count;
         self.total_us += o.total_us;
         self.max_us = self.max_us.max(o.max_us);
+        for (n, more) in self.slow.iter_mut().zip(o.slow) {
+            *n += more;
+        }
     }
 
     pub fn avg_us(&self) -> f64 {
@@ -53,7 +64,7 @@ impl Times {
 }
 
 /// Zbiera zdarzenia w trakcie pomiaru (klucz: rodzaj i adres procedury).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Collector {
     routines: HashMap<(Kind, u64), Times>,
     pub hard_faults: u64,
@@ -146,6 +157,11 @@ impl Row {
     pub fn worst_us(&self) -> f64 {
         self.dpc.max_us.max(self.isr.max_us)
     }
+
+    /// Ile razy DPC i ISR sterownika trwały co najmniej tyle, co progi `SLOW_US`.
+    pub fn slow(&self) -> [u64; SLOW_US.len()] {
+        std::array::from_fn(|i| self.dpc.slow[i] + self.isr.slow[i])
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -164,6 +180,9 @@ pub struct Report {
     pub busy_pct: f64,
     /// Udział czasu DPC i ISR w czasie każdego rdzenia (%), po numerze rdzenia.
     pub per_cpu: Vec<(u16, f64)>,
+    /// Zdarzenia i bufory, których Windows nie zdążył zapisać - wynik może
+    /// być wtedy zaniżony.
+    pub lost: u64,
 }
 
 /// Ocena wyniku: najdłuższa procedura i opóźnienie wybudzenia.
@@ -235,6 +254,7 @@ pub fn report(c: &Collector, modules: &[(u64, String)], secs: f64, cpus: usize, 
         wake_avg_us: wake.1,
         busy_pct: if secs > 0.0 && cpus > 0 { total / (secs * 1e6 * cpus as f64) * 100.0 } else { 0.0 },
         per_cpu: per_cpu_pct(c, secs),
+        lost: 0,
         rows,
     }
 }
@@ -248,7 +268,7 @@ mod sys {
     use windows::core::{GUID, HSTRING, PWSTR};
     use windows::Win32::System::Diagnostics::Etw::{
         CloseTrace, ControlTraceW, OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE, EVENT_RECORD,
-        EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_DPC, EVENT_TRACE_FLAG_INTERRUPT,
+        EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_DPC, EVENT_TRACE_FLAG_INTERRUPT,
         EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
         EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
         PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
@@ -394,11 +414,16 @@ mod sys {
         }
     }
 
-    fn stop_session(handle: CONTROLTRACE_HANDLE, s: Session) {
+    /// Wysyła polecenie do sesji i oddaje liczbę zdarzeń i buforów, które
+    /// sesja dotąd zgubiła; `None`, gdy polecenie się nie udało.
+    fn control(handle: CONTROLTRACE_HANDLE, s: Session, what: EVENT_TRACE_CONTROL) -> Option<u64> {
         let mut p = props(s);
-        unsafe {
-            let _ = ControlTraceW(handle, &HSTRING::from(s.name), &mut p.p, EVENT_TRACE_CONTROL_STOP);
-        }
+        let r = unsafe { ControlTraceW(handle, &HSTRING::from(s.name), &mut p.p, what) };
+        (r.0 == 0).then_some(p.p.EventsLost as u64 + p.p.RealTimeBuffersLost as u64 + p.p.LogBuffersLost as u64)
+    }
+
+    fn stop_session(handle: CONTROLTRACE_HANDLE, s: Session) -> u64 {
+        control(handle, s, EVENT_TRACE_CONTROL_STOP).unwrap_or(0)
     }
 
     /// Działający pomiar.
@@ -449,16 +474,27 @@ mod sys {
         }
 
         /// Kończy pomiar i oddaje zebrane liczniki.
-        pub fn finish(mut self) -> Collector {
-            self.stop();
-            self.context.collector.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default()
+        pub fn finish(self) -> Collector {
+            self.finish_counted().0
         }
 
-        fn stop(&mut self) {
-            if let Some(consumer) = self.consumer.take() {
-                stop_session(self.handle, self.session);
-                let _ = consumer.join();
-            }
+        /// Jak `finish`, razem z liczbą zgubionych zdarzeń i buforów.
+        pub fn finish_counted(mut self) -> (Collector, u64) {
+            let lost = self.stop();
+            (self.context.collector.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default(), lost)
+        }
+
+        /// Liczniki trwającego pomiaru i to, co sesja dotąd zgubiła.
+        pub fn so_far(&self) -> (Collector, u64) {
+            let c = self.context.collector.lock().map(|c| c.clone()).unwrap_or_default();
+            (c, control(self.handle, self.session, EVENT_TRACE_CONTROL_QUERY).unwrap_or(0))
+        }
+
+        fn stop(&mut self) -> u64 {
+            let Some(consumer) = self.consumer.take() else { return 0 };
+            let lost = stop_session(self.handle, self.session);
+            let _ = consumer.join();
+            lost
         }
     }
 
@@ -497,31 +533,29 @@ mod sys {
 
     /// Test wybudzania: ten wątek co 1 ms zapisuje czas i ustawia zdarzenie,
     /// a drugi wątek, o najwyższym priorytecie, czeka na nie i mierzy, po jakim
-    /// czasie dostał procesor. Zwraca (max, średnia) w µs.
-    pub fn wake_test(stop: &AtomicBool) -> (f64, f64) {
+    /// czasie dostał procesor. Wynik na bieżąco w `out`: (max, suma, liczba) w µs.
+    pub fn wake_test(stop: &AtomicBool, out: &Arc<Mutex<(f64, f64, u64)>>) {
         use std::sync::atomic::AtomicI64;
         const TIME_CRITICAL: i32 = 15;
         let us_per_tick = 1e6 / qpc_freq();
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event == 0 {
-            return (0.0, 0.0);
+            return;
         }
         let sent = Arc::new(AtomicI64::new(0));
         let done = Arc::new(AtomicBool::new(false));
-        let (s, d) = (sent.clone(), done.clone());
+        let (s, d, out) = (sent.clone(), done.clone(), out.clone());
         let waiter = crate::spawn("dpc-wake-wait", move || {
-            let (mut max, mut sum, mut n) = (0.0f64, 0.0f64, 0u64);
             unsafe { SetThreadPriority(GetCurrentThread(), TIME_CRITICAL) };
             while !d.load(Ordering::Relaxed) {
                 if unsafe { WaitForSingleObject(event, 200) } != 0 {
                     continue;
                 }
                 let late = ((qpc() - s.load(Ordering::Relaxed)) as f64 * us_per_tick).max(0.0);
-                max = max.max(late);
-                sum += late;
-                n += 1;
+                if let Ok(mut o) = out.lock() {
+                    *o = (o.0.max(late), o.1 + late, o.2 + 1);
+                }
             }
-            (max, if n > 0 { sum / n as f64 } else { 0.0 })
         });
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -529,9 +563,8 @@ mod sys {
             unsafe { SetEvent(event) };
         }
         done.store(true, Ordering::Relaxed);
-        let result = waiter.join().unwrap_or((0.0, 0.0));
+        let _ = waiter.join();
         unsafe { CloseHandle(event) };
-        result
     }
 }
 
@@ -602,8 +635,10 @@ impl Drop for KeepAwake {
 /// Stan analizatora dla interfejsu.
 #[derive(Clone, Default)]
 pub struct State {
-    /// Trwający pomiar: początek i zaplanowany czas (s).
+    /// Trwający pomiar: początek i zaplanowany czas (s; 0 - do zakończenia).
     pub running: Option<(Instant, u64)>,
+    /// Dotychczasowy wynik trwającego pomiaru.
+    pub live: Option<Report>,
     pub report: Option<Report>,
     /// Poprzedni wynik - do porównania po zmianie ustawień.
     pub previous: Option<Report>,
@@ -613,7 +648,7 @@ pub struct State {
 pub struct Dpc {
     shared: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
-    /// Wybrany czas pomiaru (s).
+    /// Wybrany czas pomiaru (s); 0 - bez limitu, do zakończenia przyciskiem.
     pub secs: u64,
     /// Rdzenie przerwań karty graficznej i dźwięku.
     pub irq: IrqPanel,
@@ -643,7 +678,7 @@ impl Dpc {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    /// Zaczyna pomiar na `self.secs` sekund (w tle).
+    /// Zaczyna pomiar na `self.secs` sekund (0: do zakończenia) w tle.
     #[cfg(windows)]
     pub fn start(&self, repaint: impl Fn() + Send + 'static) {
         let secs = self.secs;
@@ -653,14 +688,21 @@ impl Dpc {
                 return;
             }
             s.running = Some((Instant::now(), secs));
+            s.live = None;
             s.error = None;
         }
         self.stop.store(false, Ordering::Relaxed);
         let (shared, stop) = (self.shared.clone(), self.stop.clone());
         crate::spawn("dpc", move || {
-            let result = measure(secs, &stop, &repaint);
+            let result = measure(secs, &stop, &|live| {
+                if let (Some(live), Ok(mut s)) = (live, shared.lock()) {
+                    s.live = Some(live);
+                }
+                repaint();
+            });
             if let Ok(mut s) = shared.lock() {
                 s.running = None;
+                s.live = None;
                 match result {
                     Ok(report) => {
                         s.previous = s.report.take();
@@ -780,25 +822,35 @@ impl IrqPanel {
     }
 }
 
-/// Jeden pomiar: śledzenie i test wybudzania przez `secs` sekund albo do Stop.
+/// Jeden pomiar: śledzenie i test wybudzania przez `secs` sekund (0: bez
+/// limitu) albo do Stop. `tick` co 250 ms, co sekundę z dotychczasowym wynikiem.
 #[cfg(windows)]
-pub fn measure(secs: u64, stop: &Arc<AtomicBool>, tick: &dyn Fn()) -> Result<Report, String> {
+pub fn measure(secs: u64, stop: &Arc<AtomicBool>, tick: &dyn Fn(Option<Report>)) -> Result<Report, String> {
     let modules = sys::modules();
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let trace = sys::Trace::start(sys::ANALYZER)?;
     let started = Instant::now();
     let wake_stop = Arc::new(AtomicBool::new(false));
-    let ws = wake_stop.clone();
-    let wake = crate::spawn("dpc-wake", move || sys::wake_test(&ws));
-    while started.elapsed() < Duration::from_secs(secs) && !stop.load(Ordering::Relaxed) {
+    let woken: Arc<Mutex<(f64, f64, u64)>> = Arc::default();
+    let (ws, w) = (wake_stop.clone(), woken.clone());
+    let wake = crate::spawn("dpc-wake", move || sys::wake_test(&ws, &w));
+    let woke = || woken.lock().map(|w| (w.0, if w.2 > 0 { w.1 / w.2 as f64 } else { 0.0 })).unwrap_or_default();
+    let mut step = 0u32;
+    while (secs == 0 || started.elapsed() < Duration::from_secs(secs)) && !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
-        tick();
+        step += 1;
+        tick(step.is_multiple_of(4).then(|| {
+            let (c, lost) = trace.so_far();
+            Report { lost, ..report(&c, &modules, started.elapsed().as_secs_f64(), cpus, woke()) }
+        }));
     }
     wake_stop.store(true, Ordering::Relaxed);
-    let wake = wake.join().unwrap_or((0.0, 0.0));
+    let _ = wake.join();
     let elapsed = started.elapsed().as_secs_f64();
-    let collector = trace.finish();
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    Ok(report(&collector, &modules, elapsed, cpus, wake))
+    let (collector, lost) = trace.finish_counted();
+    // Sterowniki załadowane w trakcie długiego pomiaru też mają mieć nazwy.
+    let modules = if secs == 0 { sys::modules() } else { modules };
+    Ok(Report { lost, ..report(&collector, &modules, elapsed, cpus, woke()) })
 }
 
 #[cfg(test)]
@@ -834,7 +886,10 @@ mod tests {
         let r = report(&c, &modules(), 10.0, 4, (800.0, 40.0));
         assert_eq!(r.rows.len(), 2);
         assert_eq!(r.rows[0].driver, "nvlddmkm.sys");
-        assert_eq!(r.rows[0].dpc, Times { count: 2, max_us: 1200.0, total_us: 1400.0 });
+        assert_eq!(r.rows[0].dpc, Times { count: 2, max_us: 1200.0, total_us: 1400.0, slow: [2, 1, 1, 0] });
+        // DPC i ISR razem; progi włącznie.
+        assert_eq!(r.rows[0].slow(), [2, 1, 1, 0]);
+        assert_eq!(r.rows[1].slow(), [2, 0, 0, 0]);
         assert_eq!(r.rows[0].isr.count, 1);
         assert_eq!(r.rows[1].dpc.avg_us(), 200.0);
         assert_eq!((r.dpc_max_us, r.isr_max_us, r.over_1ms, r.hard_faults), (1200.0, 50.0, 1, 3));
@@ -875,7 +930,15 @@ mod tests {
     #[test]
     #[ignore]
     fn dpc_live() {
-        let r = measure(5, &Arc::default(), &|| {}).expect("measure");
+        let live = std::cell::Cell::new((0u32, 0u64));
+        let r = measure(5, &Arc::default(), &|l| {
+            if let Some(l) = l {
+                live.set((live.get().0 + 1, l.rows.iter().map(|r| r.dpc.count).sum()));
+            }
+        })
+        .expect("measure");
+        eprintln!("na bieżąco {:?}, zgubione {}", live.get(), r.lost);
+        assert!(live.get().0 >= 4 && live.get().1 > 0);
         eprintln!(
             "{:.1} s: DPC max {:.0} us, ISR max {:.0} us, >1ms {}, hard faults {}, wake max {:.0} avg {:.0} us, busy {:.3} %",
             r.secs, r.dpc_max_us, r.isr_max_us, r.over_1ms, r.hard_faults, r.wake_max_us, r.wake_avg_us, r.busy_pct
@@ -883,8 +946,8 @@ mod tests {
         eprintln!("per core: {}", per_cpu_text(&r.per_cpu, 6));
         for row in r.rows.iter().take(12) {
             eprintln!(
-                "{:<24} DPC {:>7} max {:>7.1} avg {:>6.1}   ISR {:>7} max {:>7.1}",
-                row.driver, row.dpc.count, row.dpc.max_us, row.dpc.avg_us(), row.isr.count, row.isr.max_us
+                "{:<24} DPC {:>7} max {:>7.1} avg {:>6.1}   ISR {:>7} max {:>7.1}   wolne {:?}",
+                row.driver, row.dpc.count, row.dpc.max_us, row.dpc.avg_us(), row.isr.count, row.isr.max_us, row.slow()
             );
         }
         assert!(r.rows.iter().map(|r| r.dpc.count).sum::<u64>() > 100, "no DPC events");
@@ -904,10 +967,10 @@ mod awake_tests {
         let cpu = detect_gpu_cpu().expect("gpu cpu");
         eprintln!("GPU DPC core: {cpu}");
         let gpu = |r: &Report| r.rows.iter().find(|x| GPU_DRIVERS.contains(&x.driver.to_lowercase().as_str())).cloned().unwrap_or_default();
-        let before = gpu(&measure(15, &Arc::default(), &|| {}).unwrap());
+        let before = gpu(&measure(15, &Arc::default(), &|_| {}).unwrap());
         let keep = KeepAwake::start(cpu);
         std::thread::sleep(Duration::from_secs(1));
-        let during = gpu(&measure(15, &Arc::default(), &|| {}).unwrap());
+        let during = gpu(&measure(15, &Arc::default(), &|_| {}).unwrap());
         drop(keep);
         eprintln!("without: {} max {:.0} us avg {:.0} us ({} DPC)", before.driver, before.dpc.max_us, before.dpc.avg_us(), before.dpc.count);
         eprintln!("with:    {} max {:.0} us avg {:.0} us ({} DPC)", during.driver, during.dpc.max_us, during.dpc.avg_us(), during.dpc.count);

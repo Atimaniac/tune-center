@@ -1045,11 +1045,16 @@ sterownika. Mierzy, jak długo sterowniki blokują procesor w procedurach DPC
 i obsłudze przerwań (ISR) - to one powodują trzaski dźwięku i przycięcia mimo
 wysokiego FPS. Pomiar wymaga administratora i tylko obserwuje system
 (systemowe śledzenie ETW: DPC, przerwania, twarde błędy stron); niczego nie
-zmienia. Czas pomiaru: 15 s, 30 s, 1 min albo 5 min.
+zmienia. Czas pomiaru: od 15 s do 5 min albo bez limitu.
 
 - **Tabela sterowników** od najgorszego: najdłuższe i średnie DPC, liczba
   DPC, najdłuższe ISR, liczba ISR i łączny czas. Zielony do 0,5 ms, żółty do
   1 ms, czerwony powyżej.
+- **Ile razy za wolno**: dla każdego sterownika liczba procedur od 0,1, 0,5, 1
+  i 2 ms - widać, czy to jednorazowy skok, czy stały problem.
+- **Pomiar bez limitu**: włącz, graj i kliknij "Zakończ teraz"; dotychczasowy
+  wynik widać na bieżąco. Gdy Windows nie zdąży zapisać części danych, strona
+  ostrzega, że wynik może być zaniżony.
 - **Kafelki**: najdłuższe DPC, najdłuższe ISR, opóźnienie wybudzenia, twarde
   błędy stron i udział czasu rdzeni w DPC i ISR - każdy z wynikiem
   poprzedniego pomiaru, do porównania po zmianie ustawienia na stronie System.

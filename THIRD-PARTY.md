@@ -163,6 +163,9 @@ structure layouts and command numbers were.
 - PresentMon (https://github.com/GameTechDev/PresentMon, MIT, Copyright (C)
   Intel Corporation): event numbers and the definitions of input-to-screen
   latency, animation error and the display-interrupt match on the FPS page.
+- DpcLatencyMon (https://github.com/aufkrawall/DpcLatencyMon, MIT, Copyright
+  (c) 2026 aufkrawall): the ideas of a measurement without a time limit, slow
+  routine counts per driver and the lost data warning on the Stutter page.
 - Pavise-Game (https://github.com/dulaiduwang003/Pavise-Game, GPL-3.0): where
   Windows records programs with the Fault Tolerant Heap turned on.
 - RepairBadTweaks (https://github.com/zoicware/RepairBadTweaks, MIT): part of

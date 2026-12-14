@@ -68,6 +68,16 @@ fn summary(ui: &mut egui::Ui, r: &Report, prev: Option<&Report>) {
         ),
     };
     ui.label(RichText::new(text).strong().color(color));
+    if r.lost > 0 {
+        ui.label(
+            RichText::new(crate::trf!(
+                "Windows nie zdążył zapisać części danych (zgubione: {}), więc wynik może być zaniżony. Zmierz ponownie, najlepiej przy mniejszym obciążeniu procesora.",
+                "Windows did not manage to record part of the data (lost: {}), so the result may read too low. Measure again, preferably with a lower processor load.",
+                r.lost
+            ))
+            .color(theme::warn()),
+        );
+    }
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         tile(
@@ -146,7 +156,7 @@ fn summary(ui: &mut egui::Ui, r: &Report, prev: Option<&Report>) {
 fn table(ui: &mut egui::Ui, r: &Report) {
     egui::ScrollArea::vertical().id_salt("dpc_scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        egui::Grid::new("dpc_drivers").striped(true).num_columns(7).spacing([22.0, 6.0]).show(ui, |ui| {
+        egui::Grid::new("dpc_drivers").striped(true).num_columns(11).spacing([22.0, 6.0]).show(ui, |ui| {
             for title in [
                 tr("Sterownik", "Driver"),
                 tr("DPC najdłuższe", "DPC longest"),
@@ -157,6 +167,12 @@ fn table(ui: &mut egui::Ui, r: &Report) {
                 tr("Łącznie", "Total"),
             ] {
                 ui.label(RichText::new(title).strong().color(theme::accent()));
+            }
+            for title in ["≥ 0.1 ms", "≥ 0.5 ms", "≥ 1 ms", "≥ 2 ms"] {
+                ui.label(RichText::new(title).strong().color(theme::accent())).on_hover_text(tr(
+                    "Ile razy DPC i ISR tego sterownika trwały co najmniej tyle. Jeden taki przypadek to zwykle jednorazowy skok, setki oznaczają stały problem ze sterownikiem. Trzaski dźwięku i przycięcia zaczynają się zwykle od 1-2 ms.",
+                    "How many times this driver's DPCs and ISRs took at least this long. A single case is usually a one-off spike, hundreds mean a constant problem with the driver. Audio crackle and stutter usually start at 1-2 ms.",
+                ));
             }
             ui.end_row();
             for row in r.rows.iter().take(40) {
@@ -176,6 +192,10 @@ fn table(ui: &mut egui::Ui, r: &Report) {
                 cell(ui, row.isr.count, row.isr.max_us, true);
                 ui.label(row.isr.count.to_string());
                 ui.label(format!("{:.1} ms", (row.dpc.total_us + row.isr.total_us) / 1000.0));
+                for (n, limit) in row.slow().into_iter().zip(crate::dpc::SLOW_US) {
+                    let color = if n == 0 { theme::muted() } else { time_color(limit) };
+                    ui.label(RichText::new(n.to_string()).color(color));
+                }
                 ui.end_row();
             }
         });
@@ -495,8 +515,8 @@ impl Dpc {
         theme::info(
             ui,
             tr(
-                "Mierzy, jak długo sterowniki blokują procesor w procedurach DPC i obsłudze przerwań (ISR) - to one powodują trzaski dźwięku i przycięcia mimo wysokiego FPS. Pomiar tylko obserwuje system (śledzenie ETW Windows), niczego nie zmienia. Zmierz w trakcie typowego obciążenia (gra, muzyka), zmień jedno ustawienie na stronie System i zmierz ponownie - kafelki pokażą poprzedni wynik.",
-                "Measures how long drivers hold a processor in DPC routines and interrupt handlers (ISR) - these cause audio crackle and stutter despite high FPS. The measurement only observes the system (Windows ETW tracing) and changes nothing. Measure under a typical load (game, music), change one setting on the System page and measure again - the tiles show the previous result.",
+                "Mierzy, jak długo sterowniki blokują procesor w procedurach DPC i obsłudze przerwań (ISR) - to one powodują trzaski dźwięku i przycięcia mimo wysokiego FPS. Pomiar tylko obserwuje system (śledzenie ETW Windows), niczego nie zmienia. Zmierz w trakcie typowego obciążenia (gra, muzyka), zmień jedno ustawienie na stronie System i zmierz ponownie - kafelki pokażą poprzedni wynik. Rzadkie przycięcia najłatwiej złapać pomiarem bez limitu: włącz go, graj, a potem kliknij Zakończ teraz; wynik widać na bieżąco.",
+                "Measures how long drivers hold a processor in DPC routines and interrupt handlers (ISR) - these cause audio crackle and stutter despite high FPS. The measurement only observes the system (Windows ETW tracing) and changes nothing. Measure under a typical load (game, music), change one setting on the System page and measure again - the tiles show the previous result. Rare stutter is easiest to catch with the no-limit measurement: start it, play, then click Finish now; the result is shown live.",
             ),
         );
         if !elevated {
@@ -522,19 +542,25 @@ impl Dpc {
                 self.stop();
             }
             ui.label(tr("Czas:", "Duration:"));
-            for secs in [15u64, 30, 60, 300] {
-                let label = if secs >= 60 { format!("{} min", secs / 60) } else { format!("{secs} s") };
+            for secs in [15u64, 30, 60, 300, 0] {
+                let label = if secs == 0 { tr("bez limitu", "no limit").to_owned() } else if secs >= 60 { format!("{} min", secs / 60) } else { format!("{secs} s") };
                 if ui.add_enabled(!running, egui::Button::selectable(self.secs == secs, label)).clicked() {
                     self.secs = secs;
                 }
             }
             if let Some((started, secs)) = state.running {
                 let done = started.elapsed().as_secs_f32();
-                ui.add(
-                    egui::ProgressBar::new(done / secs.max(1) as f32)
-                        .desired_width(220.0)
-                        .text(format!("{:.0} / {secs} s", done.min(secs as f32))),
-                );
+                if secs == 0 {
+                    ui.spinner();
+                    let t = done as u64;
+                    ui.label(crate::trf!("mierzę od {}:{:02}:{:02}", "measuring for {}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60));
+                } else {
+                    ui.add(
+                        egui::ProgressBar::new(done / secs as f32)
+                            .desired_width(220.0)
+                            .text(format!("{:.0} / {secs} s", done.min(secs as f32))),
+                    );
+                }
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
         });
@@ -542,9 +568,14 @@ impl Dpc {
             ui.label(RichText::new(e).color(theme::warn()));
         }
         ui.add_space(8.0);
-        match &state.report {
+        // W trakcie pomiaru: dotychczasowy wynik, a „poprzednio” to ostatni gotowy.
+        let (shown, previous) = match &state.live {
+            Some(live) => (Some(live), state.report.as_ref()),
+            None => (state.report.as_ref(), state.previous.as_ref()),
+        };
+        match shown {
             Some(r) => {
-                summary(ui, r, state.previous.as_ref());
+                summary(ui, r, previous);
                 ui.add_space(8.0);
                 table(ui, r);
             }
