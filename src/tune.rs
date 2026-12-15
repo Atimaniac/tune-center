@@ -1778,10 +1778,20 @@ fn nic_power_write(target: &NicPower) -> Result<(), String> {
         ));
     }
     for p in &target.pm {
-        let mut args = String::new();
+        // „Pozwól komputerowi wyłączać to urządzenie”: Set-NetAdapterPowerManagement
+        // nie ma takiego parametru - to samo pole zmienia okno Menedżera urządzeń
+        // przez klasę WMI MSPower_DeviceEnable.
         if matches!(p.allow.as_str(), "Enabled" | "Disabled") {
-            args.push_str(&format!(" -AllowComputerToTurnOffDevice {}", p.allow));
+            script.push_str(&format!(
+                "$id = (Get-NetAdapter -Name '{}' -ErrorAction Stop).PnPDeviceID; \
+                 $w = @(Get-CimInstance -Namespace root\\wmi -ClassName MSPower_DeviceEnable -ErrorAction Stop | Where-Object {{ $_.InstanceName -like ($id + '_*') }}); \
+                 if ($w.Count -eq 0) {{ throw 'MSPower_DeviceEnable' }}; \
+                 $w | Set-CimInstance -Property @{{ Enable = ${} }} -ErrorAction Stop; ",
+                q(&p.name),
+                if p.allow == "Enabled" { "true" } else { "false" }
+            ));
         }
+        let mut args = String::new();
         if matches!(p.suspend.as_str(), "Enabled" | "Disabled") {
             args.push_str(&format!(" -SelectiveSuspend {}", p.suspend));
         }
@@ -3729,5 +3739,28 @@ mod listed {
         assert!(!super::user_registry_item("windowed_games"));
         assert!(super::user_registry_item("game_mode") && super::user_registry_item("responsiveness"));
         assert!(super::set("game_mode", true).is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod nic_power_tests {
+    use super::*;
+
+    /// „Pozwól komputerowi wyłączać to urządzenie” na kartach tego komputera:
+    /// włączenie, odczyt, wyłączenie i odczyt (stan końcowy: wyłączone).
+    /// `cargo test nic_allow_off_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn nic_allow_off_live() {
+        let before = nic_power().unwrap();
+        println!("przed: {:?}", before.pm);
+        let with = |allow: &str| NicPower { adv: Vec::new(), pm: before.pm.iter().map(|p| NicPm { name: p.name.clone(), allow: allow.into(), suspend: String::new() }).collect() };
+        nic_power_write(&with("Enabled")).unwrap();
+        let on = nic_power().unwrap();
+        println!("włączone: {:?}", on.pm);
+        nic_power_write(&with("Disabled")).unwrap();
+        let off = nic_power().unwrap();
+        println!("wyłączone: {:?}", off.pm);
+        assert!(on.pm.iter().all(|p| p.allow == "Enabled") && off.pm.iter().all(|p| p.allow == "Disabled"));
     }
 }
