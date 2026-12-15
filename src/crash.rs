@@ -264,6 +264,156 @@ pub fn describe(code: u32) -> &'static str {
     }
 }
 
+// ------------------- zakończenie bez raportu -------------------------------
+//
+// Część awarii omija obie obsługi powyżej: przepełnienie stosu, przerwanie
+// programu (abort), brak pamięci i natychmiastowe zakończenie (fail fast)
+// kończą proces od razu. Dlatego program trzyma plik „działa” z ostatnim
+// stanem; gdy przy następnym starcie plik wciąż jest, a komputer nie był w
+// międzyczasie uruchamiany ponownie, program zakończył się nieoczekiwanie.
+// Komunikaty biblioteki Rust o takich awariach trafiają na standardowe
+// wyjście błędów - przekierowane do pliku, żeby zostały.
+
+const RUNNING: &str = "tunecenter-running.txt";
+const STDERR: &str = "tunecenter-stderr.log";
+const STDERR_PREVIOUS: &str = "tunecenter-stderr-previous.log";
+/// Wyjście błędów rośnie najwyżej do tylu bajtów.
+const STDERR_MAX: u64 = 1 << 20;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Chwila uruchomienia Windows (sekundy od 1970).
+#[cfg(windows)]
+fn boot_unix() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: bez argumentów.
+    unix_now().saturating_sub(unsafe { GetTickCount64() } / 1000)
+}
+
+#[cfg(not(windows))]
+fn boot_unix() -> u64 {
+    0
+}
+
+/// Treść pliku „działa”: start programu, uruchomienie Windows i ostatni stan.
+fn running_text(started: u64, boot: u64, state: &str) -> String {
+    format!("started={started}\nboot={boot}\nseen={}\n{state}", unix_now())
+}
+
+fn field(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')?.trim().parse().ok())
+}
+
+/// Raport o nieoczekiwanym zakończeniu z pliku „działa” poprzedniego
+/// uruchomienia; `None`, gdy komputer był w międzyczasie uruchamiany
+/// ponownie (wyłączenie w trakcie pracy programu to nie awaria).
+fn unexpected_end(previous: &str, boot: u64, stderr_tail: &str) -> Option<String> {
+    let (started, seen) = (field(previous, "started")?, field(previous, "seen")?);
+    if field(previous, "boot").is_none_or(|b| b.abs_diff(boot) > 120) {
+        return None;
+    }
+    let state: Vec<&str> = previous.lines().filter(|l| !l.contains('=')).collect();
+    let mut report = crate::trf!(
+        "Program zakończył się nieoczekiwanie po {} min pracy, bez raportu błędu (np. przepełnienie stosu, przerwanie albo zamknięcie z zewnątrz).\nOstatni stan ({} s przed końcem albo mniej): {}",
+        "The program ended unexpectedly after {} min of running, without an error report (e.g. a stack overflow, an abort or being closed from outside).\nLast state (up to {} s before the end): {}",
+        seen.saturating_sub(started) / 60,
+        HEARTBEAT_SECS,
+        state.join(", ")
+    );
+    if !stderr_tail.trim().is_empty() {
+        report.push_str(&crate::trf!("\nKomunikaty programu:\n{}", "\nProgram messages:\n{}", stderr_tail.trim()));
+    }
+    Some(report)
+}
+
+/// Co ile sekund zapisywany jest ostatni stan.
+pub const HEARTBEAT_SECS: u64 = 30;
+
+static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Po sprawdzeniu, że to jedyna kopia programu: raport o poprzednim
+/// nieoczekiwanym zakończeniu, przekierowanie wyjścia błędów i plik „działa”.
+pub fn watch_start() {
+    let Some(d) = dir() else { return };
+    let boot = boot_unix();
+    let tail = std::fs::read_to_string(d.join(STDERR))
+        .map(|t| t.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    if let Some(report) = std::fs::read_to_string(d.join(RUNNING)).ok().and_then(|p| unexpected_end(&p, boot, &tail)) {
+        write(&format!("{}{report}", header()));
+    }
+    // Poprzednie wyjście błędów zostaje obok, nowe zaczyna się od zera.
+    let _ = std::fs::rename(d.join(STDERR), d.join(STDERR_PREVIOUS));
+    #[cfg(windows)]
+    if let Ok(file) = std::fs::File::create(d.join(STDERR)) {
+        use std::os::windows::io::IntoRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        }
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        // SAFETY: uchwyt pliku zostaje otwarty do końca procesu.
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle()) };
+    }
+    let started = unix_now();
+    STARTED.store(started, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::write(d.join(RUNNING), running_text(started, boot, ""));
+}
+
+/// Zapisuje ostatni stan programu (wołane co `HEARTBEAT_SECS`); przy okazji
+/// pilnuje wielkości pliku wyjścia błędów.
+pub fn heartbeat(state: &str) {
+    let Some(d) = dir() else { return };
+    let started = STARTED.load(std::sync::atomic::Ordering::Relaxed);
+    if started == 0 {
+        return;
+    }
+    let _ = std::fs::write(d.join(RUNNING), running_text(started, boot_unix(), state));
+    if std::fs::metadata(d.join(STDERR)).is_ok_and(|m| m.len() > STDERR_MAX) {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(d.join(STDERR)) {
+            let _ = f.set_len(0);
+        }
+    }
+}
+
+/// Zwykłe zamknięcie programu: plik „działa” znika.
+pub fn watch_end() {
+    if let Some(d) = dir() {
+        let _ = std::fs::remove_file(d.join(RUNNING));
+    }
+}
+
+/// Pamięć programu w RAM (MB).
+#[cfg(windows)]
+pub fn memory_mb() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        peak_ws: usize,
+        ws: usize,
+        rest: [usize; 6],
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+    }
+    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: struktura z podanym rozmiarem.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.ws >> 20) as u64
+}
+
 /// Raport z poprzedniego uruchomienia (do pokazania w oknie programu).
 pub fn previous() -> Option<String> {
     let path = dir()?.join(FILE);
@@ -299,4 +449,69 @@ pub fn acknowledge() {
 /// Folder programu (przycisk „Otwórz folder”).
 pub fn folder() -> Option<PathBuf> {
     dir()
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn unexpected_end_only_without_restart() {
+        let text = "started=1000\nboot=500\nseen=1600\nOSD: włączony\ngra: PathOfExile";
+        let r = unexpected_end(text, 530, "thread 'x' has overflowed its stack").unwrap();
+        assert!(r.contains("10 min") && r.contains("OSD: włączony, gra: PathOfExile") && r.contains("overflowed"), "{r}");
+        // Komputer uruchomiony od nowa w międzyczasie: to nie awaria.
+        assert_eq!(unexpected_end(text, 9000, ""), None);
+        // Uszkodzony plik.
+        assert_eq!(unexpected_end("x", 500, ""), None);
+        assert_eq!(field(&running_text(7, 8, "a"), "boot"), Some(8));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod watch_live {
+    use super::*;
+
+    /// Proces pomocniczy: start śladu, stan, potem przepełnienie stosu.
+    #[test]
+    #[ignore]
+    fn watch_helper() {
+        if std::env::var("TC_WATCH_HELPER").is_err() {
+            return;
+        }
+        watch_start();
+        heartbeat("OSD: on\ngame: test");
+        fn deep(n: u64) -> u64 {
+            let pad = [n; 512];
+            std::hint::black_box(&pad);
+            deep(n + 1) + pad[3]
+        }
+        std::thread::Builder::new().stack_size(64 << 10).spawn(|| deep(0)).unwrap().join().unwrap();
+    }
+
+    /// Awaria bez raportu (przepełnienie stosu) w procesie pomocniczym i jej
+    /// wykrycie przy następnym starcie: `cargo test watch_crash_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn watch_crash_live() {
+        let d = dir().unwrap();
+        for f in [FILE, RUNNING, STDERR, STDERR_PREVIOUS] {
+            let _ = std::fs::remove_file(d.join(f));
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["crash::watch_live::watch_helper", "--exact", "--ignored"])
+            .env("TC_WATCH_HELPER", "1")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        println!("kod pomocnika: {:?} (0x{:08X})", status.code(), status.code().unwrap_or(0) as u32);
+        watch_start();
+        let report = previous().expect("brak raportu");
+        println!("{report}");
+        assert!(report.contains("OSD: on") && report.contains("overflowed"));
+        watch_end();
+        for f in [FILE, RUNNING, STDERR, STDERR_PREVIOUS] {
+            let _ = std::fs::remove_file(d.join(f));
+        }
+    }
 }

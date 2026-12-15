@@ -391,6 +391,8 @@ struct App {
     fast_load: fastload::FastLoad,
     /// Otwarta strona zakładki TUNE: 0 = System, 1 = DPC, 2 = Fast Load, 3 = Power plan, 4 = FPS.
     tune_page: u8,
+    /// Ostatni zapis stanu programu (ślad na wypadek awarii bez raportu).
+    heartbeat_at: Option<Instant>,
     /// Zakładka TUNE: plan zasilania przełączany dla gier.
     power_plan: power_plan::PowerPlan,
     /// Zakładka TUNE: analizator DPC.
@@ -575,6 +577,7 @@ impl App {
                 f
             },
             tune_page: 0,
+            heartbeat_at: None,
             dpc: dpc::Dpc::new(),
             fps: fps::Meter::default(),
             hwtest: hwtest::HwTest::default(),
@@ -894,6 +897,24 @@ impl App {
             Some(t) => EVERY.saturating_sub(t.elapsed()),
         };
         ctx.request_repaint_after(wait);
+    }
+
+    /// Co `crash::HEARTBEAT_SECS` zapisuje, co program teraz robi.
+    #[cfg(windows)]
+    fn heartbeat(&mut self) {
+        if self.heartbeat_at.is_some_and(|t| t.elapsed().as_secs() < crash::HEARTBEAT_SECS) {
+            return;
+        }
+        self.heartbeat_at = Some(Instant::now());
+        let (game, _, _) = self.power_plan.awake();
+        let state = [
+            format!("OSD: {}", if self.fans.config.osd.enabled { "on" } else { "off" }),
+            format!("game: {}", game.unwrap_or_else(|| "-".into())),
+            format!("FPS measurement: {}", if self.fps.running() { "on" } else { "off" }),
+            format!("RAM: {} MB", crash::memory_mb()),
+            format!("version {}", env!("CARGO_PKG_VERSION")),
+        ];
+        crash::heartbeat(&state.join("\n"));
     }
 
     fn update_logic(&mut self, ctx: &egui::Context) {
@@ -1288,6 +1309,8 @@ impl eframe::App for App {
     /// a gdy okno jest ukryte w zasobniku - zamiast `ui`, po każdym
     /// `request_repaint` (wątek czujników budzi okno co sekundę).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.heartbeat();
         if self.rgb.logic(&mut self.fans.config.rgb) {
             self.fans.config.save();
         }
@@ -2142,6 +2165,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.fans.config.save();
+        crash::watch_end();
     }
 }
 
@@ -2264,6 +2288,8 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     }
+    // Jedyna kopia programu: ślad na wypadek awarii bez raportu.
+    crash::watch_start();
     // Krótszy okres silnika dźwięku, jeśli był włączony (TUNE): trzymany,
     // dopóki program działa, także schowany do zasobnika.
     audio_latency::start_if_wanted();
