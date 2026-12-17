@@ -119,7 +119,7 @@ With Tune Center running, these are redundant for everyday gaming use:
 | Program | What replaces it in Tune Center |
 |---|---|
 | **CPU-Z** | CPU tab (model, per-core clocks, temperatures, voltages) and the CPU score in BENCH |
-| **GPU-Z** | NVIDIA → Overclock → Info: live sensors with charts, Resizable BAR status |
+| **GPU-Z** | NVIDIA → Overclock → Info: live sensors with charts (hotspot and memory temperature also on RTX 50, read from the card through PawnIO), Resizable BAR status |
 | **Cinebench** | BENCH: single- and multi-thread CPU score with peak temperature and power – for before/after comparisons on your PC |
 | **NVIDIA App** | 3D settings, DLSS overrides and versions, RTX HDR and Vibrance, Smooth Motion, the overlay, driver updates – keep it only for recording gameplay |
 | **AMD Software / Ryzen Master** | RADEON tab (3D settings, FSR, FreeSync) and CPU tab (Curve Optimizer, Curve Shaper, PBO limits) |

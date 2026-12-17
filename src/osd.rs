@@ -130,6 +130,8 @@ pub struct Items {
     pub hitches: bool,
     pub gpu_usage: bool,
     pub gpu_temp: bool,
+    /// Hotspot karty (najcieplejszy punkt rdzenia); domyślnie wyłączony.
+    pub gpu_hotspot: bool,
     pub gpu_mem: bool,
     pub cpu_temp: bool,
     pub dlss: bool,
@@ -139,7 +141,7 @@ pub struct Items {
 
 impl Default for Items {
     fn default() -> Self {
-        Self { fps: true, low: true, hitches: true, gpu_usage: true, gpu_temp: true, gpu_mem: true, cpu_temp: true, dlss: true, reflex: true }
+        Self { fps: true, low: true, hitches: true, gpu_usage: true, gpu_temp: true, gpu_hotspot: false, gpu_mem: true, cpu_temp: true, dlss: true, reflex: true }
     }
 }
 
@@ -181,6 +183,7 @@ pub struct Data {
     pub hitches: Option<u32>,
     pub gpu_usage: Option<u32>,
     pub gpu_temp: Option<f32>,
+    pub gpu_hotspot: Option<f32>,
     pub gpu_mem_mb: Option<u32>,
     pub cpu_temp: Option<f32>,
     /// DLSS używany przez grę: generacja i wersja pliku - Super Resolution,
@@ -284,6 +287,7 @@ pub fn reflex_lib(modules: &[String], version: &dyn Fn(&str) -> Option<[u16; 4]>
 pub struct Sensors {
     pub gpu_usage: Option<u32>,
     pub gpu_temp: Option<f32>,
+    pub gpu_hotspot: Option<f32>,
     pub gpu_mem_mb: Option<u32>,
     pub cpu_temp: Option<f32>,
 }
@@ -321,6 +325,9 @@ pub fn groups(items: &Items, d: &Data) -> Vec<Group> {
     }
     if items.gpu_temp {
         gpu.push(d.gpu_temp.map(|v| format!("{v:.0} °C")).unwrap_or_else(dash));
+    }
+    if items.gpu_hotspot {
+        gpu.push(d.gpu_hotspot.map(|v| format!("HS {v:.0} °C")).unwrap_or_else(dash));
     }
     if items.gpu_mem {
         gpu.push(d.gpu_mem_mb.map(|v| format!("{:.1} GB", v as f32 / 1024.0)).unwrap_or_else(dash));
@@ -752,6 +759,7 @@ fn sample() -> Data {
         hitches: Some(3),
         gpu_usage: Some(97),
         gpu_temp: Some(64.0),
+        gpu_hotspot: Some(71.0),
         gpu_mem_mb: Some(7372),
         cpu_temp: Some(71.0),
         dlss: vec![Dlss::new(upscalers::Kind::Dlss, "", Some([310, 5, 0, 0])), Dlss::new(upscalers::Kind::DlssFg, "FG ", Some([310, 6, 0, 0]))],
@@ -856,6 +864,7 @@ impl Osd {
                     hitches: brief.map(|b| b.hitches),
                     gpu_usage: sensors.gpu_usage,
                     gpu_temp: sensors.gpu_temp,
+                    gpu_hotspot: sensors.gpu_hotspot,
                     gpu_mem_mb: sensors.gpu_mem_mb,
                     cpu_temp: sensors.cpu_temp,
                     dlss: g.dlss.clone(),
@@ -1044,6 +1053,10 @@ impl Osd {
             ui.checkbox(&mut s.items.gpu_usage, tr("Użycie rdzenia GPU", "GPU core usage"));
             ui.checkbox(&mut s.items.gpu_mem, tr("Pamięć GPU", "GPU memory"));
             ui.checkbox(&mut s.items.gpu_temp, tr("Temperatura GPU", "GPU temperature"));
+            ui.checkbox(&mut s.items.gpu_hotspot, tr("Hotspot GPU", "GPU hotspot")).on_hover_text(tr(
+                "Najcieplejszy punkt rdzenia karty (HS). Na kartach RTX 50 czytany z rejestrów karty przez sterownik PawnIO, bo sterownik NVIDIA go nie podaje.",
+                "The hottest point of the graphics core (HS). On RTX 50 cards it is read from the card's registers through the PawnIO driver, because the NVIDIA driver does not report it.",
+            ));
             ui.checkbox(&mut s.items.cpu_temp, tr("Temperatura CPU", "CPU temperature"));
             ui.checkbox(&mut s.items.dlss, "DLSS").on_hover_text(tr(
                 "Pokazuje się sam, gdy gra używa DLSS - bez żadnego skrótu: generacja DLSS (np. 4, 4.5) według wersji biblioteki, którą gra faktycznie wczytała (także nowszej, podmienionej przez sterownik NVIDIA), a obok FG (generowanie klatek), RR (Ray Reconstruction) i NR (DLSS 5 Neural Rendering), gdy są włączone. Dokładne wersje plików są na drugim ekranie i w tabeli bibliotek skalowania. Gra wczytuje DLSS po włączeniu go w swoich ustawieniach. Gry z anti-cheatem ukrywają listę bibliotek - wtedy to wersja z pliku w folderze gry.",
@@ -1600,6 +1613,7 @@ mod tests {
             hitches: Some(3),
             gpu_usage: Some(97),
             gpu_temp: Some(64.2),
+            gpu_hotspot: Some(71.4),
             gpu_mem_mb: Some(7372),
             cpu_temp: Some(71.0),
             dlss: vec![Dlss::new(upscalers::Kind::Dlss, "", Some([310, 4, 0, 0])), Dlss::new(upscalers::Kind::DlssFg, "FG ", Some([310, 4, 0, 0]))],
@@ -1714,6 +1728,14 @@ mod tests {
         assert_eq!(flat[4], ("CPU".into(), "71 °C".into()));
         assert_eq!(flat[5], ("DLSS".into(), "4|FG 4".into()));
         assert_eq!(flat[6], ("REFLEX".into(), "2 Frame Warp|SL 2.14.1".into()));
+    }
+
+    #[test]
+    fn hotspot_only_when_chosen() {
+        let on = Items { gpu_hotspot: true, ..Items::default() };
+        let gpu = |items: &Items, d: &Data| groups(items, d).into_iter().find(|g| g.label == "GPU").map(|g| g.values.join("|"));
+        assert_eq!(gpu(&on, &data()), Some("97 %|64 °C|HS 71 °C|7.2 GB".into()));
+        assert_eq!(gpu(&on, &Data { gpu_hotspot: None, ..data() }), Some("97 %|64 °C|--|7.2 GB".into()));
     }
 
     #[test]

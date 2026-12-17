@@ -46,7 +46,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo about nie utworzyl not licencyjnych (kod
 # wydaniu wszystkie moduly sa pobierane ponownie.
 # Bez nich program dziala, tylko zakladka "Procesor" jest nieaktywna.
 Write-Host "== Krok 3/3: moduly PawnIO =="
-$modules = @("IntelMSR.bin", "RyzenSMU.bin", "AMDFamily17.bin", "SmbusI801.bin", "SmbusPIIX4.bin", "LpcIO.bin")
+$modules = @("IntelMSR.bin", "RyzenSMU.bin", "AMDFamily17.bin", "SmbusI801.bin", "SmbusPIIX4.bin", "LpcIO.bin", "Nvidia.bin")
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $release = Invoke-RestMethod "https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest" -Headers @{ "User-Agent" = "TuneCenter-build" }

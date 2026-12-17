@@ -1334,6 +1334,7 @@ impl eframe::App for App {
             let sensors = osd::Sensors {
                 gpu_usage: m.usage_pct,
                 gpu_temp: m.details.core_precise_c.or(m.temp_c.map(|t| t as f32)),
+                gpu_hotspot: m.hotspot_c,
                 gpu_mem_mb: m.details.mem_used_mb,
                 cpu_temp: self.cpu_temp,
             };

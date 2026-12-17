@@ -295,8 +295,8 @@ niedostępne.
 - **Informacje**: czujniki karty jak w GPU-Z - wiersz z nazwą, wartością
   (bieżąca, najmniejsza, największa albo średnia) i wykresem z 2 minut na
   całą szerokość (najechanie kursorem pokazuje wartość i czas odczytu):
-  zegary GPU, pamięci i wideo, temperatura pamięci, hotspot (gdy karta go
-  podaje - RTX 50 nie), zajęta pamięć, obciążenie GPU, silnika wideo i
+  zegary GPU, pamięci i wideo, temperatura pamięci, hotspot (na RTX 50
+  przez PawnIO), zajęta pamięć, obciążenie GPU, silnika wideo i
   magistrali, enkoder, dekoder, napięcie. Przycisk "Ukryte" rozwija mniej
   istotne odczyty: PCIe TX/RX, obciążenie kontrolera pamięci, pobór mocy
   karty i układu GPU, % TDP, zajęta pamięć systemu. Nad wierszami: przyczyna
@@ -1677,6 +1677,7 @@ wszystkich motywach takie same. Wybór jest zapamiętywany.
 | --- | --- | --- |
 | Karta Nvidia: temperatura, zegary, napięcie, użycie | NVAPI (sterownik Nvidii) | nie |
 | Karta Nvidia: pobór mocy, temperatura pamięci, wentylatory | NVML (sterownik Nvidii) | nie |
+| Karta Nvidia RTX 50: hotspot; RTX 30/40/50: temperatura pamięci, gdy NVML jej nie podaje | rejestry karty, tylko odczyt (moduł PawnIO Nvidia) | tak |
 | Karta AMD: temperatura, hotspot, wentylator, moc, zegary | ADLX (sterownik AMD) | nie |
 | Temperatura karty w SENSORS | wprost ze sterownika karty | nie |
 | Moc karty w POWER | wprost ze sterownika karty; czujniki są zapasem | nie |
@@ -1743,11 +1744,15 @@ tego samego rodzaju, a nie jego brak.
 
 W zakładce NVIDIA > Overclock > Informacje:
 
-- **Temperatura hotspot** - najcieplejszy punkt karty, odczytywany wprost ze
-  sterownika (NVAPI / ADLX). Karty GeForce RTX serii 50 nie udostępniają go w
-  API sterownika (sprawdzone pod obciążeniem na RTX 5070: wszystkie czujniki
-  NVAPI i NVML to rdzeń albo pamięć) - wiersz Hot Spot pokazuje wtedy
-  "niedostępny". GPU-Z odczytuje go własnym sterownikiem jądra. "Temperatura
+- **Temperatura hotspot** - najcieplejszy punkt karty. Karty AMD podają go w
+  sterowniku (ADLX). Karty GeForce RTX serii 50 nie udostępniają go w API
+  sterownika (sprawdzone pod obciążeniem na RTX 5070: wszystkie czujniki NVAPI
+  i NVML to rdzeń albo pamięć), więc program czyta go z rejestrów karty przez
+  sterownik PawnIO i oficjalny moduł Nvidia z PawnIO.Modules (tylko odczyt;
+  na RTX 5070 hotspot jest kilka stopni cieplejszy od rdzenia). Ten sam moduł
+  podaje temperaturę najcieplejszego układu pamięci, gdy NVML jej nie podaje
+  (RTX 50). Bez PawnIO wiersz Hot Spot pokazuje "niedostępny". Hotspot można
+  też włączyć w OSD (HS). "Temperatura
   GPU" na RTX 50 ma dokładność do części stopnia.
 - **HAGS** (sprzętowo przyspieszane planowanie GPU) - stan ustawienia Windows
   i przycisk Włącz/Wyłącz. Program zmienia tę samą wartość co przełącznik w

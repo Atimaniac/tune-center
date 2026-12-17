@@ -20,6 +20,7 @@ type FnEnum = unsafe extern "C" fn(*mut Handle, *mut u32) -> Status;
 type FnName = unsafe extern "C" fn(Handle, *mut u8) -> Status;
 type FnThermal = unsafe extern "C" fn(Handle, u32, *mut Thermal) -> Status;
 type FnStruct<T> = unsafe extern "C" fn(Handle, *mut T) -> Status;
+type FnU32 = unsafe extern "C" fn(Handle, *mut u32) -> Status;
 
 const ID_INITIALIZE: u32 = 0x0150_E828;
 const ID_UNLOAD: u32 = 0xD22B_DD7E;
@@ -35,6 +36,8 @@ const ID_GET_CLOCK_BOOST_MASK: u32 = 0x507B_4B59;
 const ID_GET_CLOCK_BOOST_TABLE: u32 = 0x23F1_B133;
 const ID_SET_CLOCK_BOOST_TABLE: u32 = 0x0733_E009;
 const ID_GET_VFP_CURVE: u32 = 0x2153_7AD4;
+const ID_GET_BUS_ID: u32 = 0x1BE0_B8E5;
+const ID_GET_BUS_SLOT_ID: u32 = 0x2A0A_350F;
 
 const CLOCK_DOMAIN_GRAPHICS: u32 = 0;
 const CLOCK_DOMAIN_MEMORY: u32 = 4;
@@ -224,6 +227,11 @@ pub struct NvApi {
     get_table: Option<FnStruct<ClockTable>>,
     set_table: Option<FnStruct<ClockTable>>,
     get_vfp: Option<FnStruct<VfpCurve>>,
+    /// Adres PCI karty (szyna, urządzenie) - dla odczytu hotspotu i pamięci.
+    pci: Vec<Option<(u32, u32)>>,
+    /// Hotspot i pamięć przez PawnIO; `None` po nieudanym otwarciu (brak
+    /// sterownika PawnIO albo modułu) - wtedy już nie próbujemy.
+    thermal: Option<Option<super::nv_thermal::NvThermal>>,
 }
 
 unsafe fn q<T: Copy>(query: QueryFn, id: u32) -> Option<T> {
@@ -343,7 +351,22 @@ impl NvApi {
                 })
                 .collect();
 
+            let bus: Option<FnU32> = q(query, ID_GET_BUS_ID);
+            let slot: Option<FnU32> = q(query, ID_GET_BUS_SLOT_ID);
+            let pci = handles
+                .iter()
+                .map(|&h| {
+                    let (mut b, mut s) = (0u32, 0u32);
+                    match (bus, slot) {
+                        (Some(fb), Some(fs)) if fb(h, &mut b) == 0 && fs(h, &mut s) == 0 => Some((b, s)),
+                        _ => None,
+                    }
+                })
+                .collect();
+
             Ok(Self {
+                pci,
+                thermal: None,
                 handles,
                 names,
                 pstates_version: 0,
@@ -363,6 +386,18 @@ impl NvApi {
                 _lib: lib,
             })
         }
+    }
+
+    /// Hotspot i pamięć przez PawnIO (moduł Nvidia.bin). Sterownik i moduł
+    /// otwierane przy pierwszym odczycie; bez nich (albo bez czujników na tej
+    /// karcie) `None` i kolejne odczyty nic nie kosztują.
+    fn read_thermal(&mut self, gpu: usize) -> Option<super::nv_thermal::Temps> {
+        let (bus, device) = (*self.pci.get(gpu)?)?;
+        let reader = self.thermal.get_or_insert_with(|| super::nv_thermal::NvThermal::open().ok()).as_mut()?;
+        if !reader.useful() {
+            return None;
+        }
+        Some(reader.read(bus, device, 0))
     }
 
     fn handle(&self, gpu: usize) -> Result<Handle> {
@@ -479,6 +514,10 @@ impl Backend for NvApi {
         if let (Some(nvml), true) = (&self.nvml, self.detail) {
             let name = self.names.get(gpu).map(String::as_str).unwrap_or("");
             m.details.chip_power_w = nvml.chip_power(gpu, name);
+        }
+        if let Some(t) = self.read_thermal(gpu) {
+            m.hotspot_c = t.hotspot_c;
+            m.details.mem_temp_c = m.details.mem_temp_c.or(t.mem_c);
         }
         if let Some(fan) = self.fan(gpu) {
             m.fan_rpm = fan.rpm;

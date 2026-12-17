@@ -9,10 +9,10 @@ zainstalowanego programu); tekst GPL-3.0 jest w pliku `LICENSE`.
 
 ## Dołączane bez zmian
 
-### PawnIO.Modules - IntelMSR.bin, RyzenSMU.bin, AMDFamily17.bin, SmbusI801.bin, SmbusPIIX4.bin, LpcIO.bin
+### PawnIO.Modules - IntelMSR.bin, RyzenSMU.bin, AMDFamily17.bin, SmbusI801.bin, SmbusPIIX4.bin, LpcIO.bin, Nvidia.bin
 
 - Źródło: https://github.com/namazso/PawnIO.Modules
-- Autor: namazso
+- Autor: namazso (Nvidia.bin: CapFrameX, Blacktempel)
 - Licencja: LGPL-2.1-or-later (`licenses/LGPL-2.1.txt`)
 - Pliki w `modules\` to oficjalne, podpisane moduły pobrane z wydania
   projektu. Ich kod źródłowy (`*.p`) jest dostępny pod adresem wyżej.

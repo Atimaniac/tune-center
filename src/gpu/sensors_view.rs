@@ -85,10 +85,10 @@ fn rows() -> Vec<Row> {
             None,
             |m| m.details.video_mhz.map(|v| v as f32)
         ),
-        row!("Hot Spot", "ADLX", "°C", 1, None, |m| m.hotspot_c),
+        row!("Hot Spot", "ADLX / PawnIO", "°C", 1, None, |m| m.hotspot_c),
         row!(
             tr("Temperatura pamięci", "Memory Temperature"),
-            "NVML / ADLX",
+            "NVML / ADLX / PawnIO",
             "°C",
             1,
             None,

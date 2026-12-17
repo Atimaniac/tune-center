@@ -6,6 +6,7 @@ pub mod backend;
 mod curve_editor;
 pub mod eco;
 mod nvapi;
+mod nv_thermal;
 pub(crate) mod nvml;
 mod sampler;
 pub use sampler::USAGE as GPU_USAGE;
