@@ -128,7 +128,55 @@ pub enum Mark {
     IrqMoved(u64),
     /// Sterownik długo przydzielał ciągłą pamięć fizyczną.
     Alloc,
+    // --- trzecia runda ---
+    /// Zrzut pamięci na żywo (kod błędu, np. "141").
+    LiveDump(String),
+    /// Odśmiecanie pamięci .NET w procesie: proces, generacja.
+    Gc(u32, u32),
+    /// Odbudowa listy trybów ekranu.
+    ModeCache,
+    /// Wątek procesu czekał na blokadę sterownika karty.
+    AdapterWait(u32),
+    /// Proces trzymał wyłączną blokadę sterownika karty.
+    AdapterHeld(u32),
+    /// Menedżer pamięci karty wstrzymał urządzenie albo porządkował segment.
+    VramManager,
+    /// Proces czekał na przeniesienie danych do pamięci karty (czy ponad budżet).
+    Residency(u32, bool),
+    /// Przydział pamięci karty przez proces (bajty).
+    GpuAlloc(u32, u64),
+    /// Sprawdzanie podpisu pliku wczytywanego przez proces (nazwa pliku).
+    CodeCheck(u32, String),
+    /// Wątek procesu czekał na zapis rejestru na dysk.
+    RegistryWait(u32),
+    /// Urządzenie PnP: wykrywanie, start, usunięcie, reset (nazwa).
+    Pnp(String),
+    /// Opóźnione przełączenie karty na pracę procesu.
+    Preempt(u32),
+    /// DWM odbudował urządzenie albo zmienił okres odświeżania.
+    DwmChange,
+    /// Zmiana warstw MPO albo ich wyłączenie.
+    Mpo,
+    /// Windows zaparkował rdzeń albo zawęził rdzenie wydajne.
+    CoreParked,
+    /// Wysyłanie poleceń do karty (ExecuteCommandLists) przez proces.
+    Submit(u32),
+    /// Praca sterownika w tle dla procesu (np. ponowna kompilacja shaderów).
+    DriverWork(u32),
+    /// Sterownik wstrzymał flip (generowanie klatek).
+    FlipDelay,
+    /// Present procesu czekał na zwolnienie bufora.
+    BufferWait(u32),
+    /// Proces zapisał do logu silnika gry (ścieżka).
+    EngineLog(u32, String),
+    /// Zapytanie WMI programu: proces, zapytanie.
+    Wmi(u32, String),
+    /// Pamięć podręczna shaderów Windows pełna.
+    ShaderCacheFull,
+    /// Proces gry używa co najmniej 95 % przydzielonej pamięci karty.
+    VramFull(u32),
 }
+
 
 /// Licznik długości (u16, znaki) i napis UTF-16 od `at`; zwraca napis i
 /// miejsce za nim.
@@ -179,6 +227,20 @@ pub struct More {
     open: HashMap<(u8, u64), i64>,
     /// Nazwy profili zarządzania procesorem.
     profiles: HashMap<u8, String>,
+    /// Rozpoczęte okresy z dodatkową wartością (proces, wyłączność...).
+    open_with: HashMap<(u8, u64), (i64, u64)>,
+    /// Zapytania WMI w toku: numer operacji -> początek, proces, zapytanie.
+    wmi_open: HashMap<u32, (i64, u32, String)>,
+    /// Pamięć karty procesu (grupa lokalna): użycie i budżet.
+    vram: HashMap<u32, (u64, u64)>,
+    /// Filtry blokujące szybki odczyt (BypassIO): filtr, proces.
+    bypass: Vec<(String, String)>,
+    /// Otwarte logi silnika gry: obiekt pliku -> ścieżka.
+    log_files: HashMap<u64, String>,
+    /// Ostatni zapisany ślad zapisu do logu każdego procesu.
+    log_last: HashMap<u32, i64>,
+    /// Sprawdzanie podpisu w toku: wątek -> początek, proces, plik.
+    code_open: HashMap<u64, (i64, (u32, String))>,
     /// Tryb hybrydowy obrazu procesu (DXGI HybridPresentMode: 1, 2 - kopia
     /// z karty, która liczy, do karty, która wyświetla).
     hybrid: HashMap<u32, u32>,
@@ -333,7 +395,115 @@ impl More {
         self.hybrid.get(&pid).copied().filter(|m| *m != 0)
     }
 
+    /// Jak `span`, z wartością zapamiętaną przy początku (np. proces).
+    pub fn span_with(&mut self, kind: u8, key: u64, at: i64, start: Option<u64>, what: impl FnOnce(i64, u64) -> Option<Mark>) {
+        match start {
+            Some(extra) => {
+                if self.open_with.len() < 8192 {
+                    self.open_with.insert((kind, key), (at, extra));
+                }
+            }
+            None => {
+                if let Some((from, extra)) = self.open_with.remove(&(kind, key)) {
+                    if let Some(m) = what(at - from, extra) {
+                        self.mark(from, at, m);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Początek okresu `kind`/`key` (usuwa go); `None` - nie było.
+    pub fn take_open(&mut self, kind: u8, key: u64) -> Option<i64> {
+        self.open_with.remove(&(kind, key)).map(|o| o.0)
+    }
+
+    /// Sprawdzanie podpisu w wątku `tid`: początek (proces, plik) albo koniec.
+    pub fn code_check(&mut self, tid: u64, at: i64, start: Option<(u32, String)>) {
+        match start {
+            Some(v) => {
+                if self.code_open.len() < 4096 {
+                    self.code_open.insert(tid, (at, v));
+                }
+            }
+            None => {
+                if let Some((from, (pid, name))) = self.code_open.remove(&tid) {
+                    self.mark(from, at, Mark::CodeCheck(pid, name));
+                }
+            }
+        }
+    }
+
+    pub fn wmi_start(
+&mut self, at: i64, op: u32, pid: u32, query: String) {
+        if self.wmi_open.len() < 1024 {
+            self.wmi_open.insert(op, (at, pid, query));
+        }
+    }
+
+    pub fn wmi_stop(&mut self, at: i64, op: u32) {
+        if let Some((from, pid, query)) = self.wmi_open.remove(&op) {
+            self.mark(from, at, Mark::Wmi(pid, query));
+        }
+    }
+
+    /// Użycie (`usage`) albo budżet pamięci karty procesu; przy użyciu od 95 %
+    /// budżetu zapisuje zdarzenie.
+    pub fn vram_state(&mut self, at: i64, pid: u32, usage: Option<u64>, budget: Option<u64>) {
+        let e = self.vram.entry(pid).or_default();
+        if let Some(u) = usage {
+            e.0 = u;
+        }
+        if let Some(b) = budget {
+            e.1 = b;
+        }
+        let (u, b) = *e;
+        if b > 0 && u * 100 >= b * 95 {
+            self.mark(at, at, Mark::VramFull(pid));
+        }
+    }
+
+    /// Otwarcie pliku: zapamiętuje logi silnika gry.
+    pub fn file_opened(&mut self, object: u64, path: &str) {
+        if is_engine_log(path) {
+            if self.log_files.len() < 1024 {
+                self.log_files.insert(object, path.to_owned());
+            }
+        } else {
+            self.log_files.remove(&object);
+        }
+    }
+
+    /// Zapis do pliku: zapis do logu silnika gry zostaje zapamiętany (silnik
+    /// pisze log wiele razy na sekundę - jeden ślad na `gap` tików).
+    pub fn file_written(&mut self, at: i64, pid: u32, object: u64, gap: i64) {
+        let Some(path) = self.log_files.get(&object).cloned() else { return };
+        let last = self.log_last.entry(pid).or_insert(i64::MIN);
+        if at.saturating_sub(*last) >= gap {
+            *last = at;
+            self.mark(at, at, Mark::EngineLog(pid, path));
+        }
+    }
+
+    pub fn bypass_vetoed(
+&mut self, filter: String, process: String) {
+        if self.bypass.len() < 64 && !self.bypass.iter().any(|(f, p)| *f == filter && *p == process) {
+            self.bypass.push((filter, process));
+        }
+    }
+
+    /// Filtry blokujące szybki odczyt dla procesu o tej nazwie pliku.
+    pub fn bypass_for(&self, exe: &str) -> Vec<String> {
+        self.bypass.iter().filter(|(_, p)| p.eq_ignore_ascii_case(exe)).map(|(f, _)| f.clone()).collect()
+    }
+
+    /// Łączny czas zdarzeń `want` zachodzących na okno (tiki).
+    pub fn overlap(&self, start: i64, end: i64, want: impl Fn(&Mark) -> bool) -> i64 {
+        self.marks.iter().filter(|(a, b, m)| *a <= end && start <= *b && want(m)).map(|(a, b, _)| ((*b).min(end) - (*a).max(start)).max(0)).sum()
+    }
+
     pub fn profile_name(&mut self, id: u8, name: String) {
+
         if self.profiles.len() < 256 {
             self.profiles.insert(id, name);
         }
@@ -427,6 +597,52 @@ impl More {
         }
         by.into_values().filter(|(_, t)| t * 2 >= span).max_by_key(|(s, t)| (*t, *s as u8)).map(|(s, _)| s)
     }
+}
+
+/// Czy ścieżka to log silnika gry (Unity Player.log, Unreal Saved\Logs).
+pub fn is_engine_log(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with("\\player.log") || (p.contains("\\saved\\logs\\") && p.ends_with(".log"))
+}
+
+/// Rodzaj zacięcia, który silnik gry sam zapisał w ostatnich wierszach logu:
+/// "unload" (Unity zwalnia nieużywane zasoby), "async-flush" (Unreal czeka na
+/// wczytanie), "pso" (Unreal: zacięcie przy tworzeniu potoku), "hitch".
+pub fn engine_log_kind(tail: &str) -> Option<&'static str> {
+    for line in tail.lines().rev().take(40) {
+        let l = line.to_ascii_lowercase();
+        if l.contains("unloading") && l.contains("unused assets") || l.starts_with("unloadtime:") {
+            return Some("unload");
+        }
+        if l.contains("flushasyncloading") {
+            return Some("async-flush");
+        }
+        if l.contains("pso") && (l.contains("hitch") || l.contains("stall")) {
+            return Some("pso");
+        }
+        if l.contains("hitch detected") || l.contains("hitch:") {
+            return Some("hitch");
+        }
+    }
+    None
+}
+
+/// Ostatnie wiersze logu silnika (do 16 KB z końca; czytane wspólnie z grą).
+pub fn log_tail(path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(16 << 10))).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Napis ANSI zakończony zerem od `at`; zwraca napis i miejsce za zerem.
+pub fn zstr_ansi(data: &[u8], at: usize) -> Option<(String, usize)> {
+    let rest = data.get(at..)?;
+    let n = rest.iter().position(|b| *b == 0)?;
+    Some((String::from_utf8_lossy(&rest[..n]).into_owned(), at + n + 1))
 }
 
 /// Klatka dłuższa o pełne odświeżenia ekranu: przy V-Sync klatka spóźniona
@@ -564,6 +780,37 @@ mod tests {
         let z: Vec<u8> = "C:\\a.exe".encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).chain([7, 0, 0, 0]).collect();
         assert_eq!(zstr_utf16(&z, 0), Some(("C:\\a.exe".to_owned(), 18)));
         assert_eq!(counted_utf16(&[9, 0, 1], 0), None);
+    }
+
+    #[test]
+    fn engine_logs() {
+        assert!(is_engine_log("C:\\Users\\a\\AppData\\LocalLow\\Studio\\Game\\Player.log"));
+        assert!(is_engine_log("C:\\Users\\a\\AppData\\Local\\Game\\Saved\\Logs\\Game.log"));
+        assert!(!is_engine_log("C:\\Games\\data.pak"));
+        assert_eq!(engine_log_kind("x\nUnloading 12 unused Assets to reduce memory usage. Loaded Objects now: 5\n"), Some("unload"));
+        assert_eq!(engine_log_kind("[2026.12.17-10.00.00:000][  1]LogStreaming: Display: FlushAsyncLoading(5): 1 QueuedPackages\n"), Some("async-flush"));
+        assert_eq!(engine_log_kind("LogRHI: Encountered 3 PSO creation hitches\n"), Some("pso"));
+        assert_eq!(engine_log_kind("all fine\n"), None);
+        assert_eq!(zstr_ansi(b"game.exe\0rest", 0), Some(("game.exe".to_owned(), 9)));
+    }
+
+    #[test]
+    fn spans_with_values_and_wmi() {
+        let mut m = More::default();
+        m.span_with(8, 5, 100, Some(1), |_, _| None);
+        m.span_with(8, 5, 140, None, |d, x| (d >= 30 && x == 1).then_some(Mark::AdapterHeld(9)));
+        assert_eq!(m.overlap(0, 1000, |k| *k == Mark::AdapterHeld(9)), 40);
+        m.wmi_start(200, 7, 33, "SELECT * FROM Win32_Battery".into());
+        m.wmi_stop(260, 7);
+        assert!(m.mark_near(250, 255, 0, |k| matches!(k, Mark::Wmi(33, _))).is_some());
+        m.vram_state(300, 4, None, Some(1000));
+        m.vram_state(301, 4, Some(900), None);
+        assert!(m.mark_near(290, 310, 0, |k| *k == Mark::VramFull(4)).is_none());
+        m.vram_state(302, 4, Some(960), None);
+        assert!(m.mark_near(290, 310, 0, |k| *k == Mark::VramFull(4)).is_some());
+        m.bypass_vetoed("bdfsfltr".into(), "Game.exe".into());
+        m.bypass_vetoed("bdfsfltr".into(), "Game.exe".into());
+        assert_eq!(m.bypass_for("game.exe"), vec!["bdfsfltr".to_owned()]);
     }
 
     #[test]

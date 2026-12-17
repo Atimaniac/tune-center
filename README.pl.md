@@ -1180,7 +1180,9 @@ Pod kafelkami program pokazuje też:
   tych na ekranie (DLSS Frame Generation, Smooth Motion); porady o kolejce
   liczą się wtedy od klatek gry,
 - **kopiowanie obrazu między kartami** - gdy Windows zgłosi tryb hybrydowy
-  (laptop bez przełącznika MUX, monitor w złączu płyty).
+  (laptop bez przełącznika MUX, monitor w złączu płyty),
+- **filtr dysku blokujący szybki odczyt (BypassIO)** - antywirus,
+  szyfrowanie albo Intel RST spowalnia gry z DirectStorage.
 
 Wiersz **Obraz** mówi, jak klatki gry trafiały na ekran (zdarzenia Windows
 o ramkach pulpitu, Win32k i DxgKrnl): **bezpośrednio** (flip niezależny -
@@ -1339,6 +1341,28 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
   **strefa termiczna ACPI chłodzi** - w chwili startu ograniczenia,
 - **przerwanie przeniesione na inny rdzeń**, **zmiana profilu procesora** -
   słabe ślady, wskazywane na końcu,
+- **zrzut pamięci na żywo** (Windows zatrzymuje wszystkie rdzenie, z kodem
+  błędu, np. 141 - karta), **odbudowa trybów ekranu**, **zmiana warstw MPO**,
+  **pulpit zmienił odświeżanie albo urządzenie**,
+- **odśmiecanie pamięci gry (.NET)** - gry na MonoGame/FNA i podobnych,
+- **blokada sterownika karty** - gra czekała, a inny program (z nazwą) ją
+  trzymał; **karta nie przełączyła się na czas na grę** (wywłaszczanie),
+- pamięć karty: **przenoszenie danych do pamięci karty** (MakeResident, też
+  „ponad budżet”), **pamięć karty zapełniona przez grę** (95 % budżetu),
+  **gra przydzielała pamięć karty** (64 MB albo 32 przydziały w klatce),
+  **Windows porządkował pamięć karty**,
+- **sprawdzanie podpisu biblioteki**, **gra czekała na zapis rejestru**,
+  **urządzenie PnP** (wykrywanie, start, reset - z nazwą),
+- **zaparkowane rdzenie procesora** - doprecyzowuje czekanie na procesor,
+- Direct3D 12: **długie wysyłanie poleceń do karty**, **sterownik pracował w
+  tle dla gry**; **Present czekał na zwolnienie bufora**; **sterownik
+  wstrzymał klatkę** (generowanie klatek NVIDIA),
+- **przyczyna z logu silnika gry** - Unity Player.log i Unreal Saved\Logs
+  (zwalnianie zasobów, czekanie na wczytanie, tworzenie potoku); program
+  tylko czyta log,
+- **pamięć podręczna shaderów Windows pełna** (zamiast „kompilacja shaderów”),
+- **zapytanie WMI** - program (z nazwą) odpytywał Windows o czujniki; słaby
+  ślad,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
 
 Zajęcie procesora przez programy, pamięć i powód ograniczenia procesora

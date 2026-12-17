@@ -440,6 +440,9 @@ pub fn is_shader_cache(path: &str) -> bool {
         r"\amd\vkcache",
         r"\amd\glcache",
         r"\intel\shadercache",
+        r"\steamapps\shadercache\",
+        ".dxvk-cache",
+        ".upipelinecache",
     ]
     .iter()
     .any(|k| p.contains(k))
@@ -901,6 +904,50 @@ pub enum Cause {
     IrqMoved(String),
     /// Zmiana profilu zarządzania procesorem (nazwa profilu).
     Profile(String),
+    /// Windows zatrzymał system, żeby zapisać zrzut pamięci na żywo (kod błędu).
+    LiveDump(String),
+    /// Odśmiecanie pamięci .NET w grze (generacja).
+    GarbageCollection(u32),
+    /// Windows odbudowywał listę trybów ekranu (wykrywanie monitora).
+    ModeRebuild,
+    /// Blokada sterownika karty: "" - gra czekała, inaczej program, który ją trzymał.
+    AdapterLock(String),
+    /// Menedżer pamięci karty wstrzymał urządzenie albo porządkował pamięć.
+    VramManager,
+    /// Gra czekała na przeniesienie danych do pamięci karty (`true` - ponad budżet).
+    Residency(bool),
+    /// Gra używała co najmniej 95 % przydzielonej pamięci karty.
+    VramFull,
+    /// Seria przydziałów pamięci karty w trakcie klatki.
+    GpuAlloc,
+    /// Sprawdzanie podpisu wczytywanej biblioteki (nazwa pliku).
+    CodeIntegrity(String),
+    /// Wątek gry czekał na zapis rejestru na dysk.
+    RegistryWait,
+    /// Urządzenie PnP: wykrywanie, start, usunięcie albo reset (nazwa).
+    Pnp(String),
+    /// Karta nie przełączyła się na czas na pracę gry (wywłaszczanie).
+    GpuPreempt,
+    /// DWM odbudował urządzenie albo zmienił okres odświeżania.
+    DwmChange,
+    /// Zmiana albo wyłączenie warstw MPO.
+    Mpo,
+    /// Windows zaparkował rdzenie, a wątek gry czekał na procesor.
+    CoreParking,
+    /// Długie wysyłanie poleceń do karty (ExecuteCommandLists).
+    Submit,
+    /// Sterownik pracował w tle dla gry (np. ponowna kompilacja shaderów).
+    DriverWork,
+    /// Sterownik wstrzymał flip (generowanie klatek).
+    FramePacing,
+    /// Present czekał na zwolnienie bufora.
+    BufferWait,
+    /// Silnik gry sam zapisał w logu przyczynę ("unload", "async-flush", "pso", "hitch").
+    EngineLog(String),
+    /// Zapytanie WMI programu (nazwa programu i zapytanie).
+    Wmi(String),
+    /// Pamięć podręczna shaderów Windows pełna - shadery kompilują się od nowa.
+    ShaderCacheFull,
 }
 
 /// Program w tle znany z powodowania zacięć, działający w trakcie pomiaru.
@@ -940,9 +987,25 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
         }
     }
 
+    use crate::hitch_more::Mark as M3;
+    let near3 = |ms: f64| (ms * ticks_per_ms) as i64;
+    // Zrzut pamięci na żywo zatrzymuje wszystkie rdzenie.
+    if let Some(M3::LiveDump(code)) = ctx.more.mark_near(start, end, near3(1000.0), |m| matches!(m, M3::LiveDump(_))) {
+        return Cause::LiveDump(code.clone());
+    }
+    if ctx.more.mark_near(start, end, 0, |m| *m == M3::ModeCache).is_some() {
+        return Cause::ModeRebuild;
+    }
     // Cały komputer stał: żaden program ani sterownik nie jest wtedy winny.
     if ctx.stopped(start, end, ticks_per_ms) {
         return Cause::Freeze;
+    }
+    // Odśmiecanie pamięci .NET w grze: co najmniej 4 ms i 30 % klatki.
+    let gc = ctx.more.overlap(start, end, |m| matches!(m, M3::Gc(p, _) if *p == pid));
+    if gc as f64 >= 4.0 * ticks_per_ms && gc as f64 >= ms as f64 * 0.3 * ticks_per_ms {
+        if let Some(M3::Gc(_, generation)) = ctx.more.mark_near(start, end, 0, |m| matches!(m, M3::Gc(p, _) if *p == pid)) {
+            return Cause::GarbageCollection(*generation);
+        }
     }
     // Druga runda: zdarzenia systemu wiązane z oknem (z zapasem przed nim).
     use crate::hitch_more::Mark;
@@ -955,7 +1018,12 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
         return Cause::Snapshot;
     }
     // Pamięć podręczna shaderów: zapis lub odczyt przez grę w tym oknie.
-    let shader = || if ctx.shaders_ready(pid, start, end) == Some(true) { Cause::ShaderLoad } else { Cause::Shader };
+    let cache_full = ctx.more.mark_near(i64::MIN / 2, i64::MAX / 2, 0, |m| *m == M3::ShaderCacheFull).is_some();
+    let shader = || match ctx.shaders_ready(pid, start, end) {
+        Some(true) => Cause::ShaderLoad,
+        _ if cache_full => Cause::ShaderCacheFull,
+        _ => Cause::Shader,
+    };
     if ctx.io.iter().any(|(t, p, _, kind)| *kind == Io::Shader && *p == pid && inside(*t)) {
         return shader();
     }
@@ -985,6 +1053,34 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     if marks.mark_near(start, end, before(1000.0), |m| *m == Mark::VramBudget(pid)).is_some() {
         return Cause::VramBudget;
     }
+    // Gra czekała na przeniesienie danych do pamięci karty (co najmniej 2 ms).
+    if ctx.more.overlap(start, end, |m| matches!(m, M3::Residency(p, _) if *p == pid)) as f64 >= 2.0 * ticks_per_ms {
+        let over = ctx.more.mark_near(start, end, 0, |m| matches!(m, M3::Residency(p, true) if *p == pid)).is_some();
+        return Cause::Residency(over);
+    }
+    if ctx.more.mark_near(start, end, 0, |m| *m == M3::VramManager).is_some() {
+        return Cause::VramManager;
+    }
+    // Blokada sterownika karty: gra czekała albo inny program trzymał ją wyłącznie.
+    let own = std::process::id();
+    if ctx.more.overlap(start, end, |m| *m == M3::AdapterWait(pid)) as f64 >= 2.0 * ticks_per_ms {
+        let holder = ctx.more.mark_near(start, end, 0, |m| matches!(m, M3::AdapterHeld(p) if *p != pid && *p != own));
+        return Cause::AdapterLock(match holder {
+            Some(M3::AdapterHeld(p)) => ctx.sched.name(*p),
+            _ => String::new(),
+        });
+    }
+    // Seria przydziałów pamięci karty przez grę: 64 MB albo 32 przydziały.
+    let (count, bytes) = ctx.more.marks().iter().filter(|(a, _, m)| *a >= start && *a <= end && matches!(m, M3::GpuAlloc(p, _) if *p == pid)).fold((0usize, 0u64), |(n, b), (_, _, m)| match m {
+        M3::GpuAlloc(_, size) => (n + 1, b + size),
+        _ => (n, b),
+    });
+    if count >= 32 || bytes >= 64 << 20 {
+        return Cause::GpuAlloc;
+    }
+    if ctx.more.mark_near(start, end, near3(2000.0), |m| *m == M3::VramFull(pid)).is_some() {
+        return Cause::VramFull;
+    }
     // Dysk bez odpowiedzi albo urządzenie blokujące sterowniki.
     for m in moments() {
         match m {
@@ -995,12 +1091,26 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     }
     // Gra wczytała bibliotekę DLL w trakcie klatki (blokada wczytywania,
     // odczyt z dysku, sprawdzenie przez antywirus).
+    // Sprawdzanie podpisu biblioteki wczytywanej przez grę: co najmniej 2 ms.
+    if let Some((t, M3::CodeCheck(_, name))) = ctx.more.marks().iter().filter(|(a, b, m)| *a <= end && start <= *b && matches!(m, M3::CodeCheck(p, _) if *p == pid)).map(|(a, b, m)| ((*b).min(end) - (*a).max(start), m)).max_by_key(|x| x.0) {
+        if t as f64 >= 2.0 * ticks_per_ms {
+            return Cause::CodeIntegrity(name.clone());
+        }
+    }
     if let Some(dll) = ctx.more.dll_in(pid, start, end) {
         return Cause::DllLoad(dll);
+    }
+    // Wątek gry czekał na zapis rejestru (co najmniej 2 ms).
+    if ctx.more.overlap(start, end, |m| *m == M3::RegistryWait(pid)) as f64 >= 2.0 * ticks_per_ms {
+        return Cause::RegistryWait;
     }
     // Skanowanie urządzeń HID: co najmniej 5 otwarć w oknie (np. Steam Input).
     if let Some(p) = ctx.more.hid_scan(start, end, 5) {
         return Cause::DeviceScan(ctx.sched.name(p));
+    }
+    // Urządzenie PnP: wykrywanie, start, usunięcie, reset w trakcie klatki.
+    if let Some(M3::Pnp(name)) = ctx.more.mark_near(start, end, 0, |m| matches!(m, M3::Pnp(_))) {
+        return Cause::Pnp(name.clone());
     }
     // Urządzenie USB: reset albo budzenie z uśpienia w trakcie klatki.
     if marks.mark_near(start, end, 0, |m| *m == Mark::UsbReset).is_some() {
@@ -1059,8 +1169,16 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     // (przełączenia kontekstu: kto zajmował rdzeń albo budzenie rdzenia).
     if let Some((longest, total, who, _)) = crate::stutter::starved(&ctx.sched, pid, start, end) {
         if longest >= 4.0 && total >= ms * 0.2 {
+            // Rdzenie zaparkowane albo zawężone tuż przed czekaniem.
+            if ctx.more.mark_near(start, end, near3(100.0), |m| *m == M3::CoreParked).is_some() {
+                return Cause::CoreParking;
+            }
             return Cause::Starved(who.unwrap_or_default());
         }
+    }
+    // Karta opóźniła przełączenie się na pracę gry (wywłaszczanie).
+    if ctx.more.mark_near(start, end, 0, |m| *m == M3::Preempt(pid)).is_some() {
+        return Cause::GpuPreempt;
     }
     // Karta graficzna: inny program pracował na silniku gry co najmniej 4 ms i
     // 30 % klatki.
@@ -1114,6 +1232,12 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     // niego wróciły (powiadomienie, nakładka, regulacja głośności).
     if let Some(back) = ctx.more.flip_changed(pid, start, end, near) {
         return Cause::Flip(back);
+    }
+    if ctx.more.mark_near(start, end, near3(100.0), |m| *m == M3::Mpo).is_some() {
+        return Cause::Mpo;
+    }
+    if ctx.more.mark_near(start, end, near3(500.0), |m| *m == M3::DwmChange).is_some() {
+        return Cause::DwmChange;
     }
     // Przechwytywanie ekranu rozpoczęte albo zakończone tuż przed klatką.
     if marks.mark_near(start, end, before(200.0), |m| *m == Mark::Capture).is_some() {
@@ -1216,6 +1340,22 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
             return Cause::GpuSync;
         }
     }
+    // Praca sterownika w tle dla gry (co najmniej 30 % klatki).
+    if ctx.more.overlap(start, end, |m| *m == M3::DriverWork(pid)) as f64 >= ms as f64 * 0.3 * ticks_per_ms {
+        return Cause::DriverWork;
+    }
+    // Wysyłanie poleceń do karty: co najmniej 4 ms i 20 % klatki.
+    let submit = ctx.more.overlap(start, end, |m| *m == M3::Submit(pid)) as f64;
+    if submit >= 4.0 * ticks_per_ms && submit >= ms as f64 * 0.2 * ticks_per_ms {
+        return Cause::Submit;
+    }
+    if ctx.more.mark_near(start, end, 0, |m| *m == M3::BufferWait(pid)).is_some() {
+        return Cause::BufferWait;
+    }
+    // Sterownik wstrzymywał flipy przez co najmniej połowę zacięcia.
+    if ctx.more.overlap(start, end, |m| *m == M3::FlipDelay) as f64 >= ms as f64 * 0.5 * ticks_per_ms {
+        return Cause::FramePacing;
+    }
     if crate::hitch_more::vsync_rounded(ms, typical_ms, ctx.period_ms) {
         return Cause::VSync;
     }
@@ -1226,6 +1366,16 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     // Urządzenie USB budziło się z uśpienia w trakcie klatki (słaby ślad).
     if marks.mark_near(start, end, 0, |m| *m == Mark::UsbWake).is_some() {
         return Cause::Usb("wake".into());
+    }
+    // Silnik gry zapisał w logu przyczynę zacięcia (zapis do 250 ms od klatki).
+    if let Some(M3::EngineLog(_, path)) = ctx.more.mark_near(start, end + near3(250.0), near3(250.0), |m| matches!(m, M3::EngineLog(p, _) if *p == pid)) {
+        if let Some(kind) = crate::hitch_more::log_tail(path).as_deref().and_then(crate::hitch_more::engine_log_kind) {
+            return Cause::EngineLog(kind.to_owned());
+        }
+    }
+    // Zapytanie WMI programu w trakcie klatki (słaby ślad - kto odpytywał czujniki).
+    if let Some(M3::Wmi(p, query)) = ctx.more.mark_near(start, end, 0, |m| matches!(m, M3::Wmi(p, _) if *p != pid)) {
+        return Cause::Wmi(format!("{} - {}", ctx.sched.name(*p), query.chars().take(80).collect::<String>()));
     }
     // Zmiana profilu zarządzania procesorem tuż przed klatką (słaby ślad).
     if let Some(Mark::Profile(name)) = marks.mark_near(start, end, before(200.0), |m| matches!(m, Mark::Profile(_))) {
@@ -1698,6 +1848,18 @@ mod sys {
     const KERNEL_MEMORY: GUID = GUID::from_u128(0xD1D93EF7_E1F2_4F45_9943_03D245FE6C00);
     /// Microsoft-Windows-Audio: domyślne urządzenie (58, 64) i stan urządzenia (65).
     const AUDIO_DEVICE: [u16; 3] = [58, 64, 65];
+    /// Trzecia runda źródeł (pola sprawdzone w definicjach dostawców Windows).
+    const LIVE_DUMP: GUID = GUID::from_u128(0xBEF2AA8E_81CD_11E2_A7BB_5EAC6188709B);
+    const KERNEL_PNP: GUID = GUID::from_u128(0x9C205A39_1250_487D_ABD7_E831C6290539);
+    const WMI_ACTIVITY: GUID = GUID::from_u128(0x1418EF04_B0B4_4623_BF7E_D74AB47BBDAA);
+    const CODE_INTEGRITY: GUID = GUID::from_u128(0x4EE76BD8_3CF4_44A0_A0AC_3937643E37A3);
+    const KERNEL_REGISTRY: GUID = GUID::from_u128(0x70EB4F03_C1DE_4F73_A051_33D13D5413BD);
+    const FILTER_MANAGER: GUID = GUID::from_u128(0xF3C5E28E_63F6_49C7_A204_E48A1BC4B09D);
+    const DOTNET: GUID = GUID::from_u128(0xE13C0D23_CCBC_4E12_931B_D9CC2EEE27E4);
+    const SHADER_CACHE: GUID = GUID::from_u128(0x2D4EBCA6_EA64_453F_A292_AE2EA0EE513B);
+    /// Sterownik NVIDIA: planowany czas flipu (FlipRequest, TraceLogging: alloc,
+    /// vidPnSourceId, ts, token) - jak w PresentMon.
+    const NV_DISPLAY: GUID = GUID::from_u128(0xAE4F8626_8265_40D1_A70B_11B64240E8E9);
 
     /// Układ pól zdarzenia TraceLogging: wszystkie mają numer 0, więc
     /// rozróżniamy je po opisie pól dołączonym do zdarzenia.
@@ -1763,6 +1925,18 @@ mod sys {
             ..Default::default()
         };
         unsafe { EnableTraceEx2(handle, provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, keywords, 0, 0, Some(&params)) }.0 == 0
+    }
+
+    /// Jak `enable_ids`, z podanym poziomem szczegółowości.
+    fn enable_ids_level(handle: CONTROLTRACE_HANDLE, provider: &GUID, level: u8, keywords: u64, list: &[u16]) -> bool {
+        use windows::Win32::System::Diagnostics::Etw::{ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_FILTER_DESCRIPTOR};
+        const EVENT_FILTER_TYPE_EVENT_ID: u32 = 0x8000_0200;
+        let mut ids = vec![1u8, 0];
+        ids.extend((list.len() as u16).to_le_bytes());
+        ids.extend(list.iter().flat_map(|id| id.to_le_bytes()));
+        let mut filter = EVENT_FILTER_DESCRIPTOR { Ptr: ids.as_ptr() as u64, Size: ids.len() as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
+        let params = ENABLE_TRACE_PARAMETERS { Version: ENABLE_TRACE_PARAMETERS_VERSION_2, EnableFilterDesc: &mut filter, FilterDescCount: 1, ..Default::default() };
+        unsafe { EnableTraceEx2(handle, provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, level, keywords, 0, 0, Some(&params)) }.0 == 0
     }
 
 
@@ -1851,6 +2025,10 @@ mod sys {
         Session { name: "TuneCenterFpsKernel", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654361), kernel: true };
     /// Sesja OSD: same klatki, bez plików, DPC i pozostałych źródeł.
     /// Testy mają własną sesję, żeby nie zabierać jej działającemu programowi.
+    /// Sesja dodatkowa: częste zdarzenia karty i Direct3D 12 z filtrem numerów
+    /// (blokada sterownika, menedżer pamięci, przydziały, wysyłanie poleceń).
+    const EXTRA: Session =
+        Session { name: "TuneCenterFpsExtra", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654364), kernel: false };
     const LIGHT: Session = if cfg!(test) {
         Session { name: "TuneCenterOsdTest", guid: GUID::from_u128(0x7D3C1B5A_41E2_4C8E_9A57_54756E654363), kernel: false }
     } else {
@@ -1979,6 +2157,74 @@ mod sys {
             // Gsiv, Group, NewTarget, OldTarget, Vector, ServiceRoutine.
             let routine = u64_at(data, 26)?;
             with(&mut |m| m.mark(at, at, Mark::IrqMoved(routine)));
+        } else if p == LIVE_DUMP {
+            match id {
+                1 => with(&mut |m| m.span_with(15, 0, at, Some(0), |_, _| None)),
+                2 => {
+                    let code = u32_at(data, 4).unwrap_or(0);
+                    with(&mut |m| m.span_with(15, 0, at, None, |_, _| Some(Mark::LiveDump(format!("{code:X}")))));
+                }
+                104 => with(&mut |m| m.span_with(16, 0, at, Some(0), |_, _| None)),
+                105 => with(&mut |m| m.span_with(16, 0, at, None, |_, _| Some(Mark::LiveDump(String::new())))),
+                _ => {}
+            }
+        } else if p == KERNEL_PNP {
+            // Nazwa urządzenia: napis na początku (811-832) albo po liczniku
+            // długości (840-853, 216/218 - sterownik).
+            let start = matches!(id, 811 | 814 | 831 | 216 | 840 | 852);
+            let name = if matches!(id, 811..=832) { zstr_utf16(data, 0).map(|s| s.0) } else { counted_utf16(data, 0).map(|s| s.0) }.unwrap_or_default();
+            let key = h.ThreadId as u64;
+            with(&mut |m| m.span(20, key, at, start, || Mark::Pnp(name.clone())));
+        } else if p == WMI_ACTIVITY {
+            if id == 11 {
+                // CorrelationId, GroupOperationId, OperationId, Operation, 3 napisy, ClientProcessId.
+                let (_, at1) = zstr_utf16(data, 0)?;
+                let op = u32_at(data, at1 + 4)?;
+                let (query, mut next) = zstr_utf16(data, at1 + 8)?;
+                for _ in 0..3 {
+                    next = zstr_utf16(data, next)?.1;
+                }
+                let client = u32_at(data, next)?;
+                with(&mut |m| m.wmi_start(at, op, client, query.clone()));
+            } else if id == 13 {
+                let op = u32_at(data, 0)?;
+                with(&mut |m| m.wmi_stop(at, op));
+            }
+        } else if p == CODE_INTEGRITY {
+            let key = h.ThreadId as u64;
+            if id == 3038 {
+                let name = crate::hitch_more::file_name(&counted_utf16(data, 0).map(|s| s.0).unwrap_or_default());
+                let pid = h.ProcessId;
+                with(&mut |m| m.code_check(key, at, Some((pid, name.clone()))));
+            } else if id == 3039 {
+                with(&mut |m| m.code_check(key, at, None));
+            }
+        } else if p == KERNEL_REGISTRY {
+            let (key, pid) = (h.ThreadId as u64, h.ProcessId);
+            with(&mut |m| m.span(23, key, at, id == 29, || Mark::RegistryWait(pid)));
+        } else if p == FILTER_MANAGER {
+            // Filtr, wersja (2 x u32), czas (8), nazwa procesu (ANSI).
+            let (filter, next) = zstr_utf16(data, 0)?;
+            let (process, _) = crate::hitch_more::zstr_ansi(data, next + 16)?;
+            with(&mut |m| m.bypass_vetoed(filter.clone(), crate::hitch_more::file_name(&process)));
+        } else if p == DOTNET {
+            let pid = h.ProcessId;
+            match id {
+                // Początek: wstrzymanie wątków (9); generacja z GCStart (1, u32 od 4 bajtu).
+                9 => with(&mut |m| m.span_with(24, pid as u64, at, Some(0), |_, _| None)),
+                1 => {
+                    let generation = u32_at(data, 4).unwrap_or(0) as u64;
+                    with(&mut |m| {
+                        if let Some(from) = m.take_open(24, pid as u64) {
+                            m.span_with(24, pid as u64, from, Some(generation), |_, _| None);
+                        }
+                    });
+                }
+                3 => with(&mut |m| m.span_with(24, pid as u64, at, None, |_, g| Some(Mark::Gc(pid, g as u32)))),
+                _ => {}
+            }
+        } else if p == SHADER_CACHE {
+            with(&mut |m| m.mark(at, at, Mark::ShaderCacheFull));
         } else if p == KERNEL_MEMORY {
             let us = u64_at(data, 0)?;
             if (1000..10_000_000).contains(&us) {
@@ -1987,6 +2233,77 @@ mod sys {
             }
         } else {
             return None;
+        }
+        Some(())
+    }
+
+    /// Zdarzenia DxgKrnl trzeciej rundy; `Some` - obsłużone.
+    fn dxgkrnl_more(h: &windows::Win32::System::Diagnostics::Etw::EVENT_HEADER, id: u16, data: &[u8], collector: &Mutex<Collector>) -> Option<()> {
+        use crate::hitch_more::Mark;
+        let at = h.TimeStamp;
+        let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+        let ms = |ticks: i64| ticks as f64 * per_tick;
+        let tid = h.ThreadId as u64;
+        let pid = h.ProcessId;
+        let with = |f: &mut dyn FnMut(&mut crate::hitch_more::More)| {
+            if let Ok(mut c) = collector.lock() {
+                f(&mut c.context.more);
+            }
+        };
+        match id {
+            // Blokada sterownika karty: żądanie (wyłączna?), zdobycie, zwolnienie.
+            1100 => {
+                let exclusive = u32_at(data, 8).unwrap_or(0) as u64;
+                with(&mut |m| {
+                    m.span_with(10, tid, at, Some(pid as u64), |_, _| None);
+                    m.span_with(11, tid, at, Some(((pid as u64) << 1) | exclusive), |_, _| None);
+                });
+            }
+            1101 => with(&mut |m| m.span_with(10, tid, at, None, |d, p| (ms(d) >= 1.0).then_some(Mark::AdapterWait(p as u32)))),
+            1102 => with(&mut |m| m.span_with(11, tid, at, None, |d, x| (x & 1 == 1 && ms(d) >= 1.0).then_some(Mark::AdapterHeld((x >> 1) as u32)))),
+            // Menedżer pamięci karty: wstrzymanie urządzenia, porządkowanie segmentu.
+            350 | 352 => with(&mut |m| m.mark(at, at, Mark::VramManager)),
+            1106 | 1107 => {
+                let key = u64_at(data, 0).unwrap_or(0);
+                with(&mut |m| m.span(12, key, at, id == 1106, || Mark::VramManager));
+            }
+            // Przydział pamięci karty: proces (wskaźnik), rozmiar od 28 bajtu.
+            33 => {
+                if let (Some(p), Some(size)) = (u64_at(data, 0), u64_at(data, 28)) {
+                    with(&mut |m| m.mark(at, at, Mark::GpuAlloc(p as u32, size)));
+                }
+            }
+            // Opóźnione przełączenie karty na kontekst procesu (proces od 8 bajtu).
+            217 => {
+                if let Some(p) = u64_at(data, 8) {
+                    with(&mut |m| m.mark(at, at, Mark::Preempt(p as u32)));
+                }
+            }
+            // MakeResident: początek w wątku gry, koniec ze stanem (259 - w tle)
+            // i liczbą bajtów do zwolnienia (ponad budżet).
+            338 => with(&mut |m| m.span_with(13, tid, at, Some(pid as u64), |_, _| None)),
+            339 => {
+                let (status, trim) = (u32_at(data, 0).unwrap_or(0), u64_at(data, 4).unwrap_or(0));
+                if status != 259 {
+                    with(&mut |m| m.span_with(13, tid, at, None, |d, p| (ms(d) >= 1.0).then_some(Mark::Residency(p as u32, trim > 0))));
+                } else {
+                    with(&mut |m| m.span_with(13, tid, at, None, |_, _| None));
+                }
+            }
+            // Odbudowa listy trybów ekranu; zmiana i wyłączenie warstw MPO.
+            112 | 115 => {
+                let key = u64_at(data, 0).unwrap_or(0);
+                with(&mut |m| m.span(14, key, at, id == 112, || Mark::ModeCache));
+            }
+            416 | 383 => with(&mut |m| m.mark(at, at, Mark::Mpo)),
+            // Pamięć karty używana przez proces (grupa 0 - pamięć karty).
+            367 => {
+                if let (Some(usage), Some(p), Some(0)) = (u64_at(data, 0), u32_at(data, 24), data.get(30)) {
+                    let (p, usage) = (p, usage);
+                    with(&mut |m| m.vram_state(at, p, Some(usage), None));
+                }
+            }
+            _ => return None,
         }
         Some(())
     }
@@ -2071,6 +2388,23 @@ mod sys {
         }
 
         // Znaczniki opóźnienia z gier z NVIDIA Reflex.
+        // Sterownik NVIDIA: planowany czas flipu (generowanie klatek) - jak w
+        // PresentMon: opóźnienie = ts - chwila zdarzenia, gdy alloc == 0.
+        if h.ProviderId == NV_DISPLAY {
+            if id == 1 {
+                if let Some(layout) = tracelogging_layout(r) {
+                    if let (Some(0), Some(ts)) = (layout.uint(data, "alloc"), layout.uint(data, "ts")) {
+                        let ts = ts as i64;
+                        if ts > h.TimeStamp && ts - h.TimeStamp < (1i64 << 40) {
+                            if let Ok(mut c) = collector.lock() {
+                                c.context.more.mark(h.TimeStamp, ts, crate::hitch_more::Mark::FlipDelay);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if h.ProviderId == PCL {
             let Some(layout) = tracelogging_layout(r) else { return };
             let field = |name: &str| layout.uint(data, name);
@@ -2097,7 +2431,13 @@ mod sys {
                 // Tylko procesy, które oddają klatki (gra) - Windows zmienia
                 // priorytety wątków wszystkich programów setki razy na sekundę.
                 if let (Some(mark), Some(pid), Ok(mut c)) = (mark, u32_at(data, 0), collector.lock()) {
-                    if c.procs.contains_key(&pid) {
+                    // Zamrożenie procesu gry albo zmiana na jej głównym wątku.
+                    let main = c.context.sched.main_thread(pid);
+                    let relevant = match &mark {
+                        crate::hitch_more::Mark::Priority(_, tid, _) => main == Some(*tid),
+                        _ => c.procs.contains_key(&pid),
+                    };
+                    if relevant {
                         c.context.more.mark(h.TimeStamp, h.TimeStamp, mark);
                     }
                 }
@@ -2133,11 +2473,52 @@ mod sys {
                 if let Ok(mut c) = collector.lock() {
                     c.context.more.dwm_late(h.TimeStamp);
                 }
+            } else if id == 409 || id == 410 {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.more.span(9, 0, h.TimeStamp, id == 409, || crate::hitch_more::Mark::DwmChange);
+                }
+            } else if id == 309 {
+                // Okres odświeżania: stary i nowy (f32 od 4 i 8 bajtu).
+                let period = |at: usize| u32_at(data, at).map(f32::from_bits);
+                if let (Some(old), Some(new)) = (period(4), period(8)) {
+                    if (old - new).abs() > 0.05 {
+                        if let Ok(mut c) = collector.lock() {
+                            c.context.more.mark(h.TimeStamp, h.TimeStamp, crate::hitch_more::Mark::DwmChange);
+                        }
+                    }
+                }
             }
             return;
         }
 
         // Dodatkowe źródła przyczyn zacięć.
+        if h.ProviderId == D3D12 && matches!(id, 132 | 133 | 139 | 140) {
+            use crate::hitch_more::Mark;
+            // Wysyłanie poleceń: tysiące na sekundę - parowanie w pamięci wątku,
+            // blokada tylko dla wywołań od 1 ms.
+            thread_local! {
+                static ECL: std::cell::RefCell<HashMap<u32, i64>> = std::cell::RefCell::new(HashMap::new());
+            }
+            if id == 139 || id == 132 {
+                ECL.with(|e| {
+                    let mut e = e.borrow_mut();
+                    if e.len() > 10_000 {
+                        e.clear();
+                    }
+                    e.insert(h.ThreadId ^ if id == 132 { 0x8000_0000 } else { 0 }, h.TimeStamp);
+                });
+                return;
+            }
+            let Some(from) = ECL.with(|e| e.borrow_mut().remove(&(h.ThreadId ^ if id == 133 { 0x8000_0000 } else { 0 }))) else { return };
+            let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+            if (h.TimeStamp - from) as f64 * per_tick >= 1.0 {
+                if let Ok(mut c) = collector.lock() {
+                    let mark = if id == 140 { Mark::Submit(h.ProcessId) } else { Mark::DriverWork(h.ProcessId) };
+                    c.context.more.mark(from, h.TimeStamp, mark);
+                }
+            }
+            return;
+        }
         if h.ProviderId == D3D12 {
             if let Ok(mut c) = collector.lock() {
                 c.context.raw[0] += 1;
@@ -2149,6 +2530,13 @@ mod sys {
                         c.context.looked_up(h.TimeStamp, h.ProcessId, wanted, wanted.saturating_sub(game.saturating_add(cache)));
                     }
                 }
+            }
+            return;
+        }
+        // Present czekał na zwolnienie bufora (FlipCPUSyncTimeout).
+        if h.ProviderId == DXGI && id == 54 {
+            if let Ok(mut c) = collector.lock() {
+                c.context.more.mark(h.TimeStamp, h.TimeStamp, crate::hitch_more::Mark::BufferWait(h.ProcessId));
             }
             return;
         }
@@ -2290,12 +2678,19 @@ mod sys {
             // Budżet pamięci karty procesu (366) i przechwytywanie ekranu (192, 193).
             if id == 366 {
                 if let (Some(new), Some(old), Some(pid)) = (u64_at(data, 0), u64_at(data, 8), u32_at(data, 24)) {
-                    if new < old {
-                        if let Ok(mut c) = collector.lock() {
+                    if let Ok(mut c) = collector.lock() {
+                        if new < old {
                             c.context.more.mark(h.TimeStamp, h.TimeStamp, crate::hitch_more::Mark::VramBudget(pid));
+                        }
+                        // Grupa pamięci: bajt 30 (0 - pamięć karty).
+                        if data.get(30) == Some(&0) {
+                            c.context.more.vram_state(h.TimeStamp, pid, None, Some(new));
                         }
                     }
                 }
+                return;
+            }
+            if let Some(()) = dxgkrnl_more(h, id, data, collector) {
                 return;
             }
             if matches!(id, 192 | 193) {
@@ -2381,6 +2776,18 @@ mod sys {
                             c.context.more.profile_changed(h.TimeStamp, *next);
                         }
                     }
+                    // Zaparkowanie rdzenia (14), wymuszone (204, bajt 11), zawężenie
+                    // rdzeni wydajnych (209: przed i po, u16 od 11 i 17 bajtu).
+                    14 => c.context.more.mark(h.TimeStamp, h.TimeStamp, Mark::CoreParked),
+                    204 if data.get(11).is_some_and(|b| *b != 0) => c.context.more.mark(h.TimeStamp, h.TimeStamp, Mark::CoreParked),
+                    209 => {
+                        let count = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                        if let (Some(before), Some(after)) = (count(11), count(17)) {
+                            if after < before {
+                                c.context.more.mark(h.TimeStamp, h.TimeStamp, Mark::CoreParked);
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 if let (POWER_LONG_CAP, Some(secs)) = (id, u32_at(data, 3)) {
@@ -2422,6 +2829,7 @@ mod sys {
                         if crate::hitch_more::is_hid_path(&path) {
                             c.context.more.hid_opened(h.TimeStamp, h.ProcessId);
                         }
+                        c.context.more.file_opened(object, &path);
                         c.context.file_opened(h.TimeStamp, h.ProcessId, object, &path);
                     }
                 }
@@ -2429,6 +2837,10 @@ mod sys {
                     if let (Some(object), Some(size)) = (u64_at(data, 16), u32_at(data, 36)) {
                         if let Ok(mut c) = collector.lock() {
                             let merge = c.io_merge_ticks();
+                            if id == FILE_WRITE {
+                                let gap = merge * 5;
+                                c.context.more.file_written(h.TimeStamp, h.ProcessId, object, gap);
+                            }
                             c.context.file_io(h.TimeStamp, h.ProcessId, object, size as u64, id == FILE_WRITE, merge);
                         }
                     }
@@ -2632,6 +3044,7 @@ mod sys {
         stop_session(CONTROLTRACE_HANDLE::default(), FRAMES);
         stop_session(CONTROLTRACE_HANDLE::default(), KERNEL);
         stop_session(CONTROLTRACE_HANDLE::default(), LIGHT);
+        stop_session(CONTROLTRACE_HANDLE::default(), EXTRA);
     }
 
     /// Uruchamia sesję i wątek odbierający jej zdarzenia.
@@ -2651,7 +3064,10 @@ mod sys {
             5 => return Err(crate::i18n::tr("wymaga uprawnień administratora", "needs administrator rights").to_owned()),
             c => return Err(format!("StartTrace: {c}")),
         }
-        if s.name == LIGHT.name {
+        if s.name == EXTRA.name {
+            let _ = enable_ids(handle, &DXGKRNL, 0x0100_0000 | 0x20_0000 | 0x40, &[1100, 1101, 1102, 350, 352, 1106, 1107, 33]);
+            let _ = enable_ids(handle, &D3D12, 0x2 | 0x8, &[132, 133, 139, 140]);
+        } else if s.name == LIGHT.name {
             for (provider, keywords) in [(DXGI, 0u64), (D3D9, 0), (DXGKRNL, DXGKRNL_PRESENT_KEYWORDS)] {
                 let code =
                     unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, keywords, 0, 0, None) }.0;
@@ -2688,7 +3104,7 @@ mod sys {
             let _ = enable_ids(handle, &AUDIO, AUDIO_KEYWORDS | 0x4000_0000_0000_0000, &audio);
             // Zasilanie procesora: ostrzeżenie o ograniczeniu (37), limity w
             // chwili startu (46-48), profile (103, 104) - tylko te numery.
-            let _ = enable_ids(handle, &PROCESSOR_POWER, 0x8000_0000_0000_0000 | 0x2 | 0x40, &[POWER_LONG_CAP, 46, 47, 48, 103, 104]);
+            let _ = enable_ids(handle, &PROCESSOR_POWER, 0x8000_0000_0000_0000 | 0x2 | 0x40, &[POWER_LONG_CAP, 46, 47, 48, 103, 104, 14, 204, 209]);
             let _ = unsafe { EnableTraceEx2(handle, &PROCESSOR_POWER, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 4, 0x40, 0, 0, None) };
             // Tylko słowa kluczowe tych zdarzeń (z definicji dostawców):
             // wszystkie naraz włączyłyby kosztowne śledzenie w całym systemie.
@@ -2709,7 +3125,20 @@ mod sys {
             }
             let _ = enable_ids(handle, &KERNEL_PROCESS, PROCESS_KEYWORDS | 0x80 | 0x100 | 0x200, &[PROCESS_START, IMAGE_LOAD, 7, 9, 10, 11]);
             let _ = enable_ids(handle, &TASK_SCHEDULER, 0x8000_0000_0000_0000, &[TASK_PROCESS]);
-            let _ = enable_ids(handle, &DWM_CORE, 0x8000_0000_0000_0004, &[DWM_GLITCH]);
+            let _ = enable_ids(handle, &DWM_CORE, 0x8000_0000_0000_0085, &[DWM_GLITCH, 409, 410, 309]);
+            for (provider, level, keywords, ids) in [
+                (LIVE_DUMP, 4u8, 0xC000_0000_0000_0000u64, &[1u16, 2, 104, 105][..]),
+                (KERNEL_PNP, 4, 0x80_0000 | 0x8020, &[811, 812, 814, 815, 831, 832, 852, 853, 840, 841, 216, 218]),
+                (WMI_ACTIVITY, 4, 0x8000_0000_0000_0000, &[11, 13]),
+                (CODE_INTEGRITY, 5, 0x4000_0000_0000_0000, &[3038, 3039]),
+                (KERNEL_REGISTRY, 4, 0x4000_0000_0000_0000, &[29, 30]),
+                (FILTER_MANAGER, 3, 0x8000_0000_0000_0000, &[12]),
+                (DOTNET, 4, 0x1, &[1, 3, 9]),
+                (SHADER_CACHE, 4, 0x8000_0000_0000_0004, &[120, 121, 102]),
+            ] {
+                let _ = enable_ids_level(handle, &provider, level, keywords, ids);
+            }
+            let _ = unsafe { EnableTraceEx2(handle, &NV_DISPLAY, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 4, 0x1000_0000_0000_0000, 0, 0, None) };
             // Gry z NVIDIA Reflex: znaczniki opóźnienia (włączenie dostawcy
             // uruchamia w grze wysyłanie sygnałów wejścia, jak w FrameView).
             let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, u64::MAX, 0, 0, None) };
@@ -2767,6 +3196,9 @@ mod sys {
             // związanych ze sterownikami i stronicowaniem.
             if let Ok((handle, consumer)) = open(KERNEL, &trace.collector) {
                 trace.sessions.push((KERNEL, handle, consumer));
+            }
+            if let Ok((handle, consumer)) = open(EXTRA, &trace.collector) {
+                trace.sessions.push((EXTRA, handle, consumer));
             }
             trace.watch = Some(crate::fps_watch::Watcher::start(trace.collector.clone()));
             Ok(trace)
@@ -2857,6 +3289,8 @@ pub struct Live {
     /// Część czasu głównego wątku gry na rdzeniach dla gry (P albo blok L3).
     /// Obraz gry kopiowany między kartami (DXGI HybridPresentMode).
     pub hybrid: Option<u32>,
+    /// Filtry dysku blokujące grze szybki odczyt (BypassIO).
+    pub bypass: Vec<String>,
     pub on_cores: Option<f32>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
@@ -3150,6 +3584,7 @@ impl Meter {
             live.limits = live.pid.and_then(|pid| c.limits(pid));
             live.latency = live.pid.and_then(|pid| c.context.latency.summary(pid));
             live.hybrid = live.pid.and_then(|pid| c.context.more.hybrid_of(pid));
+            live.bypass = c.context.more.bypass_for(crate::hitch_more::file_name(&live.exe).as_str());
         }
         let mut game_dir = String::new();
         if let Some((_, exe)) = processes.iter().find(|(pid, _)| Some(*pid) == live.pid) {
@@ -4450,6 +4885,61 @@ mod event_cause_tests {
     }
 
     #[test]
+    fn third_round_causes_in_classification() {
+        use crate::hitch_more::Mark;
+        let run = |f: &dyn Fn(&mut Context)| {
+            let mut ctx = Context::default();
+            f(&mut ctx);
+            classify((1000, 100.0), 0.0, 7, &ctx, 1.0, &|_| String::new())
+        };
+        assert_eq!(run(&|c| c.more.mark(900, 980, Mark::LiveDump("141".into()))), Cause::LiveDump("141".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 990, Mark::ModeCache)), Cause::ModeRebuild);
+        // .NET: 40 ms w oknie - tak; 2 ms - za mało; inny proces - nie.
+        assert_eq!(run(&|c| c.more.mark(920, 960, Mark::Gc(7, 2))), Cause::GarbageCollection(2));
+        assert_eq!(run(&|c| c.more.mark(920, 922, Mark::Gc(7, 2))), Cause::Unknown);
+        assert_eq!(run(&|c| c.more.mark(920, 960, Mark::Gc(8, 2))), Cause::Unknown);
+        assert_eq!(run(&|c| c.more.mark(950, 960, Mark::Residency(7, true))), Cause::Residency(true));
+        assert_eq!(run(&|c| c.more.mark(950, 960, Mark::AdapterWait(7))), Cause::AdapterLock(String::new()));
+        assert_eq!(
+            run(&|c| {
+                c.more.mark(950, 960, Mark::AdapterWait(7));
+                c.more.mark(945, 965, Mark::AdapterHeld(55));
+            }),
+            Cause::AdapterLock("PID 55".into())
+        );
+        assert_eq!(
+            run(&|c| {
+                for i in 0..40 {
+                    c.more.mark(910 + i, 910 + i, Mark::GpuAlloc(7, 1 << 20));
+                }
+            }),
+            Cause::GpuAlloc
+        );
+        assert_eq!(run(&|c| c.more.mark(950, 960, Mark::CodeCheck(7, "x.dll".into()))), Cause::CodeIntegrity("x.dll".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 960, Mark::RegistryWait(7))), Cause::RegistryWait);
+        assert_eq!(run(&|c| c.more.mark(950, 960, Mark::Pnp("USB\\VID_1".into()))), Cause::Pnp("USB\\VID_1".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::Preempt(7))), Cause::GpuPreempt);
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::Mpo)), Cause::Mpo);
+        assert_eq!(run(&|c| c.more.mark(700, 700, Mark::DwmChange)), Cause::DwmChange);
+        assert_eq!(run(&|c| c.more.mark(910, 990, Mark::Submit(7))), Cause::Submit);
+        assert_eq!(run(&|c| c.more.mark(910, 990, Mark::DriverWork(7))), Cause::DriverWork);
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::BufferWait(7))), Cause::BufferWait);
+        assert_eq!(run(&|c| c.more.mark(900, 1000, Mark::FlipDelay)), Cause::FramePacing);
+        assert_eq!(run(&|c| c.more.mark(950, 990, Mark::Wmi(33, "SELECT * FROM Win32_Battery".into()))), Cause::Wmi("PID 33 - SELECT * FROM Win32_Battery".into()));
+        // Pamięć podręczna shaderów pełna: kompilacja w tym pomiarze to ShaderCacheFull.
+        assert_eq!(
+            run(&|c| {
+                c.more.mark(10, 10, Mark::ShaderCacheFull);
+                c.pso(940, 7, 1, true, 1.0);
+                c.pso(980, 7, 1, false, 1.0);
+            }),
+            Cause::ShaderCacheFull
+        );
+        assert!(is_shader_cache("C:\\Program Files (x86)\\Steam\\steamapps\\shadercache\\123\\fozpipelinesv6\\x.foz"));
+        assert!(is_shader_cache("C:\\Games\\X\\game.dxvk-cache"));
+    }
+
+    #[test]
     fn more_causes_survive_the_history_file() {
         for c in [
             Cause::GpuSlow("thermal".into()),
@@ -4481,6 +4971,28 @@ mod event_cause_tests {
             Cause::ThermalZone("TZ0".into()),
             Cause::IrqMoved("ndis.sys".into()),
             Cause::Profile("Eco".into()),
+            Cause::LiveDump("141".into()),
+            Cause::GarbageCollection(2),
+            Cause::ModeRebuild,
+            Cause::AdapterLock(String::new()),
+            Cause::VramManager,
+            Cause::Residency(true),
+            Cause::VramFull,
+            Cause::GpuAlloc,
+            Cause::CodeIntegrity("a.dll".into()),
+            Cause::RegistryWait,
+            Cause::Pnp(String::new()),
+            Cause::GpuPreempt,
+            Cause::DwmChange,
+            Cause::Mpo,
+            Cause::CoreParking,
+            Cause::Submit,
+            Cause::DriverWork,
+            Cause::FramePacing,
+            Cause::BufferWait,
+            Cause::EngineLog("unload".into()),
+            Cause::Wmi("x".into()),
+            Cause::ShaderCacheFull,
         ] {
             let json = serde_json::to_string(&c).unwrap();
             assert_eq!(serde_json::from_str::<Cause>(&json).unwrap(), c);

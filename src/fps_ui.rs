@@ -339,6 +339,37 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         Cause::ThermalZone(name) => crate::trf!("strefa termiczna {name} chłodzi", "thermal zone {name} cooling"),
         Cause::IrqMoved(name) => crate::trf!("przerwanie {name} przeniesione na inny rdzeń", "{name} interrupt moved to another core"),
         Cause::Profile(name) => crate::trf!("profil procesora {name}", "processor profile {name}"),
+        Cause::LiveDump(code) if code.is_empty() => tr("Windows zatrzymał system dla zrzutu pamięci", "Windows paused the system for a memory dump").to_owned(),
+        Cause::LiveDump(code) => crate::trf!("zrzut pamięci na żywo (błąd {code})", "live memory dump (error {code})"),
+        Cause::GarbageCollection(g) => crate::trf!("odśmiecanie pamięci gry (.NET, generacja {g})", "game garbage collection (.NET, generation {g})"),
+        Cause::ModeRebuild => tr("Windows odbudowywał tryby ekranu", "Windows rebuilt the display modes").to_owned(),
+        Cause::AdapterLock(name) if name.is_empty() => tr("gra czekała na blokadę sterownika karty", "the game waited for the graphics driver lock").to_owned(),
+        Cause::AdapterLock(name) => crate::trf!("{name} trzymał blokadę sterownika karty", "{name} held the graphics driver lock"),
+        Cause::VramManager => tr("Windows porządkował pamięć karty", "Windows was reorganising video memory").to_owned(),
+        Cause::Residency(true) => tr("przenoszenie danych do pamięci karty (ponad budżet)", "moving data into video memory (over budget)").to_owned(),
+        Cause::Residency(false) => tr("przenoszenie danych do pamięci karty", "moving data into video memory").to_owned(),
+        Cause::VramFull => tr("pamięć karty zapełniona przez grę", "video memory filled by the game").to_owned(),
+        Cause::GpuAlloc => tr("gra przydzielała pamięć karty", "the game was allocating video memory").to_owned(),
+        Cause::CodeIntegrity(name) => crate::trf!("sprawdzanie podpisu {name}", "signature check of {name}"),
+        Cause::RegistryWait => tr("gra czekała na zapis rejestru", "the game waited for a registry flush").to_owned(),
+        Cause::Pnp(name) if name.is_empty() => tr("Windows wykrywał urządzenia", "Windows was detecting devices").to_owned(),
+        Cause::Pnp(name) => crate::trf!("urządzenie {name} (wykrywanie, start albo reset)", "device {name} (detection, start or reset)"),
+        Cause::GpuPreempt => tr("karta nie przełączyła się na czas na grę", "the GPU did not switch to the game in time").to_owned(),
+        Cause::DwmChange => tr("pulpit Windows zmienił odświeżanie albo urządzenie", "the Windows desktop changed its refresh rate or device").to_owned(),
+        Cause::Mpo => tr("zmiana warstw obrazu (MPO)", "display plane change (MPO)").to_owned(),
+        Cause::CoreParking => tr("zaparkowane rdzenie procesora", "parked processor cores").to_owned(),
+        Cause::Submit => tr("długie wysyłanie poleceń do karty", "long command submission to the GPU").to_owned(),
+        Cause::DriverWork => tr("sterownik karty pracował w tle dla gry", "the graphics driver worked in the background for the game").to_owned(),
+        Cause::FramePacing => tr("sterownik wstrzymał klatkę (generowanie klatek)", "the driver held a frame (frame generation)").to_owned(),
+        Cause::BufferWait => tr("Present czekał na zwolnienie bufora", "Present waited for a buffer to be released").to_owned(),
+        Cause::EngineLog(kind) => match kind.as_str() {
+            "unload" => tr("silnik gry zwalniał zasoby (Unity)", "the game engine unloaded assets (Unity)").to_owned(),
+            "async-flush" => tr("silnik gry czekał na wczytanie (Unreal)", "the game engine waited for loading (Unreal)").to_owned(),
+            "pso" => tr("silnik gry tworzył potok grafiki (Unreal)", "the game engine was creating a pipeline (Unreal)").to_owned(),
+            _ => tr("zacięcie zapisane przez silnik gry", "hitch logged by the game engine").to_owned(),
+        },
+        Cause::Wmi(name) => crate::trf!("zapytanie WMI: {name}", "WMI query: {name}"),
+        Cause::ShaderCacheFull => tr("pamięć podręczna shaderów Windows pełna", "Windows shader cache full").to_owned(),
         Cause::Starved(name) if name.is_empty() => tr("budzenie rdzenia procesora", "processor core waking up").to_owned(),
         Cause::Starved(name) => crate::trf!("procesor zajęty przez {name}", "processor taken by {name}"),
     }
@@ -585,6 +616,94 @@ fn cause_hint(cause: &Cause) -> &'static str {
         Cause::Profile(_) => tr(
             "Tuż przed zacięciem Windows przełączył profil zarządzania procesorem (np. tryb gry, niskie opóźnienie, oszczędny). Każdy profil ma inne zegary i parkowanie rdzeni. Słaby ślad - wskazywany tylko, gdy nic innego nie tłumaczy zacięcia.",
             "Right before the hitch Windows switched the processor power profile (e.g. game mode, low latency, eco). Each profile has different clocks and core parking. A weak trace - shown only when nothing else explains the hitch.",
+        ),
+        Cause::LiveDump(_) => tr(
+            "Windows zapisywał zrzut pamięci na żywo (bez niebieskiego ekranu) - zatrzymuje wtedy wszystkie rdzenie. Zwykle po tym, jak sterownik karty, USB albo sieci przestał odpowiadać (np. błąd 141/117 - karta). Częste zrzuty to znak niestabilności: sterownik, podkręcanie albo undervolt karty.",
+            "Windows was writing a live memory dump (without a blue screen) - it stops every core meanwhile. Usually after the graphics, USB or network driver stopped responding (e.g. error 141/117 - graphics card). Frequent dumps point to instability: the driver, overclocking or a GPU undervolt.",
+        ),
+        Cause::GarbageCollection(_) => tr(
+            "Gra działa na .NET (np. MonoGame, FNA, część gier niezależnych) i w trakcie klatki odśmiecała pamięć: wszystkie jej wątki stały co najmniej 4 ms i 30 % klatki. Generacja 2 to pełne odśmiecanie, najdłuższe. To sposób działania gry; pomaga czasem więcej wolnej pamięci RAM i mody/łatki gry.",
+            "The game runs on .NET (e.g. MonoGame, FNA, some indie games) and collected garbage during the frame: all its threads stopped for at least 4 ms and 30 % of the frame. Generation 2 is a full, the longest collection. This is how the game works; more free RAM and game patches or mods sometimes help.",
+        ),
+        Cause::ModeRebuild => tr(
+            "W trakcie klatki Windows odbudowywał listę trybów ekranu - zwykle przy wykrywaniu monitora (budzenie, przełącznik KVM, kabel, odczyt EDID przez program). Sprawdź kabel i wyłącz programy, które odpytują monitory.",
+            "During the frame Windows rebuilt the list of display modes - usually while detecting a monitor (wake-up, a KVM switch, a cable, a program reading the EDID). Check the cable and turn off programs that poll monitors.",
+        ),
+        Cause::AdapterLock(_) => tr(
+            "Wątek gry czekał co najmniej 2 ms na blokadę sterownika karty, którą w tym czasie trzymał inny proces (gdy znany - jego nazwa). Tak działają m.in. programy monitorujące, które często odpytują kartę. Zmniejsz częstotliwość odczytów w programach monitorujących albo zamknij je na czas gry.",
+            "The game thread waited at least 2 ms for the graphics driver lock that another process held meanwhile (its name when known). Monitoring programs that poll the card often do this. Lower the polling rate of monitoring programs or close them while playing.",
+        ),
+        Cause::VramManager => tr(
+            "W trakcie klatki menedżer pamięci karty Windows wstrzymał urządzenie albo porządkował pamięć karty - dzieje się tak, gdy brakuje VRAM. Obniż jakość tekstur albo zamknij programy używające karty.",
+            "During the frame the Windows video memory manager suspended a device or reorganised video memory - this happens when VRAM runs short. Lower texture quality or close programs that use the card.",
+        ),
+        Cause::Residency(_) => tr(
+            "Wątek gry czekał co najmniej 2 ms, aż Windows przeniesie jej dane do pamięci karty (MakeResident). „Ponad budżet” - gra używała więcej VRAM, niż Windows jej przydzielił. Pomaga niższa jakość tekstur.",
+            "The game thread waited at least 2 ms for Windows to move its data into video memory (MakeResident). \"Over budget\" - the game used more VRAM than Windows granted it. Lower texture quality helps.",
+        ),
+        Cause::VramFull => tr(
+            "Gra używała co najmniej 95 % pamięci karty, którą przydzielił jej Windows - każde doczytanie wymaga wyrzucenia czegoś innego. Obniż jakość tekstur, rozdzielczość albo włącz DLSS.",
+            "The game used at least 95 % of the video memory Windows granted it - every new load requires evicting something else. Lower texture quality or resolution, or enable DLSS.",
+        ),
+        Cause::GpuAlloc => tr(
+            "W trakcie klatki gra przydzieliła co najmniej 64 MB albo 32 bloki pamięci karty - przydział i zerowanie pamięci wstrzymują wątek. Typowe przy doczytywaniu nowej okolicy; zwykle mija po chwili gry.",
+            "During the frame the game allocated at least 64 MB or 32 blocks of video memory - allocating and zeroing memory stalls the thread. Typical when a new area streams in; it usually passes after a while.",
+        ),
+        Cause::CodeIntegrity(_) => tr(
+            "Wątek gry czekał co najmniej 2 ms, aż Windows sprawdzi podpis wczytywanej biblioteki. Dłużej trwa przy bibliotekach bez podpisu i przy włączonej integralności pamięci (HVCI). Zwykle zdarza się raz na uruchomienie gry.",
+            "The game thread waited at least 2 ms for Windows to check the signature of a library being loaded. It takes longer for unsigned libraries and with memory integrity (HVCI) on. It usually happens once per game launch.",
+        ),
+        Cause::RegistryWait => tr(
+            "Wątek gry czekał co najmniej 2 ms, aż Windows zapisze rejestr na dysk. Zwykle gra lub jej launcher często zmienia ustawienia w rejestrze.",
+            "The game thread waited at least 2 ms for Windows to write the registry to disk. Usually the game or its launcher changes registry settings often.",
+        ),
+        Cause::Pnp(_) => tr(
+            "W trakcie klatki Windows ponownie wykrywał urządzenia, uruchamiał, usuwał albo resetował urządzenie (nazwa). Robią to programy, które „szukają zmian sprzętu” (RGB, sterowniki peryferiów), i luźne połączenia. Sprawdź podłączenie urządzenia i programy producentów.",
+            "During the frame Windows re-detected devices, or started, removed or reset a device (the name). Programs that \"scan for hardware changes\" (RGB, peripheral drivers) do this, and so do loose connections. Check the device's connection and vendor programs.",
+        ),
+        Cause::GpuPreempt => tr(
+            "Harmonogram karty Windows zgłosił, że praca gry czekała, bo karta nie przełączyła się na czas z innego zadania (wywłaszczanie). Zwykle inny program używa karty w tym samym czasie. Zamknij programy z akceleracją grafiki.",
+            "The Windows GPU scheduler reported that the game's work waited because the card did not switch away from another task in time (preemption). Usually another program uses the card at the same time. Close programs with graphics acceleration.",
+        ),
+        Cause::DwmChange => tr(
+            "Do 0,5 s przed zacięciem pulpit Windows zmienił okres odświeżania (dynamiczne odświeżanie, przełączanie VRR) albo odbudował swoje urządzenie grafiki. Na laptopie wyłącz dynamiczne odświeżanie (DRR) w Ustawieniach ekranu.",
+            "Up to 0.5 s before the hitch the Windows desktop changed its refresh period (dynamic refresh rate, VRR switching) or rebuilt its graphics device. On a laptop, turn off dynamic refresh rate (DRR) in Display settings.",
+        ),
+        Cause::Mpo => tr(
+            "Tuż przed zacięciem Windows zmienił albo wyłączył warstwy obrazu (MPO) - np. przez nakładkę, odtwarzacz wideo albo zmianę okna. Zmiana warstw potrafi zgubić klatkę.",
+            "Right before the hitch Windows changed or disabled the display planes (MPO) - e.g. because of an overlay, a video player or a window change. A plane change can drop a frame.",
+        ),
+        Cause::CoreParking => tr(
+            "Wątek gry czekał na procesor, a do 0,1 s wcześniej Windows zaparkował rdzenie albo zawęził pracę do mniejszej liczby rdzeni wydajnych. Pomaga plan zasilania bez parkowania rdzeni na czas gry (strona Power plan).",
+            "The game thread waited for the processor, and up to 0.1 s earlier Windows parked cores or narrowed the work down to fewer performance cores. A power plan without core parking while playing (Power plan page) helps.",
+        ),
+        Cause::Submit => tr(
+            "Wywołania ExecuteCommandLists (Direct3D 12) w wątkach gry zajęły co najmniej 4 ms i 20 % klatki: sterownik karty przygotowywał polecenia albo czekał na miejsce w kolejce. Pomaga niższe obciążenie karty, limit FPS albo nowszy sterownik.",
+            "ExecuteCommandLists calls (Direct3D 12) on the game's threads took at least 4 ms and 20 % of the frame: the graphics driver prepared commands or waited for room in the queue. Less GPU load, an FPS cap or a newer driver help.",
+        ),
+        Cause::DriverWork => tr(
+            "Sterownik karty pracował w tle dla gry (Direct3D 12 - np. ponowna optymalizacja shaderów) przez co najmniej 30 % klatki i zabierał procesor wątkom gry.",
+            "The graphics driver worked in the background for the game (Direct3D 12 - e.g. re-optimising shaders) for at least 30 % of the frame and took processor time from the game's threads.",
+        ),
+        Cause::FramePacing => tr(
+            "Sterownik NVIDIA wstrzymywał flipy przez co najmniej pół zacięcia - tak równa tempo klatek przy generowaniu klatek (DLSS Frame Generation, Smooth Motion). Przy niskim FPS gry albo limicie FPS wyższym niż monitor potrafi to szarpać.",
+            "The NVIDIA driver held flips back for at least half the hitch - this is how it paces frames with frame generation (DLSS Frame Generation, Smooth Motion). With a low game frame rate or an FPS cap above the monitor's refresh it can stutter.",
+        ),
+        Cause::BufferWait => tr(
+            "Wywołanie Present gry przekroczyło czas oczekiwania na zwolnienie bufora obrazu (DXGI FlipCPUSyncTimeout) - kolejka obrazu była pełna. Pomaga limit FPS, Low Latency albo Reflex.",
+            "The game's Present call timed out waiting for a picture buffer to be released (DXGI FlipCPUSyncTimeout) - the picture queue was full. An FPS cap, Low Latency or Reflex help.",
+        ),
+        Cause::EngineLog(_) => tr(
+            "Silnik gry sam zapisał w swoim logu (Unity Player.log, Unreal Saved\\Logs) przyczynę zacięcia, do 250 ms od klatki: zwalnianie nieużywanych zasobów (Unity), czekanie na wczytanie (Unreal FlushAsyncLoading) albo tworzenie potoku grafiki (PSO). Program tylko czyta log.",
+            "The game engine itself logged the cause of the hitch (Unity Player.log, Unreal Saved\\Logs) within 250 ms of the frame: unloading unused assets (Unity), waiting for loading (Unreal FlushAsyncLoading) or creating a graphics pipeline (PSO). The program only reads the log.",
+        ),
+        Cause::Wmi(_) => tr(
+            "W trakcie klatki ten program pytał Windows przez WMI (np. o czujniki, baterię, sprzęt). Odpowiedź często wymaga kodu BIOS-u albo sterowników i wstrzymuje rdzeń. Słaby ślad - wskazywany, gdy nic innego nie tłumaczy zacięcia. Zmniejsz częstotliwość odczytów w tym programie.",
+            "During the frame this program queried Windows through WMI (e.g. sensors, battery, hardware). Answering often runs BIOS or driver code and stalls a core. A weak trace - shown when nothing else explains the hitch. Lower the polling rate in that program.",
+        ),
+        Cause::ShaderCacheFull => tr(
+            "Gra kompilowała shadery, a pamięć podręczna shaderów Windows (D3DSCache) zgłosiła, że jest pełna - nowe shadery nie są zapisywane i kompilują się przy każdym uruchomieniu. Wyczyść pamięć podręczną DirectX w Oczyszczaniu dysku albo zwiększ jej rozmiar w panelu sterownika (Shader Cache Size).",
+            "The game compiled shaders and the Windows shader cache (D3DSCache) reported it is full - new shaders are not saved and compile on every launch. Clear the DirectX shader cache in Disk Cleanup or raise its size in the driver panel (Shader Cache Size).",
         ),
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",
@@ -1024,6 +1143,12 @@ impl Meter {
             if let Some(l) = live.limits.as_ref() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(crate::trf!("Co ogranicza FPS: {}", "What limits FPS: {}", l.text())).size(12.5)).on_hover_text(crate::frame_flow::Limits::hint());
+            }
+            if !live.bypass.is_empty() {
+                ui.label(RichText::new(crate::trf!("Filtr dysku blokuje grze szybki odczyt (BypassIO): {}", "A disk filter blocks fast reads for the game (BypassIO): {}", live.bypass.join(", "))).size(12.5).color(theme::warn())).on_hover_text(tr(
+                    "Windows zgłosił, że ten sterownik filtra (zwykle antywirus, szyfrowanie albo Intel RST) nie pozwolił grze czytać z pominięciem filtrów (BypassIO). Gry z DirectStorage czytają wtedy wolniej i bardziej obciążają procesor. Sprawdź stan poleceniem fsutil bypassIo state C:\\ i rozważ wykluczenie folderu gry w antywirusie.",
+                    "Windows reported that this filter driver (usually an antivirus, encryption or Intel RST) did not let the game read past the filters (BypassIO). DirectStorage games then read more slowly and use more CPU. Check with fsutil bypassIo state C:\\ and consider excluding the game folder in the antivirus.",
+                ));
             }
             if live.hybrid.is_some() {
                 ui.label(RichText::new(tr("Obraz gry jest kopiowany z karty graficznej do karty zintegrowanej", "The game's picture is copied from the graphics card to the integrated GPU")).size(12.5).color(theme::warn())).on_hover_text(tr(
