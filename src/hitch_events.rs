@@ -161,6 +161,30 @@ impl GpuWork {
         sum.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
     }
 
+    /// Praca samej gry `pid` na jej silniku karty w oknie `start..=end` (ms).
+    pub fn own(&self, pid: u32, start: i64, end: i64) -> f32 {
+        if self.ms_per_tick <= 0.0 {
+            return 0.0;
+        }
+        let Some(node) = self.total.iter().filter(|((p, _), _)| *p == pid).max_by(|a, b| a.1.total_cmp(b.1)).map(|((_, n), _)| *n) else {
+            return 0.0;
+        };
+        let size = ((SLOT_MS / self.ms_per_tick) as i64).max(1);
+        let slack = size * 400;
+        let from = self.slots.partition_point(|s| s.at < start - slack);
+        let mut sum = 0.0f32;
+        for s in self.slots[from..].iter().take_while(|s| s.at <= end + slack) {
+            if s.node != node || s.pid != pid {
+                continue;
+            }
+            let overlap = (s.at + size).min(end) - s.at.max(start);
+            if overlap > 0 {
+                sum += s.ms * (overlap as f32 / size as f32).min(1.0);
+            }
+        }
+        sum
+    }
+
     /// Zajęcie silnika gry `pid` (0-1) w kolejnych odcinkach po `window`
     /// taktów od `from`: wszystkie programy razem, bo karta jest pełna także
     /// wtedy, gdy dzieli ją ktoś jeszcze.

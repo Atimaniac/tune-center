@@ -1266,6 +1266,36 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
   czujniki przez wolne magistrale (SMBus, kontroler płyty) i wstrzymują
   rdzeń gry. To najsłabszy ślad, więc wskazywany jest dopiero wtedy, gdy nic
   innego nie tłumaczy zacięcia,
+- **gra wczytała (plik DLL)** - w trakcie klatki gra wczytała bibliotekę
+  (blokada wczytywania, odczyt z dysku, sprawdzenie przez antywirus),
+- **(program) skanował urządzenia** - program otworzył w trakcie klatki co
+  najmniej 5 urządzeń HID (pady, myszy), np. Steam Input,
+- **obraz gry przeszedł przez pulpit / wrócił na ekran bezpośrednio** - klatki
+  gry zmieniły drogę na ekran (flip niezależny albo kompozycja pulpitu), zwykle
+  przez powiadomienie, regulację głośności, Game Bar albo nakładkę,
+- **uruchomił się (program, zadanie)** - program uruchomiony do 2 s przed
+  zacięciem zajmował co najmniej ćwierć rdzenia; gdy uruchomił go Harmonogram
+  zadań, w nawiasie jest nazwa zadania (np. skan Defendera, konserwacja),
+- **karta zwolniła** - sterownik NVIDIA zgłosił hamulec zasilania (zasilacz
+  albo złącze karty), limit temperatury albo spowolnienie sprzętowe (odczyt
+  co pół sekundy; sam limit mocy karty to zwykła praca i nie jest liczony),
+- **gruby zegar Windows (15,6 ms)** - główny wątek gry spał (zwykle
+  ogranicznik FPS gry) i obudził się po czasie bliskim 15,6 ms lub jego
+  wielokrotności,
+- **gra czekała na kartę** - główny wątek gry czekał co najmniej pół klatki
+  na przerwanie, a karta liczyła w tym czasie klatkę gry,
+- **V-Sync: czekanie na odświeżenie** - gra szła równo z odświeżaniem ekranu,
+  a długa klatka to prawie dokładnie wielokrotność okresu odświeżania,
+- **długa praca karty nad klatką** - karta liczyła klatkę gry przez co
+  najmniej 70 % zacięcia,
+- **pulpit Windows (DWM) spóźnił się** - klatki gry szły przez kompozycję, a
+  kompozytor pulpitu zgłosił spóźnienie,
+- **mysz o bardzo wysokiej częstotliwości** - wątek gry liczył przez większość
+  klatki, a Windows odczytywał mysz co najmniej 4000 razy na sekundę,
+- **wątek gry na rdzeniach E** - główny wątek gry pracował co najmniej pół
+  klatki, w większości na rdzeniach energooszczędnych,
+- **sama gra: logika / wysyłanie renderowania, Present (Reflex)** - w grach z
+  NVIDIA Reflex etap klatki, który zajął co najmniej pół zacięcia,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
 
 Zajęcie procesora przez programy, pamięć i powód ograniczenia procesora

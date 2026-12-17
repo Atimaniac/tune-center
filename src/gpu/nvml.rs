@@ -280,6 +280,16 @@ impl Nvml {
         pick(&names, index, name).map(|i| self.devices[i].0)
     }
 
+    /// Przyczyny obniżenia zegara karty `index` (bity nvml.h) - jeden odczyt,
+    /// do pomiaru FPS co pół sekundy.
+    pub fn clock_reasons(&self, index: usize) -> Option<u64> {
+        let dev = self.devices.get(index)?.0;
+        let f = self.reasons?;
+        let mut v = 0u64;
+        // SAFETY: uchwyt z NVML, wskaźnik na lokalną zmienną u64.
+        (unsafe { f(dev, &mut v) } == 0).then_some(v)
+    }
+
     /// `detail`: także przepływ PCIe TX/RX (NVML mierzy go przez ok. 20 ms na
     /// wywołanie) - tylko gdy widok Informacje jest otwarty.
     pub fn read(&self, index: usize, name: &str, detail: bool) -> Reading {

@@ -141,6 +141,8 @@ pub struct Sched {
     presenters: HashMap<u32, HashMap<u32, u32>>,
     /// Czas pracy tych wątków na każdym procesorze logicznym (tiki).
     placed: HashMap<u32, [i64; 64]>,
+    /// Odcinki pracy tych wątków: od, do, wątek, procesor logiczny.
+    core_runs: Vec<(i64, i64, u32, u16)>,
 }
 
 /// Co robił wątek gry oddający klatki w czasie zacięcia.
@@ -190,9 +192,11 @@ impl Sched {
         }
     }
 
-    /// Wątki oddające klatki działały na procesorach: (wątek, procesor, tiki).
-    pub fn placed(&mut self, runs: &[(u32, u16, i64)]) {
-        for (tid, cpu, ticks) in runs {
+    /// Wątki oddające klatki działały na procesorach: (wątek, procesor, tiki,
+    /// koniec odcinka).
+    pub fn placed(&mut self, runs: &[(u32, u16, i64, i64)]) {
+        for (tid, cpu, ticks, end) in runs {
+            push_recent(&mut self.core_runs, (end - ticks, *end, *tid, *cpu), CAP * 2);
             if let Some(v) = self.placed.entry(*tid).or_insert([0; 64]).get_mut(*cpu as usize) {
                 *v += ticks;
             }
@@ -210,6 +214,48 @@ impl Sched {
         }
         let on: i64 = cores.iter().filter_map(|c| time.get(*c as usize)).sum();
         Some(on as f32 / total as f32)
+    }
+
+    /// Główny wątek gry `pid` (ten, który oddał najwięcej klatek).
+    pub fn main_thread(&self, pid: u32) -> Option<u32> {
+        self.presenters.get(&pid)?.iter().max_by_key(|(tid, n)| (**n, **tid)).map(|(tid, _)| *tid)
+    }
+
+    /// Praca głównego wątku gry w oknie: łączny czas (tiki) i część tego
+    /// czasu na rdzeniach energooszczędnych (E); `classes` - klasy wydajności
+    /// procesorów logicznych.
+    pub fn efficiency_share(&self, pid: u32, start: i64, end: i64, classes: &[u8]) -> Option<(i64, f32)> {
+        let tid = self.main_thread(pid)?;
+        let (mut all, mut slow) = (0i64, 0i64);
+        let from = self.core_runs.partition_point(|r| r.1 < start);
+        for r in self.core_runs[from..].iter().filter(|r| r.2 == tid && r.0 <= end) {
+            let t = r.1.min(end) - r.0.max(start);
+            if t > 0 {
+                all += t;
+                if crate::irq::core_kind(classes, r.3) == Some('E') {
+                    slow += t;
+                }
+            }
+        }
+        (all > 0).then(|| (all, slow as f32 / all as f32))
+    }
+
+    /// Czekania głównego wątku gry w oknie: (czas w oknie w tikach, czy
+    /// obudziło go przerwanie, powód, długość czekania w ms), najdłuższe pierwsze.
+    pub fn main_blocks(&self, pid: u32, start: i64, end: i64, ticks_per_ms: f64) -> Vec<(i64, bool, u8, f32)> {
+        let Some(tid) = self.main_thread(pid) else { return Vec::new() };
+        let mut out: Vec<(i64, bool, u8, f32)> = self
+            .blocks
+            .iter()
+            .filter(|b| b.tid == tid)
+            .filter_map(|b| {
+                let from = b.at - (b.ms as f64 * ticks_per_ms) as i64;
+                let t = b.at.min(end) - from.max(start);
+                (t > 0).then_some((t, b.waker == 0, b.reason, b.ms))
+            })
+            .collect();
+        out.sort_by_key(|b| std::cmp::Reverse(b.0));
+        out
     }
 
     /// Wątek oddający klatki pracował od `from` do `to`.
@@ -630,7 +676,14 @@ mod tests {
         }
         s.presented(7, 71);
         // 1 tik = 1 ms: 3 s na rdzeniach gry (0, 1), 1 s na innym; drugi wątek się nie liczy.
-        s.placed(&[(70, 0, 2000), (70, 1, 1000), (70, 20, 1000), (71, 20, 9000), (70, 99, 5)]);
+        s.placed(&[(70, 0, 2000, 2000), (70, 1, 1000, 3000), (70, 20, 1000, 4000), (71, 20, 9000, 9000), (70, 99, 5, 4005)]);
+        // Rdzenie 0-1 to P, 20 to E: w oknie 2500-4000 wątek pracował 1500 tików, w tym 1000 na E.
+        let mut classes = vec![1u8; 21];
+        classes[20] = 0;
+        let (all, share) = s.efficiency_share(7, 2500, 4000, &classes).unwrap();
+        assert_eq!(all, 1500);
+        assert!((share - 2.0 / 3.0).abs() < 1e-4);
+        assert_eq!(s.efficiency_share(7, 2500, 4000, &[1; 21]).map(|x| x.1), Some(0.0));
         assert_eq!(s.on_cores(7, &[0, 1], 1.0), Some(0.75));
         assert_eq!(s.on_cores(7, &[0, 1], 10.0), None);
         assert_eq!(s.on_cores(8, &[0, 1], 1.0), None);

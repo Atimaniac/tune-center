@@ -581,6 +581,10 @@ mod sys {
             let (s, l, c) = (stop.clone(), log.clone(), collector.clone());
             let thread = crate::spawn("fps-watch", move || {
                 let mut probe = Probe::open();
+                // Karta NVIDIA: przyczyny obniżenia zegara (hamulec zasilania,
+                // temperatura). Odczyt co pół sekundy - częstsze potrafi
+                // spowalniać grę na niektórych kartach.
+                let nvml = crate::gpu::nvml::Nvml::load();
                 let mut tracker = CpuTracker::default();
                 let mut thread_prev: HashMap<u32, u64> = HashMap::new();
                 let mut memory_prev: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -600,6 +604,7 @@ mod sys {
                     let now = qpc();
                     let secs = (now - last) as f64 / ticks_per_ms / 1000.0;
                     let limit = probe.read();
+                    let gpu_slow = nvml.as_ref().and_then(|n| n.clock_reasons(0)).and_then(crate::hitch_more::gpu_slow);
                     let mut memory = MemoryStatus { length: size_of::<MemoryStatus>() as u32, ..Default::default() };
                     let memory_ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
                     let procs = processes(&mut buf);
@@ -614,6 +619,7 @@ mod sys {
                         if let Some(limit) = limit {
                             ctx.limited(last, now, limit);
                         }
+                        ctx.more.gpu_sample(last, now, gpu_slow);
                         if memory_ok {
                             ctx.memory_sample(
                                 last,

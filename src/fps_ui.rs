@@ -227,6 +227,28 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         Cause::VramMove => tr("porządkowanie pamięci karty", "video memory being rearranged").to_owned(),
         Cause::Log(label) => crate::trf!("dziennik Windows: {label}", "Windows log: {label}"),
         Cause::Background(name) => crate::trf!("program w tle {name}", "background program {name}"),
+        Cause::GpuSlow(key) => match key.as_str() {
+            "power-brake" => tr("karta zwolniła: hamulec zasilania", "graphics card slowed: power brake").to_owned(),
+            "thermal" => tr("karta zwolniła: temperatura", "graphics card slowed: temperature").to_owned(),
+            _ => tr("karta zwolniła: spowolnienie sprzętowe", "graphics card slowed: hardware slowdown").to_owned(),
+        },
+        Cause::ECore => tr("wątek gry na rdzeniach E", "game thread on E-cores").to_owned(),
+        Cause::Flip(true) => tr("obraz gry wrócił na ekran bezpośrednio", "game picture went back to direct display").to_owned(),
+        Cause::Flip(false) => tr("obraz gry przeszedł przez pulpit", "game picture moved to desktop composition").to_owned(),
+        Cause::Started(name) => crate::trf!("uruchomił się {name}", "{name} started"),
+        Cause::DllLoad(name) => crate::trf!("gra wczytała {name}", "the game loaded {name}"),
+        Cause::DwmLate => tr("pulpit Windows (DWM) spóźnił się", "Windows desktop (DWM) was late").to_owned(),
+        Cause::GpuFrame => tr("długa praca karty nad klatką", "long GPU work on the frame").to_owned(),
+        Cause::GpuSync => tr("gra czekała na kartę", "the game waited for the GPU").to_owned(),
+        Cause::Stage(key) => match key.as_str() {
+            "simulation" => tr("sama gra: logika (Reflex)", "the game itself: game logic (Reflex)").to_owned(),
+            "render" => tr("sama gra: wysyłanie renderowania (Reflex)", "the game itself: render submission (Reflex)").to_owned(),
+            _ => tr("Present: sterownik i system (Reflex)", "Present: driver and system (Reflex)").to_owned(),
+        },
+        Cause::VSync => tr("V-Sync: czekanie na odświeżenie", "V-Sync: waiting for the next refresh").to_owned(),
+        Cause::MouseFlood => tr("mysz o bardzo wysokiej częstotliwości", "very high polling rate mouse").to_owned(),
+        Cause::CoarseTimer => tr("gruby zegar Windows (15,6 ms)", "coarse Windows timer (15.6 ms)").to_owned(),
+        Cause::DeviceScan(name) => crate::trf!("{name} skanował urządzenia", "{name} scanned devices"),
         Cause::Starved(name) if name.is_empty() => tr("budzenie rdzenia procesora", "processor core waking up").to_owned(),
         Cause::Starved(name) => crate::trf!("procesor zajęty przez {name}", "processor taken by {name}"),
     }
@@ -358,6 +380,58 @@ fn cause_hint(cause: &Cause) -> &'static str {
                 "At the time of this frame a background program known to cause hitches was working. Close it while playing.",
             ),
         },
+        Cause::GpuSlow(_) => tr(
+            "W czasie tej klatki karta graficzna sama obniżyła zegary (odczyt sterownika NVIDIA co pół sekundy): hamulec zasilania - zasilacz albo złącze 12V-2x6 zgłosiło przeciążenie; temperatura - karta albo jej pamięć osiągnęła limit; spowolnienie sprzętowe - zasilanie albo temperatura poza normą. Sprawdź zasilacz i wtyczkę karty, przepływ powietrza w obudowie i krzywą wentylatorów karty.",
+            "During this frame the graphics card lowered its own clocks (NVIDIA driver reading every half second): power brake - the PSU or the 12V-2x6 connector reported an overload; temperature - the card or its memory hit its limit; hardware slowdown - power or temperature out of range. Check the PSU and the card's power plug, case airflow and the card's fan curve.",
+        ),
+        Cause::ECore => tr(
+            "Główny wątek gry pracował w tej klatce co najmniej pół czasu, z czego większość na rdzeniach energooszczędnych (E), wolniejszych od rdzeni P. Pomaga przypisanie gry do rdzeni P (opcja trybu gry w Tune Center), plan zasilania bez oszczędzania energii i nieminimalizowanie gry.",
+            "In this frame the game's main thread worked at least half the time, mostly on efficiency cores (E), which are slower than P-cores. Assigning the game to P-cores (a game mode option in Tune Center), a power plan without power saving and not minimising the game help.",
+        ),
+        Cause::Flip(_) => tr(
+            "Klatki gry zmieniły drogę na ekran: z bezpośredniej (flip niezależny, najmniejsze opóźnienie) na składanie przez pulpit Windows albo z powrotem. Zwykle powoduje to coś nad grą: powiadomienie, regulacja głośności, Game Bar, nakładka albo okno innego programu. Wyłącz powiadomienia na czas gry (Nie przeszkadzać) i nakładki, których nie używasz.",
+            "The game's frames changed their path to the screen: from direct (independent flip, lowest latency) to composition by the Windows desktop, or back. Usually something on top of the game causes it: a notification, the volume pop-up, Game Bar, an overlay or another program's window. Turn off notifications while playing (Do not disturb) and overlays you do not use.",
+        ),
+        Cause::Started(_) => tr(
+            "Ten program uruchomił się do 2 s przed zacięciem i od razu zajmował co najmniej ćwierć rdzenia procesora. W nawiasie nazwa zadania Windows, jeśli uruchomił go Harmonogram zadań (np. skan Defendera, telemetria, aktualizacje). Zadania konserwacji można przesunąć na czas, gdy nie grasz.",
+            "This program started up to 2 s before the hitch and immediately used at least a quarter of a processor core. In brackets is the Windows task, if Task Scheduler started it (e.g. a Defender scan, telemetry, updates). Maintenance tasks can be moved to times you are not playing.",
+        ),
+        Cause::DllLoad(_) => tr(
+            "W trakcie długiej klatki gra wczytała tę bibliotekę DLL. Wczytywanie blokuje wątki gry, czyta plik z dysku i często uruchamia sprawdzanie przez antywirus. Jeśli to biblioteka nakładki lub programu z zewnątrz, wyłącz go; jeśli gry - zwykle zdarza się tylko raz.",
+            "During the long frame the game loaded this DLL. Loading blocks the game's threads, reads the file from disk and often triggers an antivirus check. If it belongs to an overlay or an outside program, turn that off; if it is the game's own - it usually happens only once.",
+        ),
+        Cause::DwmLate => tr(
+            "Klatki gry szły przez kompozycję pulpitu, a kompozytor Windows (DWM) zgłosił, że spóźnił się z obrazem. W trybie okna bez ramki pomaga pełny ekran albo flip niezależny (bez nakładek nad grą), zamknięcie programów przechwytujących ekran i ponowne uruchomienie komputera po wielu dniach pracy.",
+            "The game's frames went through desktop composition and the Windows compositor (DWM) reported it was late with the picture. In borderless window mode, full screen or independent flip (no overlays on top of the game) helps, as does closing screen capture programs and restarting a computer that has been running for days.",
+        ),
+        Cause::GpuFrame => tr(
+            "Karta graficzna liczyła klatkę gry przez co najmniej 70 % zacięcia: ta klatka była dla karty wyjątkowo ciężka (efekt, wybuch, doczytanie tekstur). Pomaga niższa jakość najcięższych efektów albo DLSS / niższa rozdzielczość.",
+            "The graphics card worked on the game's frame for at least 70 % of the hitch: this frame was unusually heavy for the card (an effect, an explosion, streamed textures). Lower settings for the heaviest effects or DLSS / a lower resolution help.",
+        ),
+        Cause::GpuSync => tr(
+            "Główny wątek gry czekał co najmniej pół klatki, aż obudzi go przerwanie, a karta w tym czasie liczyła klatkę gry: procesor czekał na koniec pracy karty (odczyt wyników z karty, synchronizacja). Zwykle to sposób działania gry; pomaga mniejsze obciążenie karty i limit FPS.",
+            "The game's main thread waited at least half the frame to be woken by an interrupt while the card was working on the game's frame: the processor waited for the GPU to finish (reading results back, synchronisation). Usually this is how the game works; less GPU load and an FPS cap help.",
+        ),
+        Cause::Stage(_) => tr(
+            "Gra wysyła znaczniki NVIDIA Reflex, więc wiadomo, który etap klatki trwał co najmniej pół zacięcia: logika gry (symulacja świata), wysyłanie renderowania (przygotowanie poleceń dla karty) albo Present (sterownik karty i system). Logika i renderowanie to praca samej gry.",
+            "The game sends NVIDIA Reflex markers, so it is known which stage of the frame took at least half the hitch: game logic (world simulation), render submission (preparing commands for the card) or Present (the graphics driver and the system). Logic and rendering are the game's own work.",
+        ),
+        Cause::VSync => tr(
+            "Gra szła równo z odświeżaniem ekranu, a ta klatka trwała prawie dokładnie dwa (lub więcej) odświeżenia: przy V-Sync klatka spóźniona o chwilę czeka na kolejne odświeżenie. Pomaga G-SYNC / FreeSync z limitem FPS kilka klatek poniżej odświeżania albo niższe ustawienia.",
+            "The game ran in step with the display refresh and this frame took almost exactly two (or more) refreshes: with V-Sync a frame that is slightly late waits for the next refresh. G-SYNC / FreeSync with an FPS cap a few frames below the refresh rate, or lower settings, help.",
+        ),
+        Cause::MouseFlood => tr(
+            "Główny wątek gry pracował przez większość klatki, a Windows odczytywał mysz co najmniej 4000 razy na sekundę. Część gier nie radzi sobie z myszami 4000-8000 Hz. Ustaw w programie myszy 1000 Hz (albo 2000 Hz) i sprawdź, czy zacięcia znikną.",
+            "The game's main thread worked through most of the frame while Windows read the mouse at least 4000 times a second. Some games cannot cope with 4000-8000 Hz mice. Set 1000 Hz (or 2000 Hz) in the mouse software and check whether the hitches go away.",
+        ),
+        Cause::CoarseTimer => tr(
+            "Główny wątek gry spał (zwykle ogranicznik FPS gry) i obudził się po czasie bliskim 15,6 ms lub jego wielokrotności - Windows obudził go zegarem o grubej rozdzielczości. Pomaga limit FPS w sterowniku zamiast w grze albo tryb okna, w którym gra nie jest zakryta.",
+            "The game's main thread was sleeping (usually the game's FPS limiter) and woke after close to 15.6 ms or a multiple of it - Windows woke it with the coarse timer. An FPS cap in the driver instead of the game, or keeping the game window uncovered, helps.",
+        ),
+        Cause::DeviceScan(_) => tr(
+            "W trakcie długiej klatki ten program otworzył co najmniej 5 urządzeń HID (pady, myszy, klawiatury) - przeglądał podłączone kontrolery. Znane z Steam Input i niektórych gier. Wyłącz Steam Input dla tej gry albo odłącz nieużywane kontrolery.",
+            "During the long frame this program opened at least 5 HID devices (gamepads, mice, keyboards) - it was scanning connected controllers. Known from Steam Input and some games. Turn off Steam Input for this game or unplug controllers you do not use.",
+        ),
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",
             "During the long frame this driver's DPC/ISR routines held a processor for at least 2 ms and 20 % of the frame time. A measurement on the Stutter page shows the details.",

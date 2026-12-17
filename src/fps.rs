@@ -194,6 +194,15 @@ impl Pace {
 }
 
 impl Proc {
+    /// Typowy czas klatki źródła, z którego liczone są zacięcia (ms).
+    fn typical_ms(&self) -> f32 {
+        if self.api.len() * 4 >= self.kernel.len() && !self.api.is_empty() {
+            self.api_pace.ms
+        } else {
+            self.kernel_pace.ms
+        }
+    }
+
     fn hitches(&self) -> &[(i64, f32)] {
         if self.api.len() * 4 >= self.kernel.len() && !self.api.is_empty() {
             &self.api_hitches
@@ -313,6 +322,11 @@ pub struct Context {
     audio: Vec<i64>,
     /// Czas pracy dysku nad operacjami od 1 ms: koniec, ms, numer zlecenia.
     device_io: Vec<(i64, f32, u64)>,
+    /// Pozostałe ślady: karta, droga klatki na ekran, procesy, biblioteki,
+    /// DWM, mysz, urządzenia HID, etapy klatek Reflex.
+    pub more: crate::hitch_more::More,
+    /// Okres odświeżania ekranu w ms (0 - nieznany).
+    pub period_ms: f32,
 }
 
 /// Przerwy w dźwięku w trakcie pomiaru: wszystkie i w chwili zacięcia.
@@ -820,6 +834,35 @@ pub enum Cause {
     /// Pracował program w tle znany z powodowania zacięć (RGB, monitorowanie
     /// sprzętu, nagrywanie, launcher, ukryta aplikacja WWW) - nazwa produktu.
     Background(String),
+    /// Karta graficzna zwolniła: hamulec zasilania, spowolnienie sprzętowe
+    /// albo temperatura (klucz z `hitch_more::GpuSlow::key`).
+    GpuSlow(String),
+    /// Główny wątek gry pracował głównie na rdzeniach energooszczędnych (E).
+    ECore,
+    /// Klatki gry zmieniły drogę na ekran: `true` - wróciły na flip
+    /// niezależny, `false` - zeszły z niego do kompozycji pulpitu.
+    Flip(bool),
+    /// Tuż przed zacięciem uruchomił się program albo zadanie Windows (nazwa).
+    Started(String),
+    /// Gra wczytała bibliotekę DLL (nazwa pliku).
+    DllLoad(String),
+    /// Kompozytor pulpitu (DWM) spóźnił się z pokazaniem obrazu.
+    DwmLate,
+    /// Ta klatka długo liczyła się na karcie graficznej.
+    GpuFrame,
+    /// Gra czekała, aż karta skończy pracę.
+    GpuSync,
+    /// Gra z NVIDIA Reflex: etap klatki, który zajął większość zacięcia
+    /// (klucz z `hitch_more::Stage::key`).
+    Stage(String),
+    /// V-Sync: klatka spóźniona o chwilę czekała na kolejne odświeżenie.
+    VSync,
+    /// Bardzo dużo odczytów myszy (4000+/s) przy pracującym wątku gry.
+    MouseFlood,
+    /// Gra spała z grubym zegarem Windows (15,6 ms).
+    CoarseTimer,
+    /// Program skanował urządzenia HID (pady, myszy) - nazwa programu.
+    DeviceScan(String),
 }
 
 /// Program w tle znany z powodowania zacięć, działający w trakcie pomiaru.
@@ -838,7 +881,7 @@ pub struct CauseCount {
 
 /// Co działo się w oknie zacięcia `(koniec, czas ms)` procesu `pid`.
 /// `ticks_per_ms` przelicza czas; `driver` zamienia adres procedury na nazwę.
-pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, driver: &dyn Fn(u64) -> String) -> Cause {
+pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, ticks_per_ms: f64, driver: &dyn Fn(u64) -> String) -> Cause {
     let (end, ms) = hitch;
     // Okno: cała długa klatka i 2 ms przed nią.
     let start = end - ((ms as f64 + 2.0) * ticks_per_ms) as i64;
@@ -898,6 +941,15 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
             Moment::Device(name) => return Cause::Device(name.clone()),
             _ => {}
         }
+    }
+    // Gra wczytała bibliotekę DLL w trakcie klatki (blokada wczytywania,
+    // odczyt z dysku, sprawdzenie przez antywirus).
+    if let Some(dll) = ctx.more.dll_in(pid, start, end) {
+        return Cause::DllLoad(dll);
+    }
+    // Skanowanie urządzeń HID: co najmniej 5 otwarć w oknie (np. Steam Input).
+    if let Some(p) = ctx.more.hid_scan(start, end, 5) {
+        return Cause::DeviceScan(ctx.sched.name(p));
     }
     // Dziennik Windows: ostrzeżenie albo błąd sprzętu, sterownika, dysku lub
     // programu zapisany w oknie (z zapasem 250 ms - wpis powstaje po fakcie).
@@ -979,6 +1031,11 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     }) {
         return Cause::Focus(ctx.sched.name(other));
     }
+    // Klatki gry zeszły z flipu niezależnego do kompozycji pulpitu albo na
+    // niego wróciły (powiadomienie, nakładka, regulacja głośności).
+    if let Some(back) = ctx.more.flip_changed(pid, start, end, near) {
+        return Cause::Flip(back);
+    }
     // Sieć: przerwa w odpowiedziach routera albo ponowne wysyłki gry.
     if ctx.net.explains(pid, start, end, ticks_per_ms) {
         return Cause::Network;
@@ -996,11 +1053,21 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
     if hogs().any(|(_, h)| is_antivirus(&h.name) && h.cores >= 0.5) {
         return Cause::Antivirus;
     }
+    // Program, który uruchomił się do 2 s przed zacięciem i zajmował co
+    // najmniej ćwierć rdzenia (z nazwą zadania Windows, jeśli to zadanie).
+    let fresh = (2000.0 * ticks_per_ms) as i64;
+    if let Some(name) = hogs().filter(|(_, h)| h.cores >= 0.25).find_map(|(_, h)| ctx.more.started_name(h.pid, start - fresh, end)) {
+        return Cause::Started(name);
+    }
     if let Some((_, h)) = hogs()
         .filter(|(s, h)| s.load >= 0.8 && h.cores >= s.cpus * 0.2 && !h.name.eq_ignore_ascii_case(MEMORY_COMPRESSION))
         .max_by(|a, b| a.1.cores.total_cmp(&b.1.cores).then(b.1.name.cmp(&a.1.name)))
     {
         return Cause::App(h.name.clone());
+    }
+    // Karta zwolniła: hamulec zasilania, temperatura, spowolnienie sprzętowe.
+    if let Some(slow) = ctx.more.gpu_slowed(start, end) {
+        return Cause::GpuSlow(slow.key().to_owned());
     }
     // Ograniczenie procesora trwa sekundami, więc tłumaczy zacięcie dopiero
     // wtedy, gdy nie ma bliższej przyczyny. Temperatura wygrywa z limitem mocy.
@@ -1026,6 +1093,31 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
             return Cause::Driver(driver(routine));
         }
     }
+    // Główny wątek gry: na co czekał najdłużej w oknie.
+    let span = end - start;
+    let own_gpu = ctx.gpu.own(pid, start, end);
+    let sleep = |reason: u8| matches!(reason, crate::stutter::SLEEP | 11);
+    if let Some((t, interrupt, reason, wait_ms)) = ctx.sched.main_blocks(pid, start, end, ticks_per_ms).first().copied() {
+        // Spał (ogranicznik FPS) i obudził się z grubym zegarem Windows.
+        if sleep(reason) && t * 2 >= span && wait_ms >= typical_ms * 1.5 && crate::hitch_more::coarse_sleep(wait_ms) {
+            return Cause::CoarseTimer;
+        }
+        // Czekał na przerwanie, a karta liczyła w tym czasie klatkę gry.
+        if interrupt && !sleep(reason) && t * 2 >= span && own_gpu >= ms * 0.5 {
+            return Cause::GpuSync;
+        }
+    }
+    if crate::hitch_more::vsync_rounded(ms, typical_ms, ctx.period_ms) {
+        return Cause::VSync;
+    }
+    // Karta liczyła klatkę gry przez co najmniej 70 % zacięcia.
+    if own_gpu >= ms * 0.7 {
+        return Cause::GpuFrame;
+    }
+    // Kompozytor pulpitu spóźnił się, a klatki gry szły przez kompozycję.
+    if ctx.more.dwm_in(start, end) && ctx.display.modes(pid).is_some_and(|m| m.composed > 0) {
+        return Cause::DwmLate;
+    }
     // Program w tle znany z powodowania zacięć, który w odcinku obejmującym
     // okno pracował (co najmniej 5 % rdzenia): odczyty czujników i sterowanie
     // RGB przez wolne magistrale wstrzymują rdzeń, choć mało go zajmują.
@@ -1041,11 +1133,24 @@ pub fn classify(hitch: (i64, f32), pid: u32, ctx: &Context, ticks_per_ms: f64, d
         return Cause::Background(h.name.clone());
     }
     // Nic z zewnątrz: co robił wątek gry oddający klatki.
+    let stage = || ctx.more.stage_in(pid, start, end).map(|s| Cause::Stage(s.key().to_owned()));
     match ctx.sched.own(pid, start, end, ticks_per_ms) {
-        Some(crate::stutter::Own::Worked) => Cause::GameWork,
+        Some(crate::stutter::Own::Worked) => {
+            // Mysz 4-8 kHz zasypuje grę odczytami.
+            if ctx.more.mouse_rate(start, end, ticks_per_ms) >= 4000.0 {
+                return Cause::MouseFlood;
+            }
+            // Wątek pracował co najmniej pół okna, głównie na rdzeniach E.
+            if let Some((all, share)) = ctx.sched.efficiency_share(pid, start, end, crate::irq::classes()) {
+                if all * 2 >= span && share >= 0.5 {
+                    return Cause::ECore;
+                }
+            }
+            stage().unwrap_or(Cause::GameWork)
+        }
         Some(crate::stutter::Own::Waited) => Cause::GameWait,
         Some(crate::stutter::Own::For(name)) => Cause::WaitedFor(name),
-        None => Cause::Unknown,
+        None => stage().unwrap_or(Cause::Unknown),
     }
 }
 
@@ -1157,7 +1262,7 @@ impl Collector {
         let settled = now - (SETTLE_MS * ticks_per_ms) as i64;
         let mut out: Vec<Cause> = known.iter().map(|k| k.1.clone()).collect();
         for h in &hitches[same..] {
-            let cause = classify(*h, pid, &self.context, ticks_per_ms, driver);
+            let cause = classify(*h, p.typical_ms(), pid, &self.context, ticks_per_ms, driver);
             if h.0 <= settled && known.len() == out.len() {
                 known.push((h.0, cause.clone()));
             }
@@ -1448,6 +1553,21 @@ mod sys {
     const DXGKRNL_SHOWN: [u16; 2] = [273, 382];
     /// Znaczniki opóźnienia gier z NVIDIA Reflex (biblioteka PCL, TraceLogging).
     const PCL: GUID = GUID::from_u128(0x0D216F06_82A6_4D49_BC4F_8F38AE56EFAB);
+    /// Microsoft-Windows-Kernel-Process: start procesu (1; ProcessID na
+    /// początku) i wczytanie biblioteki (5; ProcessID od 16 bajtu), w obu
+    /// ścieżka pliku jako napis.
+    const KERNEL_PROCESS: GUID = GUID::from_u128(0x22FB2CD6_0E7B_422B_A0C7_2FAD1FD0E716);
+    const PROCESS_KEYWORDS: u64 = 0x10 | 0x40;
+    const PROCESS_START: u16 = 1;
+    const IMAGE_LOAD: u16 = 5;
+    /// Microsoft-Windows-TaskScheduler: zadanie uruchomiło proces (129:
+    /// nazwa zadania, ścieżka, ProcessID).
+    const TASK_SCHEDULER: GUID = GUID::from_u128(0xDE7B24EA_73C8_4A09_985D_5BDADCFA9017);
+    const TASK_PROCESS: u16 = 129;
+    /// Microsoft-Windows-Dwm-Core: spóźnienie kompozytora (24, SCHEDULE_GLITCH;
+    /// pole Induced od 24 bajtu - spóźnienie wywołane celowo).
+    const DWM_CORE: GUID = GUID::from_u128(0x9E9BBA3C_2E38_40CB_99F4_9E8281425164);
+    const DWM_GLITCH: u16 = 24;
 
     /// Układ pól zdarzenia TraceLogging: wszystkie mają numer 0, więc
     /// rozróżniamy je po opisie pól dołączonym do zdarzenia.
@@ -1741,9 +1861,46 @@ mod sys {
             let field = |name: &str| layout.uint(data, name);
             if let Ok(mut c) = collector.lock() {
                 if let (Some(marker), Some(frame)) = (field("Marker"), field("FrameID")) {
+                    c.context.more.marker(h.ProcessId, marker, h.TimeStamp);
                     c.context.latency.marker(h.ProcessId, frame, marker, h.TimeStamp);
                 } else if field("IdThread").is_some() {
                     c.context.latency.input(h.ProcessId, h.TimeStamp);
+                }
+            }
+            return;
+        }
+
+        // Start procesów i biblioteki wczytywane przez procesy.
+        if h.ProviderId == KERNEL_PROCESS {
+            let pid = match id {
+                PROCESS_START => u32_at(data, 0),
+                IMAGE_LOAD => u32_at(data, 16),
+                _ => None,
+            };
+            if let (Some(pid), Some(path)) = (pid, crate::hitch_more::image_path(data)) {
+                let name = crate::hitch_more::file_name(&path);
+                if let Ok(mut c) = collector.lock() {
+                    if id == PROCESS_START {
+                        c.context.more.process_started(h.TimeStamp, pid, name);
+                    } else {
+                        c.context.more.dll(h.TimeStamp, pid, name);
+                    }
+                }
+            }
+            return;
+        }
+        if h.ProviderId == TASK_SCHEDULER {
+            if let (TASK_PROCESS, Some((task, pid))) = (id, crate::hitch_more::task_started(data)) {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.more.task(pid, task);
+                }
+            }
+            return;
+        }
+        if h.ProviderId == DWM_CORE {
+            if id == DWM_GLITCH && u32_at(data, 24) == Some(0) {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.more.dwm_late(h.TimeStamp);
                 }
             }
             return;
@@ -1781,6 +1938,9 @@ mod sys {
                 if let Ok(mut c) = collector.lock() {
                     if device {
                         c.context.latency.device_read(h.TimeStamp);
+                        if u32_at(data, 0) == Some(0) {
+                            c.context.more.mouse_read(h.TimeStamp);
+                        }
                     } else {
                         c.context.latency.input_taken(h.ProcessId);
                     }
@@ -1811,6 +1971,7 @@ mod sys {
                 } else if let Some(state) = field("NewState") {
                     let independent = field("IndependentFlip").is_some_and(|v| v != 0);
                     if let Some(pid) = c.context.display.state(luid, count as u32, bind, state, independent) {
+                        c.context.more.flip(h.TimeStamp, pid, independent);
                         for (pid, at) in c.context.flips.in_frame(pid, (luid, count as u32, bind), h.TimeStamp) {
                             c.context.on_screen(pid, at);
                         }
@@ -1955,6 +2116,9 @@ mod sys {
                         .collect();
                     let path = String::from_utf16_lossy(&units);
                     if let Ok(mut c) = collector.lock() {
+                        if crate::hitch_more::is_hid_path(&path) {
+                            c.context.more.hid_opened(h.TimeStamp, h.ProcessId);
+                        }
                         c.context.file_opened(h.TimeStamp, h.ProcessId, object, &path);
                     }
                 }
@@ -2004,7 +2168,7 @@ mod sys {
                 // Praca wątków oddających klatki: od kiedy i do kiedy (sąsiednie
                 // odcinki sklejone; 0 - właśnie pracuje).
                 static RUN: std::cell::RefCell<HashMap<u32, (i64, i64)>> = std::cell::RefCell::new(HashMap::new());
-                static PLACED: std::cell::RefCell<Vec<(u32, u16, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
+                static PLACED: std::cell::RefCell<Vec<(u32, u16, i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
                 // Wątek, który oddał procesor, czekając na coś: od kiedy i na co.
                 static OUT: std::cell::RefCell<HashMap<u32, (i64, u8)>> = std::cell::RefCell::new(HashMap::new());
             }
@@ -2051,7 +2215,7 @@ mod sys {
                             }
                             let ran = c[cpu].switched(old, h.TimeStamp);
                             if ran > 0 && old != 0 && presenter(old).load(std::sync::atomic::Ordering::Relaxed) == old {
-                                PLACED.with(|p| p.borrow_mut().push((old, cpu as u16, ran)));
+                                PLACED.with(|p| p.borrow_mut().push((old, cpu as u16, ran, h.TimeStamp)));
                             }
                         });
                         // Rdzenie głównego wątku gry: zapisywane partiami.
@@ -2215,6 +2379,9 @@ mod sys {
             let _ = enable_ids(handle, &KERNEL_NETWORK, NETWORK_KEYWORDS, &NETWORK_RESENT);
             let _ = enable_ids(handle, &STORPORT, STORPORT_KEYWORDS, &[STORPORT_DONE]);
             let _ = enable_ids(handle, &AUDIO, AUDIO_KEYWORDS, &AUDIO_GAPS);
+            let _ = enable_ids(handle, &KERNEL_PROCESS, PROCESS_KEYWORDS, &[PROCESS_START, IMAGE_LOAD]);
+            let _ = enable_ids(handle, &TASK_SCHEDULER, 0, &[TASK_PROCESS]);
+            let _ = enable_ids(handle, &DWM_CORE, 0, &[DWM_GLITCH]);
             // Gry z NVIDIA Reflex: znaczniki opóźnienia (włączenie dostawcy
             // uruchamia w grze wysyłanie sygnałów wejścia, jak w FrameView).
             let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, u64::MAX, 0, 0, None) };
@@ -2260,6 +2427,9 @@ mod sys {
             let per_tick = 1000.0 / freq.max(1) as f64;
             MS_PER_TICK.store(per_tick.to_bits(), std::sync::atomic::Ordering::Relaxed);
             let collector = Arc::new(Mutex::new(Collector::new(per_tick)));
+            if let Ok(mut c) = collector.lock() {
+                c.context.period_ms = crate::stutter::refresh_period_ms().unwrap_or(0.0);
+            }
             let mut trace = Self { collector, sessions: Vec::new(), watch: None };
             let (handle, consumer) = open(FRAMES, &trace.collector)?;
             trace.sessions.push((FRAMES, handle, consumer));
@@ -3049,7 +3219,7 @@ mod cause_tests {
         let run = |f: &dyn Fn(&mut Context)| {
             let mut ctx = Context::default();
             f(&mut ctx);
-            classify(hitch, 7, &ctx, 1.0, &driver)
+            classify(hitch, 0.0, 7, &ctx, 1.0, &driver)
         };
         assert_eq!(run(&|_| {}), Cause::Unknown);
         // Shadery: plik pamięci podręcznej otwarty przez grę, potem zapis w oknie.
@@ -3193,7 +3363,7 @@ mod cause_tests {
         let run = |f: &dyn Fn(&mut Context)| {
             let mut ctx = Context::default();
             f(&mut ctx);
-            classify((1000, 100.0), 7, &ctx, 1.0, &driver)
+            classify((1000, 100.0), 0.0, 7, &ctx, 1.0, &driver)
         };
         // Potok graficzny tworzony 40 ms w wątku gry - kompilacja shaderów.
         assert_eq!(
@@ -3253,7 +3423,7 @@ mod cause_tests {
         let run = |f: &dyn Fn(&mut Context)| {
             let mut ctx = Context::default();
             f(&mut ctx);
-            classify((1000, 100.0), 7, &ctx, 1.0, &driver)
+            classify((1000, 100.0), 0.0, 7, &ctx, 1.0, &driver)
         };
         let hog = |pid: u32, name: &str, cores: f32| Hog { pid, name: name.into(), cores };
         let sample = |load: f32, top: Vec<Hog>| CpuSample { from: 600, to: 1100, load, cpus: 16.0, top, known: Vec::new() };
@@ -3642,7 +3812,7 @@ mod event_cause_tests {
 
     fn cause(ctx: &Context) -> Cause {
         // Zacięcie 900-1000 ms gry 7; takt = 1 ms.
-        classify((1000, 100.0), 7, ctx, 1.0, &|_| String::new())
+        classify((1000, 100.0), 0.0, 7, ctx, 1.0, &|_| String::new())
     }
 
     #[test]
@@ -3835,6 +4005,77 @@ mod event_cause_tests {
     #[test]
     fn new_causes_survive_the_history_file() {
         for c in [Cause::GpuBusy("a.exe".into()), Cause::GpuReset, Cause::MemoryDump, Cause::DisplayMode, Cause::SwapChain, Cause::Focus("b".into()), Cause::Device("c".into()), Cause::DiskStall] {
+            let json = serde_json::to_string(&c).unwrap();
+            assert_eq!(serde_json::from_str::<Cause>(&json).unwrap(), c);
+            assert!(!crate::fps_ui::cause_name(&c).is_empty());
+        }
+    }
+
+    #[test]
+    fn more_causes_in_classification() {
+        // Zacięcie 100 ms kończące się w chwili 1000 (okno 898..=1000), gra to proces 7.
+        let run = |typical: f32, f: &dyn Fn(&mut Context)| {
+            let mut ctx = Context::default();
+            f(&mut ctx);
+            classify((1000, 100.0), typical, 7, &ctx, 1.0, &|_| String::new())
+        };
+        assert_eq!(run(0.0, &|_| {}), Cause::Unknown);
+        // Biblioteka wczytana do gry w oknie; do innego procesu - bez znaczenia.
+        assert_eq!(run(0.0, &|c| c.more.dll(950, 7, "overlay64.dll".into())), Cause::DllLoad("overlay64.dll".into()));
+        assert_eq!(run(0.0, &|c| c.more.dll(950, 8, "x.dll".into())), Cause::Unknown);
+        // Pięć otwarć urządzeń HID przez jeden proces.
+        assert_eq!(
+            run(0.0, &|c| {
+                for t in 0..5 {
+                    c.more.hid_opened(910 + t, 9);
+                }
+            }),
+            Cause::DeviceScan("PID 9".into())
+        );
+        // Klatki gry zeszły z flipu niezależnego.
+        assert_eq!(
+            run(0.0, &|c| {
+                c.more.flip(500, 7, true);
+                c.more.flip(990, 7, false);
+            }),
+            Cause::Flip(false)
+        );
+        // Karta zwolniła (hamulec zasilania) w odcinku obejmującym okno.
+        assert_eq!(run(0.0, &|c| c.more.gpu_sample(500, 1500, Some(crate::hitch_more::GpuSlow::PowerBrake))), Cause::GpuSlow("power-brake".into()));
+        // V-Sync 60 Hz: gra szła co 16,7 ms, zacięcie trwa 100 ms = 6 odświeżeń.
+        assert_eq!(
+            run(1000.0 / 60.0, &|c| {
+                c.period_ms = 1000.0 / 60.0;
+            }),
+            Cause::VSync
+        );
+        // Etap Reflex: logika gry przez 80 % okna.
+        assert_eq!(
+            run(0.0, &|c| {
+                c.more.marker(7, 0, 910);
+                c.more.marker(7, 1, 990);
+            }),
+            Cause::Stage("simulation".into())
+        );
+    }
+
+    #[test]
+    fn more_causes_survive_the_history_file() {
+        for c in [
+            Cause::GpuSlow("thermal".into()),
+            Cause::ECore,
+            Cause::Flip(true),
+            Cause::Started("a.exe (\\Task)".into()),
+            Cause::DllLoad("b.dll".into()),
+            Cause::DwmLate,
+            Cause::GpuFrame,
+            Cause::GpuSync,
+            Cause::Stage("render".into()),
+            Cause::VSync,
+            Cause::MouseFlood,
+            Cause::CoarseTimer,
+            Cause::DeviceScan("steam.exe".into()),
+        ] {
             let json = serde_json::to_string(&c).unwrap();
             assert_eq!(serde_json::from_str::<Cause>(&json).unwrap(), c);
             assert!(!crate::fps_ui::cause_name(&c).is_empty());

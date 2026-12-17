@@ -59,6 +59,7 @@ mod gsp;
 mod hags;
 mod hitch_apps;
 mod hitch_events;
+mod hitch_more;
 mod frame_flow;
 mod hitch_net;
 mod hwtest;
