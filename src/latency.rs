@@ -94,6 +94,12 @@ struct Proc {
     api: bool,
     /// Koniec ostatniego Present.
     present_end: Option<i64>,
+    /// Początek ostatniego wywołania Present (DXGI/D3D9).
+    present_start: Option<i64>,
+    /// Czas spędzony w wywołaniu Present (ms).
+    in_present: Vec<f32>,
+    /// Chwile pokazania klatek gry na ekranie.
+    shown: Vec<i64>,
     /// Odczyt urządzenia pobrany przez grę i czekający na najbliższą klatkę.
     pending_input: Option<i64>,
     /// Najnowszy odczyt przypisany już do jakiejś klatki.
@@ -121,9 +127,15 @@ pub struct Tracker {
     ms_per_tick: f64,
     /// Ostatni odczyt myszy albo klawiatury przez Windows.
     device_read: Option<i64>,
+    /// Okres odświeżania ekranu (ms); 0 - nieznany.
+    period_ms: f32,
 }
 
 impl Tracker {
+    pub fn set_period(&mut self, period_ms: f32) {
+        self.period_ms = period_ms;
+    }
+
     pub fn set_tick(&mut self, ms_per_tick: f64) {
         self.ms_per_tick = ms_per_tick;
     }
@@ -235,6 +247,9 @@ impl Tracker {
         let input = p.pending_input.take();
         p.used_input = input.unwrap_or(p.used_input);
         p.presents.push_back(Shot { at, start: p.present_end.filter(|e| *e < at), input });
+        if api {
+            p.present_start = Some(at);
+        }
         while p.presents.len() > KEEP {
             p.presents.pop_front();
         }
@@ -242,7 +257,15 @@ impl Tracker {
 
     /// Powrót z wywołania Present: od tej chwili gra pracuje nad następną klatką.
     pub fn present_returned(&mut self, pid: u32, at: i64) {
-        self.procs.entry(pid).or_default().present_end = Some(at);
+        let ms_per_tick = self.ms_per_tick;
+        let p = self.procs.entry(pid).or_default();
+        p.present_end = Some(at);
+        if let Some(start) = p.present_start.take().filter(|s| *s <= at) {
+            let ms = ((at - start) as f64 * ms_per_tick) as f32;
+            if ms < 1000.0 {
+                crate::stutter::push_recent(&mut p.in_present, ms, SAMPLES_MAX * 50);
+            }
+        }
     }
 
     /// Klatka procesu pojawiła się na ekranie (przerwanie karty albo stan
@@ -259,6 +282,7 @@ impl Tracker {
             input = shown.and_then(|s| s.input).or(input);
         }
         if let Some(t) = shown {
+            crate::stutter::push_recent(&mut p.shown, at, SAMPLES_MAX * 50);
             let ms = |from: i64| ((at - from) as f64 * self.ms_per_tick) as f32;
             crate::stutter::push_recent(&mut p.present_to_display, ms(t.at), SAMPLES_MAX * 50);
             if let Some(i) = input.filter(|i| ms(*i) < 1000.0) {
@@ -327,6 +351,13 @@ impl Tracker {
         // Znaczniki gry, gdy opisują większość klatek; inaczej przybliżenie.
         let from_game = p.game_steps.len() >= 100 && p.game_steps.len() * 4 >= p.cpu_steps.len();
         s.judder = if from_game { p.game_steps.judder(true) } else { p.cpu_steps.judder(false) };
+        s.in_present = mean(p.in_present.iter().copied());
+        // Klatki liczone przez grę: odstępy między początkami symulacji (Reflex).
+        if p.interval_count >= 100 && p.interval_sum > 0 {
+            s.rendered_fps = Some((1000.0 / (p.interval_sum as f64 / p.interval_count as f64 * self.ms_per_tick)) as f32);
+        }
+        let intervals: Vec<f32> = p.shown.windows(2).map(|w| ((w[1] - w[0]) as f64 * self.ms_per_tick) as f32).collect();
+        s.vrr = vrr(&intervals, self.period_ms);
         Some(s)
     }
 }
@@ -376,6 +407,30 @@ pub struct Summary {
     /// Szarpanie: krok czasu w grze wobec kroku na ekranie.
     #[serde(default)]
     pub judder: Option<Judder>,
+    /// Średni czas w wywołaniu Present (ms): gra czeka tam na V-Sync,
+    /// ogranicznik FPS albo miejsce w kolejce klatek.
+    #[serde(default)]
+    pub in_present: Option<f32>,
+    /// Czy zmienne odświeżanie (G-SYNC / FreeSync) działało.
+    #[serde(default)]
+    pub vrr: Option<Vrr>,
+    /// Gry z Reflex: klatki na sekundę liczone przez samą grę (bez klatek
+    /// generowanych przez DLSS Frame Generation albo sterownik).
+    #[serde(default)]
+    pub rendered_fps: Option<f32>,
+}
+
+/// Odstępy między pokazaniami klatek wobec okresu odświeżania ekranu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Vrr {
+    /// Część klatek wolniejszych niż odświeżanie pokazana w dowolnej chwili
+    /// (zmienne odświeżanie działa), a nie na pełne odświeżenia (0-1).
+    /// `None` - za mało klatek wolniejszych niż odświeżanie.
+    pub active: Option<f32>,
+    /// Część klatek szybszych lub równych odświeżaniu (poza zakresem VRR).
+    pub above: f32,
+    /// Liczba odstępów w pomiarze.
+    pub frames: u32,
 }
 
 impl Summary {
@@ -397,6 +452,29 @@ pub fn kind_name(kind: u8) -> &'static str {
         1 => crate::i18n::tr("Opóźnienie: klatka → ekran", "Latency: frame → screen"),
         _ => crate::i18n::tr("Opóźnienie: Present → ekran", "Latency: Present → screen"),
     }
+}
+
+/// Czy klatki trafiały na ekran w dowolnej chwili (VRR), czy tylko na pełne
+/// odświeżenia. Bez VRR odstęp dłuższy niż okres to prawie dokładnie jego
+/// wielokrotność; z VRR - dowolna długość. `None` - za mało klatek wolniejszych
+/// niż odświeżanie albo nieznany okres.
+pub fn vrr(intervals: &[f32], period_ms: f32) -> Option<Vrr> {
+    if period_ms <= 0.0 {
+        return None;
+    }
+    let all: Vec<f32> = intervals.iter().copied().filter(|v| *v > 0.0 && *v < 200.0).collect();
+    let slower: Vec<f32> = all.iter().copied().filter(|v| *v > period_ms * 1.1).collect();
+    if all.len() < 100 {
+        return None;
+    }
+    let above = 1.0 - slower.len() as f32 / all.len() as f32;
+    // Odchyłka od najbliższej wielokrotności okresu: bez VRR do ok. 0,3 ms.
+    let free = slower.iter().filter(|v| {
+        let k = (**v / period_ms).round();
+        (**v - k * period_ms).abs() > (period_ms * 0.08).max(0.3)
+    });
+    let active = (slower.len() >= 30).then(|| free.count() as f32 / slower.len() as f32);
+    Some(Vrr { active, above, frames: all.len() as u32 })
 }
 
 fn mean(v: impl Iterator<Item = f32>) -> Option<f32> {
@@ -618,6 +696,36 @@ mod tests {
         assert_eq!(s.input_to_start, Some(5.0));
         assert_eq!(s.start_to_present, Some(7.0));
         assert_eq!(s.pc_latency, Some(19.0));
+    }
+
+    #[test]
+    fn vrr_from_display_intervals() {
+        let period = 1000.0 / 144.0;
+        // Bez VRR: 40 FPS na 144 Hz - odstępy to 4 albo 3 odświeżenia.
+        let fixed: Vec<f32> = (0..200).map(|i| if i % 2 == 0 { period * 4.0 } else { period * 3.0 + 0.1 }).collect();
+        let v = vrr(&fixed, period).unwrap();
+        assert_eq!(v.active, Some(0.0));
+        assert_eq!(v.above, 0.0);
+        // Z VRR: dowolne odstępy 20-30 ms.
+        let free: Vec<f32> = (0..200).map(|i| 20.0 + (i % 10) as f32 * 1.03).collect();
+        assert!(vrr(&free, period).unwrap().active.unwrap() > 0.6);
+        // Gra szybsza niż odświeżanie: poza zakresem VRR.
+        let fast = vec![period; 200];
+        let v = vrr(&fast, period).unwrap();
+        assert_eq!((v.above, v.active), (1.0, None));
+        assert_eq!(vrr(&fast[..50], period), None);
+        assert_eq!(vrr(&fast, 0.0), None);
+    }
+
+    #[test]
+    fn time_inside_present() {
+        let mut t = tracker();
+        for i in 0..10i64 {
+            t.present(1, i * 10, true);
+            t.present_returned(1, i * 10 + 6);
+        }
+        assert_eq!(t.procs[&1].in_present.len(), 10);
+        assert!((t.procs[&1].in_present[0] - 6.0).abs() < 1e-4);
     }
 
     #[test]

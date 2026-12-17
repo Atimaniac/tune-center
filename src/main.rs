@@ -73,6 +73,7 @@ mod fps_ui;
 mod fps_watch;
 mod osd;
 mod repair;
+mod game_overrides;
 mod whea;
 #[cfg(windows)]
 mod wifi;

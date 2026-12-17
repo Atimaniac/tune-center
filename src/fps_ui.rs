@@ -169,6 +169,69 @@ fn latency_hint(l: &crate::latency::Summary) -> String {
     lines.join("\n")
 }
 
+/// Czy działało zmienne odświeżanie (G-SYNC / FreeSync): tekst, ostrzeżenie, opis.
+pub(crate) fn vrr_text(v: &crate::latency::Vrr) -> Option<(String, bool, &'static str)> {
+    let hint = tr(
+        "Z odstępów między pokazaniami klatek na ekranie: przy działającym G-SYNC / FreeSync klatka wolniejsza niż odświeżanie trafia na ekran w dowolnej chwili, a z V-Sync bez VRR czeka na pełne odświeżenie i dokłada opóźnienie. W dowolnej chwili trafia też przy wyłączonym V-Sync bez VRR - wtedy obraz się rwie, więc wysoki wynik bez VRR w monitorze oznacza rwanie, nie VRR. Gdy gra ma więcej FPS niż odświeżanie, VRR nie działa - pomaga limit FPS kilka klatek poniżej odświeżania. Częste przyczyny braku VRR: G-SYNC włączony tylko dla pełnego ekranu, gra w oknie składana przez pulpit, FPS poniżej dolnej granicy monitora.",
+        "From the intervals between frames appearing on screen: with G-SYNC / FreeSync working, a frame slower than the refresh rate goes on screen at any moment, while with V-Sync and no VRR it waits for a full refresh and adds latency. It also goes on screen at any moment with V-Sync off and no VRR - then the picture tears, so a high value without VRR on the monitor means tearing, not VRR. When the game runs faster than the refresh rate, VRR is not active - an FPS cap a few frames below the refresh rate helps. Common reasons for no VRR: G-SYNC enabled for full screen only, a windowed game composed by the desktop, FPS below the monitor's lower limit.",
+    );
+    match v.active {
+        Some(a) => Some((crate::trf!("Bez czekania na pełne odświeżenie (VRR albo wyłączony V-Sync): {:.0} % wolniejszych klatek", "Without waiting for a full refresh (VRR or V-Sync off): {:.0} % of slower frames", a * 100.0), a < 0.5, hint)),
+        None if v.above >= 0.8 => Some((crate::trf!("{:.0} % klatek szybszych niż odświeżanie - VRR wtedy nie działa", "{:.0} % of frames faster than the refresh rate - VRR is not active then", v.above * 100.0), true, hint)),
+        None => None,
+    }
+}
+
+/// Generowanie klatek: gra liczy mniej klatek, niż trafia na ekran.
+pub(crate) fn generated_text(rendered: f32, shown: f32) -> Option<(String, &'static str)> {
+    let ratio = shown / rendered.max(1.0);
+    (rendered > 0.0 && ratio >= 1.5).then(|| {
+        (
+            crate::trf!("Generowanie klatek: gra liczy {rendered:.0} FPS, na ekran trafia {shown:.0} (×{ratio:.1})", "Frame generation: the game computes {rendered:.0} FPS, {shown:.0} reach the screen (×{ratio:.1})", rendered = rendered, shown = shown, ratio = ratio),
+            tr(
+                "Z odstępów między znacznikami NVIDIA Reflex: tyle klatek liczy sama gra. Resztę dokłada DLSS Frame Generation albo sterownik (Smooth Motion). Opóźnienie i reakcja na mysz zależą od klatek gry, nie od tych na ekranie, więc średni FPS i 1% low wyglądają lepiej niż sterowanie. Przy zbyt niskim FPS gry (poniżej ok. 50-60) generowanie dokłada wyczuwalne opóźnienie.",
+                "From the intervals between NVIDIA Reflex markers: this is how many frames the game itself computes. The rest is added by DLSS Frame Generation or the driver (Smooth Motion). Latency and mouse response depend on the game's frames, not the ones on screen, so average FPS and 1% low look better than the controls feel. With too low a game frame rate (below about 50-60) generation adds noticeable latency.",
+            ),
+        )
+    })
+}
+
+/// Kolejka klatek i ogranicznik: tekst porady i opis. `frame_ms` - średni
+/// czas klatki, `gpu` - część czasu, w której karta ograniczała FPS (0-1).
+pub(crate) fn queue_advice(l: &crate::latency::Summary, frame_ms: f32, gpu: Option<f32>) -> Option<(String, &'static str)> {
+    if frame_ms <= 0.0 {
+        return None;
+    }
+    let waiting = l.present_to_display.or(l.queue_to_display);
+    let gpu_bound = gpu.is_some_and(|g| g >= 0.95);
+    if let (true, Some(q)) = (gpu_bound, waiting.filter(|q| *q >= frame_ms * 2.0)) {
+        if l.reflex {
+            return Some((
+                crate::trf!("Reflex wygląda na wyłączony w grze: klatka czeka {q:.0} ms (≈{:.1} klatki) między Present a ekranem", "Reflex looks off in the game: a frame waits {q:.0} ms (≈{:.1} frames) between Present and the screen", q / frame_ms, q = q),
+                tr(
+                    "Gra wysyła znaczniki NVIDIA Reflex, ale karta jest zajęta cały czas, a klatki czekają w kolejce co najmniej dwie klatki - tak wygląda gra z wyłączonym Reflex (znaczniki są wysyłane także wtedy). Włącz w ustawieniach gry NVIDIA Reflex Low Latency (On albo On + Boost) i porównaj opóźnienie.",
+                    "The game sends NVIDIA Reflex markers, but the card is busy all the time and frames wait in the queue for at least two frames - that is how a game with Reflex off looks (the markers are sent then too). Turn on NVIDIA Reflex Low Latency (On or On + Boost) in the game's settings and compare the latency.",
+                ),
+            ));
+        }
+        return Some((
+            crate::trf!("Kolejka klatek pełna: klatka czeka {q:.0} ms (≈{:.1} klatki) między Present a ekranem", "Frame queue full: a frame waits {q:.0} ms (≈{:.1} frames) between Present and the screen", q / frame_ms, q = q),
+            tr(
+                "Karta jest zajęta cały czas, więc gra przygotowuje klatki z wyprzedzeniem i każda czeka w kolejce - to dokłada 1-3 klatki opóźnienia. Pomaga NVIDIA Reflex w grze (jeśli jest), Low Latency Mode Ultra w sterowniku albo limit FPS kilka procent poniżej tego, co karta daje radę utrzymać.",
+                "The card is busy all the time, so the game prepares frames ahead and each one waits in the queue - this adds 1-3 frames of latency. NVIDIA Reflex in the game (if available), Low Latency Mode Ultra in the driver, or an FPS cap a few percent below what the card can sustain help.",
+            ),
+        ));
+    }
+    let inside = l.in_present.filter(|p| *p >= frame_ms * 0.5)?;
+    Some((
+        crate::trf!("Gra czeka w Present {inside:.1} ms na klatkę - limit FPS albo V-Sync poza grą", "The game waits {inside:.1} ms per frame inside Present - an FPS cap or V-Sync outside the game", inside = inside),
+        tr(
+            "Ponad połowę czasu klatki gra spędza w wywołaniu Present: czeka tam V-Sync, ogranicznik w sterowniku albo RTSS. Taki ogranicznik czeka już po odczycie myszy, więc dokłada opóźnienie. Mniej opóźnienia daje limit FPS w samej grze albo NVIDIA Reflex (ogranicza przed odczytem wejścia), a przy G-SYNC - limit kilka klatek poniżej odświeżania.",
+            "The game spends over half of each frame inside the Present call: V-Sync, the driver's limiter or RTSS waits there. Such a limiter waits after the mouse was read, so it adds latency. An FPS cap inside the game itself or NVIDIA Reflex (which waits before reading input) gives lower latency, and with G-SYNC a cap a few frames below the refresh rate.",
+        ),
+    ))
+}
+
 /// Płynność: "0,42 ms".
 fn jitter_text(ms: f32) -> String {
     format!("{ms:.2} ms")
@@ -249,6 +312,33 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         Cause::MouseFlood => tr("mysz o bardzo wysokiej częstotliwości", "very high polling rate mouse").to_owned(),
         Cause::CoarseTimer => tr("gruby zegar Windows (15,6 ms)", "coarse Windows timer (15.6 ms)").to_owned(),
         Cause::DeviceScan(name) => crate::trf!("{name} skanował urządzenia", "{name} scanned devices"),
+        Cause::GameFrozen => tr("gra zamrożona przez inny program", "the game was frozen by another program").to_owned(),
+        Cause::Snapshot => tr("migawka dysku (VSS) wstrzymała zapisy", "a disk snapshot (VSS) held writes").to_owned(),
+        Cause::AudioDevice(name) if name.is_empty() => tr("zmiana domyślnego urządzenia dźwięku", "default audio device changed").to_owned(),
+        Cause::AudioDevice(name) => crate::trf!("zmiana urządzenia dźwięku {name}", "audio device change {name}"),
+        Cause::Acpi(name) => crate::trf!("firmware ACPI: metoda {name}", "ACPI firmware: method {name}"),
+        Cause::MemoryAlloc => tr("sterownik przydzielał pamięć RAM", "a driver was allocating RAM").to_owned(),
+        Cause::Usb(kind) if kind == "reset" => tr("reset urządzenia USB", "USB device reset").to_owned(),
+        Cause::Usb(_) => tr("urządzenie USB budziło się z uśpienia", "a USB device was waking from sleep").to_owned(),
+        Cause::VramBudget => tr("Windows obciął grze pamięć karty", "Windows cut the game's video memory budget").to_owned(),
+        Cause::Capture => tr("przechwytywanie ekranu", "screen capture").to_owned(),
+        Cause::WifiScan => tr("skanowanie Wi-Fi", "Wi-Fi scan").to_owned(),
+        Cause::GamePriority(kind) => match kind.as_str() {
+            "io" => tr("obniżony priorytet dysku gry", "the game's disk priority was lowered").to_owned(),
+            "page" => tr("obniżony priorytet pamięci gry", "the game's memory priority was lowered").to_owned(),
+            _ => tr("obniżony priorytet procesora gry", "the game's processor priority was lowered").to_owned(),
+        },
+        Cause::TraceSession(name) => crate::trf!("program uruchomił śledzenie {name}", "a program started tracing {name}"),
+        Cause::PowerChange(name) if name == "energy-saver" => tr("oszczędzanie energii Windows", "Windows energy saver").to_owned(),
+        Cause::PowerChange(name) => crate::trf!("{name} zmienił plan zasilania", "{name} changed the power plan"),
+        Cause::CpuCap(kind) => match kind.as_str() {
+            "bios" => tr("BIOS ograniczył procesor", "the BIOS capped the processor").to_owned(),
+            "platform" => tr("platforma ograniczyła procesor", "the platform capped the processor").to_owned(),
+            _ => tr("ograniczenie termiczne procesora (firmware)", "processor thermal cap (firmware)").to_owned(),
+        },
+        Cause::ThermalZone(name) => crate::trf!("strefa termiczna {name} chłodzi", "thermal zone {name} cooling"),
+        Cause::IrqMoved(name) => crate::trf!("przerwanie {name} przeniesione na inny rdzeń", "{name} interrupt moved to another core"),
+        Cause::Profile(name) => crate::trf!("profil procesora {name}", "processor profile {name}"),
         Cause::Starved(name) if name.is_empty() => tr("budzenie rdzenia procesora", "processor core waking up").to_owned(),
         Cause::Starved(name) => crate::trf!("procesor zajęty przez {name}", "processor taken by {name}"),
     }
@@ -431,6 +521,70 @@ fn cause_hint(cause: &Cause) -> &'static str {
         Cause::DeviceScan(_) => tr(
             "W trakcie długiej klatki ten program otworzył co najmniej 5 urządzeń HID (pady, myszy, klawiatury) - przeglądał podłączone kontrolery. Znane z Steam Input i niektórych gier. Wyłącz Steam Input dla tej gry albo odłącz nieużywane kontrolery.",
             "During the long frame this program opened at least 5 HID devices (gamepads, mice, keyboards) - it was scanning connected controllers. Known from Steam Input and some games. Turn off Steam Input for this game or unplug controllers you do not use.",
+        ),
+        Cause::GameFrozen => tr(
+            "Windows zgłosił zamrożenie procesu gry w trakcie klatki albo tuż przed nią. Zamraża go inny program (tzw. przyspieszacze gier, zarządzanie procesami, część anti-cheatów) albo system przy przejściu w tło. Wyłącz programy, które zarządzają procesami gry.",
+            "Windows reported the game process being frozen during or just before the frame. Another program freezes it (so-called game boosters, process managers, some anti-cheats) or the system does when it goes to the background. Turn off programs that manage the game's processes.",
+        ),
+        Cause::Snapshot => tr(
+            "Zacięcie przypadło na czas, gdy migawka dysku (VSS) wstrzymywała zapisy - tworzył się punkt przywracania, kopia zapasowa albo pracował instalator. Zapisy gry (zapis stanu, shadery, logi) czekały. Zaplanuj kopie i punkty przywracania na czas bez gry.",
+            "The hitch fell while a disk snapshot (VSS) was holding writes - a restore point, a backup or an installer was running. The game's writes (saves, shaders, logs) waited. Schedule backups and restore points for times you are not playing.",
+        ),
+        Cause::AudioDevice(_) => tr(
+            "Do 1 s przed zacięciem zmieniło się domyślne urządzenie dźwięku albo jego stan (np. słuchawki Bluetooth przełączyły się na tryb z mikrofonem, monitor HDMI pojawił się jako głośnik). Silnik dźwięku gry przebudowuje się wtedy nawet przez 50-300 ms. Ustaw stałe urządzenie dźwięku i wyłącz w komunikatorach przejmowanie mikrofonu słuchawek.",
+            "Up to 1 s before the hitch the default audio device or its state changed (e.g. Bluetooth headphones switched to headset mode with the mic, an HDMI monitor appeared as a speaker). The game's audio engine then rebuilds itself, for 50-300 ms. Set a fixed audio device and stop chat apps from taking over the headset microphone.",
+        ),
+        Cause::Acpi(_) => tr(
+            "W trakcie klatki procesor przez co najmniej 2 ms wykonywał tę metodę firmware ACPI (kod BIOS-u płyty albo laptopa: kontroler wbudowany, bateria, czujniki). Zwykle powtarza się co kilkadziesiąt sekund i nasila przy programach producenta, które odpytują czujniki. Pomaga aktualizacja BIOS-u i wyłączenie programów producenta (np. Armoury Crate, Vantage).",
+            "During the frame the processor spent at least 2 ms running this ACPI firmware method (the board's or laptop's BIOS code: the embedded controller, battery, sensors). It usually repeats every few tens of seconds and gets worse with vendor programs that poll sensors. A BIOS update and turning off vendor programs (e.g. Armoury Crate, Vantage) help.",
+        ),
+        Cause::MemoryAlloc => tr(
+            "W trakcie klatki sterownik przez co najmniej 1 ms szukał ciągłego obszaru pamięci RAM - przy pofragmentowanej pamięci Windows musi przenosić strony. Zdarza się przy zmianie ustawień karty, dźwięku albo przechwytywania. Pomaga więcej wolnej pamięci RAM i ponowne uruchomienie komputera po wielu dniach pracy.",
+            "During the frame a driver spent at least 1 ms looking for a contiguous block of RAM - with fragmented memory Windows has to move pages. It happens when graphics, audio or capture settings change. More free RAM and restarting a computer that has been running for days help.",
+        ),
+        Cause::Usb(_) => tr(
+            "W trakcie klatki urządzenie USB budziło się z uśpienia albo port, hub lub kontroler USB został zresetowany. Wejście i przerwania stoją wtedy przez chwilę. Przy resetach sprawdź kabel, hub i inny port; przy budzeniu - wyłączenie usypiania USB (Tune > System).",
+            "During the frame a USB device was waking from sleep, or a USB port, hub or controller was reset. Input and interrupts stall for a moment. For resets check the cable, the hub and another port; for waking - turning off USB selective suspend (Tune > System).",
+        ),
+        Cause::VramBudget => tr(
+            "Do 1 s przed zacięciem Windows zmniejszył grze przydział pamięci karty graficznej (inny program jej potrzebował albo gra straciła pierwszy plan). Gra musi wtedy wyrzucić część danych z karty. Zamknij programy używające karty (przeglądarka z wideo, nagrywanie) albo obniż jakość tekstur.",
+            "Up to 1 s before the hitch Windows cut the game's video memory budget (another program needed it or the game lost the foreground). The game then has to evict some data from the card. Close programs that use the card (a browser with video, recording) or lower texture quality.",
+        ),
+        Cause::Capture => tr(
+            "Tuż przed klatką rozpoczęło się albo zakończyło przechwytywanie ekranu (OBS, udostępnianie ekranu w komunikatorze, Parsec, programy podświetlenia z ekranu). Potrafi to wymusić składanie obrazu przez pulpit. Przechwytuj okno gry zamiast całego ekranu albo włączaj je przed grą.",
+            "Right before the frame screen capture started or stopped (OBS, screen sharing in a chat app, Parsec, screen-based lighting programs). It can force the picture through desktop composition. Capture the game window instead of the whole screen, or start capture before playing.",
+        ),
+        Cause::WifiScan => tr(
+            "W czasie przerwy w sieci karta Wi-Fi skanowała kanały - na chwilę opuszcza wtedy swój kanał. Pomaga kabel Ethernet, a na Wi-Fi opcja trybu gry ograniczająca skanowanie w tle i wyłączenie usług lokalizacji.",
+            "During the network gap the Wi-Fi adapter was scanning channels - it briefly leaves its own channel. An Ethernet cable helps, and on Wi-Fi the game mode option that limits background scans and turning off location services.",
+        ),
+        Cause::GamePriority(_) => tr(
+            "Do 1 s przed zacięciem coś obniżyło grze priorytet procesora, dysku albo pamięci - zwykle program do zarządzania procesami albo przejście gry w tło. Gra przegrywa wtedy z innymi programami. Wyłącz programy ustawiające priorytety i nie minimalizuj gry.",
+            "Up to 1 s before the hitch something lowered the game's processor, disk or memory priority - usually a process manager or the game going to the background. The game then loses out to other programs. Turn off programs that set priorities and do not minimise the game.",
+        ),
+        Cause::TraceSession(_) => tr(
+            "Tuż przed zacięciem inny program uruchomił śledzenie zdarzeń Windows (anti-cheat, Game Bar, zabezpieczenia, narzędzia producenta). Start śledzenia na chwilę obciąża wszystkie rdzenie. Jeśli powtarza się podczas gry, sprawdź, który program to robi (nazwa sesji).",
+            "Right before the hitch another program started tracing Windows events (anti-cheat, Game Bar, security software, vendor tools). Starting a trace briefly loads every core. If it repeats while playing, find the program behind it (the session name).",
+        ),
+        Cause::PowerChange(_) => tr(
+            "Do 0,5 s przed zacięciem ten program zmienił plan zasilania (albo włączyło się oszczędzanie energii Windows). Procesor przestawia wtedy zegary i parkowanie rdzeni. Wyłącz automatyczne przełączanie planów w programach producenta, przyspieszaczach gier i Process Lasso.",
+            "Up to 0.5 s before the hitch this program changed the power plan (or Windows energy saver turned on). The processor then re-tunes its clocks and core parking. Turn off automatic plan switching in vendor programs, game boosters and Process Lasso.",
+        ),
+        Cause::CpuCap(_) => tr(
+            "W chwili zacięcia firmware ograniczył szybkość procesora: temperatura (strefa termiczna), limit z BIOS-u (_PPC) albo z platformy (PCC). To zdarzenie przychodzi od razu, a nie po fakcie. Sprawdź chłodzenie, ustawienia BIOS-u i tryb zasilania laptopa.",
+            "At the moment of the hitch the firmware capped the processor's speed: temperature (a thermal zone), a BIOS limit (_PPC) or a platform limit (PCC). This event arrives immediately, not after the fact. Check cooling, BIOS settings and the laptop's power mode.",
+        ),
+        Cause::ThermalZone(_) => tr(
+            "Do 1 s przed zacięciem strefa termiczna ACPI płyty lub laptopa zaczęła chłodzenie pasywne - Windows zwalnia wtedy procesor. Czujniki procesora tego nie pokazują. Sprawdź przepływ powietrza i temperaturę w obudowie albo pod laptopem.",
+            "Up to 1 s before the hitch an ACPI thermal zone of the board or laptop started passive cooling - Windows then slows the processor. The processor's own sensors do not show it. Check airflow and the temperature inside the case or under the laptop.",
+        ),
+        Cause::IrqMoved(_) => tr(
+            "W trakcie klatki Windows przeniósł przerwanie tego urządzenia na inny rdzeń (przekierowanie przerwań w Windows 11). Może trafić na rdzeń gry. Pomaga przypisanie przerwań urządzeń do stałych rdzeni (Tune > Stutter).",
+            "During the frame Windows moved this device's interrupt to another core (interrupt steering in Windows 11). It can land on the game's core. Assigning device interrupts to fixed cores (Tune > Stutter) helps.",
+        ),
+        Cause::Profile(_) => tr(
+            "Tuż przed zacięciem Windows przełączył profil zarządzania procesorem (np. tryb gry, niskie opóźnienie, oszczędny). Każdy profil ma inne zegary i parkowanie rdzeni. Słaby ślad - wskazywany tylko, gdy nic innego nie tłumaczy zacięcia.",
+            "Right before the hitch Windows switched the processor power profile (e.g. game mode, low latency, eco). Each profile has different clocks and core parking. A weak trace - shown only when nothing else explains the hitch.",
         ),
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",
@@ -871,6 +1025,24 @@ impl Meter {
                 ui.add_space(4.0);
                 ui.label(RichText::new(crate::trf!("Co ogranicza FPS: {}", "What limits FPS: {}", l.text())).size(12.5)).on_hover_text(crate::frame_flow::Limits::hint());
             }
+            if live.hybrid.is_some() {
+                ui.label(RichText::new(tr("Obraz gry jest kopiowany z karty graficznej do karty zintegrowanej", "The game's picture is copied from the graphics card to the integrated GPU")).size(12.5).color(theme::warn())).on_hover_text(tr(
+                    "Windows zgłosił tryb hybrydowy obrazu: gra liczy na jednej karcie, a ekran jest podłączony do drugiej (laptop bez przełącznika MUX albo monitor w złączu płyty głównej). Każda klatka jest kopiowana - to kilka procent FPS mniej i dodatkowe opóźnienie. Pomaga przełącznik MUX / Advanced Optimus (tryb tylko karty graficznej) albo monitor podłączony do złącza karty. Widoczne, gdy gra uruchomiła się po starcie pomiaru.",
+                    "Windows reported hybrid presentation: the game renders on one GPU while the screen is connected to the other (a laptop without a MUX switch, or a monitor in the motherboard port). Every frame is copied - a few percent fewer FPS and extra latency. A MUX switch / Advanced Optimus (discrete GPU only mode) or connecting the monitor to the graphics card helps. Shown when the game started after the measurement did.",
+                ));
+            }
+            if let Some(l) = live.latency.as_ref() {
+                let frame_ms = l.rendered_fps.filter(|r| *r > 0.0).map(|r| 1000.0 / r).unwrap_or(if s.avg > 0.0 { 1000.0 / s.avg } else { 0.0 });
+                if let Some((text, hint)) = l.rendered_fps.and_then(|r| generated_text(r, s.avg)) {
+                    ui.label(RichText::new(text).size(12.5).color(theme::muted())).on_hover_text(hint);
+                }
+                if let Some((text, hint)) = queue_advice(l, frame_ms, live.limits.as_ref().map(|x| x.gpu)) {
+                    ui.label(RichText::new(text).size(12.5).color(theme::warn())).on_hover_text(hint);
+                }
+                if let Some((text, warn, hint)) = l.vrr.as_ref().and_then(vrr_text) {
+                    ui.label(RichText::new(text).size(12.5).color(if warn { theme::warn() } else { theme::muted() })).on_hover_text(hint);
+                }
+            }
             if let Some(v) = live.on_cores {
                 let (text, hint) = cores_text(v);
                 ui.label(RichText::new(text).size(12.5).color(if v < 0.8 { theme::warn() } else { theme::muted() })).on_hover_text(hint);
@@ -1135,5 +1307,36 @@ impl Meter {
             self.history.runs.remove(i);
             self.history.save();
         }
+    }
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::*;
+    use crate::latency::{Summary, Vrr};
+
+    #[test]
+    fn queue_limiter_and_reflex_advice() {
+        // 100 FPS (10 ms), karta zajęta cały czas, klatka czeka 25 ms.
+        let full = Summary { queue_to_display: Some(25.0), ..Default::default() };
+        assert!(queue_advice(&full, 10.0, Some(0.99)).unwrap().0.contains("25"));
+        assert!(queue_advice(&full, 10.0, Some(0.5)).is_none());
+        // Gra z Reflex w tej samej sytuacji: Reflex wygląda na wyłączony.
+        let reflex = Summary { reflex: true, present_to_display: Some(25.0), ..Default::default() };
+        assert!(queue_advice(&reflex, 10.0, Some(0.99)).unwrap().0.contains("Reflex"));
+        // Czekanie w Present ponad pół klatki: ogranicznik poza grą.
+        let capped = Summary { in_present: Some(7.0), queue_to_display: Some(8.0), ..Default::default() };
+        assert!(queue_advice(&capped, 10.0, Some(0.5)).is_some());
+        assert!(queue_advice(&Summary { in_present: Some(2.0), ..Default::default() }, 10.0, Some(0.5)).is_none());
+    }
+
+    #[test]
+    fn generation_and_vrr_lines() {
+        assert!(generated_text(60.0, 180.0).is_some());
+        assert!(generated_text(100.0, 110.0).is_none());
+        assert!(vrr_text(&Vrr { active: Some(0.9), above: 0.0, frames: 500 }).is_some_and(|v| !v.1));
+        assert!(vrr_text(&Vrr { active: Some(0.1), above: 0.0, frames: 500 }).is_some_and(|v| v.1));
+        assert!(vrr_text(&Vrr { active: None, above: 0.95, frames: 500 }).is_some());
+        assert!(vrr_text(&Vrr { active: None, above: 0.3, frames: 500 }).is_none());
     }
 }

@@ -586,6 +586,12 @@ impl Context {
         crate::stutter::push_recent(&mut self.freezes, (from, to), 10_000);
     }
 
+    /// Ile razy Windows zgłosił zgubienie zdarzeń.
+    #[cfg(test)]
+    pub fn lost_count(&self) -> usize {
+        self.lost.len()
+    }
+
     /// Windows zgubił zdarzenia.
     pub fn events_lost(&mut self, at: i64) {
         crate::stutter::push_recent(&mut self.lost, at, 10_000);
@@ -863,6 +869,38 @@ pub enum Cause {
     CoarseTimer,
     /// Program skanował urządzenia HID (pady, myszy) - nazwa programu.
     DeviceScan(String),
+    /// Gra została zamrożona przez inny program.
+    GameFrozen,
+    /// Migawka VSS wstrzymała zapisy na dyskach (punkt przywracania, kopia).
+    Snapshot,
+    /// Zmiana domyślnego urządzenia dźwięku albo jego stanu (nazwa urządzenia).
+    AudioDevice(String),
+    /// Metoda firmware ACPI wykonywana długo (nazwa metody).
+    Acpi(String),
+    /// Sterownik długo przydzielał ciągłą pamięć fizyczną.
+    MemoryAlloc,
+    /// Urządzenie USB: "wake" - budziło się z uśpienia, "reset" - reset.
+    Usb(String),
+    /// Windows obciął grze budżet pamięci karty.
+    VramBudget,
+    /// Przechwytywanie ekranu rozpoczęte albo zakończone.
+    Capture,
+    /// Skanowanie Wi-Fi w czasie przerwy w sieci.
+    WifiScan,
+    /// Obniżony priorytet gry: "cpu", "io" albo "page".
+    GamePriority(String),
+    /// Inny program uruchomił śledzenie zdarzeń (nazwa sesji).
+    TraceSession(String),
+    /// Plan zasilania przełączony przez program (nazwa) albo "energy-saver".
+    PowerChange(String),
+    /// Ograniczenie procesora z firmware: "thermal", "bios", "platform".
+    CpuCap(String),
+    /// Strefa termiczna ACPI zaczęła chłodzić (nazwa strefy).
+    ThermalZone(String),
+    /// Przerwanie urządzenia przeniesione na inny rdzeń (sterownik).
+    IrqMoved(String),
+    /// Zmiana profilu zarządzania procesorem (nazwa profilu).
+    Profile(String),
 }
 
 /// Program w tle znany z powodowania zacięć, działający w trakcie pomiaru.
@@ -906,6 +944,16 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     if ctx.stopped(start, end, ticks_per_ms) {
         return Cause::Freeze;
     }
+    // Druga runda: zdarzenia systemu wiązane z oknem (z zapasem przed nim).
+    use crate::hitch_more::Mark;
+    let before = |ms: f64| (ms * ticks_per_ms) as i64;
+    let marks = &ctx.more;
+    if marks.mark_near(start, end, before(100.0), |m| *m == Mark::Frozen(pid)).is_some() {
+        return Cause::GameFrozen;
+    }
+    if marks.mark_near(start, end, 0, |m| *m == Mark::Snapshot).is_some() {
+        return Cause::Snapshot;
+    }
     // Pamięć podręczna shaderów: zapis lub odczyt przez grę w tym oknie.
     let shader = || if ctx.shaders_ready(pid, start, end) == Some(true) { Cause::ShaderLoad } else { Cause::Shader };
     if ctx.io.iter().any(|(t, p, _, kind)| *kind == Io::Shader && *p == pid && inside(*t)) {
@@ -934,6 +982,9 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     if ctx.vram_moving(start, end) {
         return Cause::VramMove;
     }
+    if marks.mark_near(start, end, before(1000.0), |m| *m == Mark::VramBudget(pid)).is_some() {
+        return Cause::VramBudget;
+    }
     // Dysk bez odpowiedzi albo urządzenie blokujące sterowniki.
     for m in moments() {
         match m {
@@ -951,11 +1002,28 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     if let Some(p) = ctx.more.hid_scan(start, end, 5) {
         return Cause::DeviceScan(ctx.sched.name(p));
     }
+    // Urządzenie USB: reset albo budzenie z uśpienia w trakcie klatki.
+    if marks.mark_near(start, end, 0, |m| *m == Mark::UsbReset).is_some() {
+        return Cause::Usb("reset".into());
+    }
     // Dziennik Windows: ostrzeżenie albo błąd sprzętu, sterownika, dysku lub
     // programu zapisany w oknie (z zapasem 250 ms - wpis powstaje po fakcie).
     let slack = (250.0 * ticks_per_ms) as i64;
     if let Some(e) = ctx.log.iter().find(|e| e.at >= start - slack && e.at <= end + slack) {
         return Cause::Log(e.label.clone());
+    }
+    // Firmware ACPI albo przydział ciągłej pamięci przez sterownik: co
+    // najmniej 2 ms (1 ms) w oknie.
+    let longest = |want: &dyn Fn(&Mark) -> bool| {
+        ctx.more.marks().iter().filter(|(a, b, m)| *a <= end && start <= *b && want(m)).max_by_key(|(a, b, _)| (*b).min(end) - (*a).max(start)).filter(|(a, b, _)| (*b).min(end) - (*a).max(start) > 0).map(|(a, b, m)| ((((*b).min(end) - (*a).max(start)) as f64 / ticks_per_ms) as f32, m.clone()))
+    };
+    if let Some((t, Mark::Acpi(name))) = longest(&|m| matches!(m, Mark::Acpi(_))) {
+        if t >= 2.0 {
+            return Cause::Acpi(name);
+        }
+    }
+    if longest(&|m| *m == Mark::Alloc).is_some_and(|(t, _)| t >= 1.0) {
+        return Cause::MemoryAlloc;
     }
     // Sterowniki: łączny czas DPC/ISR w oknie co najmniej 2 ms i 20 % klatki.
     let mut by_driver: HashMap<u64, f32> = HashMap::new();
@@ -979,6 +1047,13 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     let scanning: f32 = ctx.scans.iter().map(|s| overlap(s.0, s.1)).sum();
     if scanning >= 5.0 && scanning >= ms * 0.2 {
         return Cause::Antivirus;
+    }
+    // Inny program obniżył priorytet gry (procesor, dysk, pamięć) do 1 s wcześniej.
+    // Tylko główny wątek gry - gry same obniżają priorytet wątków roboczych
+    // i wczytujących dane.
+    let main = ctx.sched.main_thread(pid);
+    if let Some(Mark::Priority(_, _, kind)) = marks.mark_near(start, end, before(1000.0), |m| matches!(m, Mark::Priority(p, t, _) if *p == pid && Some(*t) == main)) {
+        return Cause::GamePriority((*kind).to_owned());
     }
     // Wątek gry czekał na procesor co najmniej 4 ms i łącznie 20 % klatki
     // (przełączenia kontekstu: kto zajmował rdzeń albo budzenie rdzenia).
@@ -1022,6 +1097,10 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
             _ => Cause::SlowDisk,
         };
     }
+    // Zmiana urządzenia dźwięku do 1 s wcześniej (silnik dźwięku gry się przebudowuje).
+    if let Some(Mark::AudioDevice(name)) = marks.mark_near(start, end, before(1000.0), |m| matches!(m, Mark::AudioDevice(_))) {
+        return Cause::AudioDevice(name.clone());
+    }
     // Przejście między oknem gry a innym programem (z zapasem 100 ms).
     let near = (100.0 * ticks_per_ms) as i64;
     if let Some(other) = ctx.moments.iter().filter(|s| s.from <= end + near && start - near <= s.to).find_map(|s| match s.what {
@@ -1035,6 +1114,14 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     // niego wróciły (powiadomienie, nakładka, regulacja głośności).
     if let Some(back) = ctx.more.flip_changed(pid, start, end, near) {
         return Cause::Flip(back);
+    }
+    // Przechwytywanie ekranu rozpoczęte albo zakończone tuż przed klatką.
+    if marks.mark_near(start, end, before(200.0), |m| *m == Mark::Capture).is_some() {
+        return Cause::Capture;
+    }
+    // Skanowanie Wi-Fi w czasie przerwy w sieci.
+    if marks.mark_near(start, end, 0, |m| *m == Mark::WifiScan).is_some() && ctx.net.explains(pid, start, end, ticks_per_ms) {
+        return Cause::WifiScan;
     }
     // Sieć: przerwa w odpowiedziach routera albo ponowne wysyłki gry.
     if ctx.net.explains(pid, start, end, ticks_per_ms) {
@@ -1053,6 +1140,10 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     if hogs().any(|(_, h)| is_antivirus(&h.name) && h.cores >= 0.5) {
         return Cause::Antivirus;
     }
+    // Inny program uruchomił sesję śledzenia zdarzeń.
+    if let Some(Mark::TraceSession(name)) = marks.mark_near(start, end, before(300.0), |m| matches!(m, Mark::TraceSession(_))) {
+        return Cause::TraceSession(name.clone());
+    }
     // Program, który uruchomił się do 2 s przed zacięciem i zajmował co
     // najmniej ćwierć rdzenia (z nazwą zadania Windows, jeśli to zadanie).
     let fresh = (2000.0 * ticks_per_ms) as i64;
@@ -1068,6 +1159,20 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     // Karta zwolniła: hamulec zasilania, temperatura, spowolnienie sprzętowe.
     if let Some(slow) = ctx.more.gpu_slowed(start, end) {
         return Cause::GpuSlow(slow.key().to_owned());
+    }
+    // Przełączenie planu zasilania albo oszczędzania energii do 0,5 s wcześniej.
+    if let Some(m) = marks.mark_near(start, end, before(500.0), |m| matches!(m, Mark::PowerScheme(_) | Mark::EnergySaver)) {
+        return Cause::PowerChange(match m {
+            Mark::PowerScheme(name) => name.clone(),
+            _ => "energy-saver".to_owned(),
+        });
+    }
+    // Ograniczenie procesora przez firmware w chwili zacięcia (od razu, nie po fakcie).
+    if let Some(Mark::CpuCap(kind)) = marks.mark_near(start, end, before(200.0), |m| matches!(m, Mark::CpuCap(_))) {
+        return Cause::CpuCap((*kind).to_owned());
+    }
+    if let Some(Mark::ThermalZone(name)) = marks.mark_near(start, end, before(1000.0), |m| matches!(m, Mark::ThermalZone(_))) {
+        return Cause::ThermalZone(name.clone());
     }
     // Ograniczenie procesora trwa sekundami, więc tłumaczy zacięcie dopiero
     // wtedy, gdy nie ma bliższej przyczyny. Temperatura wygrywa z limitem mocy.
@@ -1085,6 +1190,10 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     }
     if ctx.throttles.iter().any(|(from, to)| touches(*from, *to)) {
         return Cause::Throttle;
+    }
+    // Przerwanie urządzenia przeniesione na inny rdzeń w trakcie klatki.
+    if let Some(Mark::IrqMoved(routine)) = marks.mark_near(start, end, 0, |m| matches!(m, Mark::IrqMoved(_))) {
+        return Cause::IrqMoved(driver(*routine));
     }
     // Sterownik pracował w DPC/ISR co najmniej 1 ms w 100 ms przed długą
     // klatką (analiza DPC/ISR w WPA) - słabszy ślad niż DPC w samym oknie.
@@ -1113,6 +1222,14 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     // Karta liczyła klatkę gry przez co najmniej 70 % zacięcia.
     if own_gpu >= ms * 0.7 {
         return Cause::GpuFrame;
+    }
+    // Urządzenie USB budziło się z uśpienia w trakcie klatki (słaby ślad).
+    if marks.mark_near(start, end, 0, |m| *m == Mark::UsbWake).is_some() {
+        return Cause::Usb("wake".into());
+    }
+    // Zmiana profilu zarządzania procesorem tuż przed klatką (słaby ślad).
+    if let Some(Mark::Profile(name)) = marks.mark_near(start, end, before(200.0), |m| matches!(m, Mark::Profile(_))) {
+        return Cause::Profile(name.clone());
     }
     // Kompozytor pulpitu spóźnił się, a klatki gry szły przez kompozycję.
     if ctx.more.dwm_in(start, end) && ctx.display.modes(pid).is_some_and(|m| m.composed > 0) {
@@ -1568,6 +1685,19 @@ mod sys {
     /// pole Induced od 24 bajtu - spóźnienie wywołane celowo).
     const DWM_CORE: GUID = GUID::from_u128(0x9E9BBA3C_2E38_40CB_99F4_9E8281425164);
     const DWM_GLITCH: u16 = 24;
+    /// Druga runda źródeł (pola sprawdzone w definicjach dostawców Windows).
+    const POWER_SERVICE: GUID = GUID::from_u128(0xCE8DEE0B_D539_4000_B0F8_77BED049C590);
+    const KERNEL_POWER: GUID = GUID::from_u128(0x331C3B3A_2005_44C2_AC5E_77220C37D6B4);
+    const KERNEL_ACPI: GUID = GUID::from_u128(0xC514638F_7723_485B_BCFC_96565D735D4A);
+    const VOLSNAP: GUID = GUID::from_u128(0x67FE2216_727A_40CB_94B2_C02211EDB34A);
+    const WLAN: GUID = GUID::from_u128(0x9580D7DD_0379_4658_9870_D5BE7D52D6DE);
+    const USBHUB3: GUID = GUID::from_u128(0xAC52AD17_CC01_4F85_8DF5_4DCE4333C99B);
+    const USBXHCI: GUID = GUID::from_u128(0x30E1D284_5D88_459C_83FD_6345B39B19EC);
+    const EVENT_TRACING: GUID = GUID::from_u128(0xB675EC37_BDB6_4648_BC92_F3FDC74D3CA2);
+    const IRQ_STEERING: GUID = GUID::from_u128(0x951B41EA_C830_44DC_A671_E2C9958809B8);
+    const KERNEL_MEMORY: GUID = GUID::from_u128(0xD1D93EF7_E1F2_4F45_9943_03D245FE6C00);
+    /// Microsoft-Windows-Audio: domyślne urządzenie (58, 64) i stan urządzenia (65).
+    const AUDIO_DEVICE: [u16; 3] = [58, 64, 65];
 
     /// Układ pól zdarzenia TraceLogging: wszystkie mają numer 0, więc
     /// rozróżniamy je po opisie pól dołączonym do zdarzenia.
@@ -1781,6 +1911,86 @@ mod sys {
         &PRESENTERS[(tid / 4) as usize % PRESENTERS.len()]
     }
 
+    /// Zdarzenia drugiej rundy przyczyn; `Some` - zdarzenie obsłużone.
+    fn second_round(h: &windows::Win32::System::Diagnostics::Etw::EVENT_HEADER, id: u16, data: &[u8], collector: &Mutex<Collector>) -> Option<()> {
+        use crate::hitch_more::{counted_utf16, zstr_utf16, Mark};
+        let p = h.ProviderId;
+        let at = h.TimeStamp;
+        let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+        let ticks = |ms: f64| if per_tick > 0.0 { (ms / per_tick) as i64 } else { 0 };
+        let with = |f: &mut dyn FnMut(&mut crate::hitch_more::More)| {
+            if let Ok(mut c) = collector.lock() {
+                f(&mut c.context.more);
+            }
+        };
+        if p == POWER_SERVICE {
+            if let (12, Some((path, _))) = (id, zstr_utf16(data, 0)) {
+                let name = crate::hitch_more::file_name(&path);
+                with(&mut |m| m.mark(at, at, Mark::PowerScheme(name.clone())));
+            }
+        } else if p == KERNEL_POWER {
+            match id {
+                148 => with(&mut |m| m.mark(at, at, Mark::EnergySaver)),
+                114 | 144 => {
+                    let name = counted_utf16(data, 0).map(|s| s.0).unwrap_or_default();
+                    with(&mut |m| m.mark(at, at, Mark::ThermalZone(name.clone())));
+                }
+                _ => {}
+            }
+        } else if p == KERNEL_ACPI {
+            let (name, next) = counted_utf16(data, 0)?;
+            match id {
+                // Metoda ACPI: nazwa, stan (u16), czas wykonania (u64, 100 ns).
+                7 => {
+                    let elapsed = u64_at(data, next + 2)?;
+                    let ms = elapsed as f64 / 10_000.0;
+                    if (1.0..10_000.0).contains(&ms) {
+                        with(&mut |m| m.mark(at - ticks(ms), at, Mark::Acpi(name.clone())));
+                    }
+                }
+                9 if data.get(next).is_some_and(|t| *t < 100) => with(&mut |m| m.mark(at, at, Mark::ThermalZone(name.clone()))),
+                _ => {}
+            }
+        } else if p == VOLSNAP {
+            with(&mut |m| m.span(1, 0, at, id == 1024, || Mark::Snapshot));
+        } else if p == WLAN {
+            let key = u64_at(data, 0).unwrap_or(0);
+            with(&mut |m| m.span(2, key, at, id == 20022, || Mark::WifiScan));
+        } else if p == USBHUB3 {
+            let key = u64_at(data, 0).unwrap_or(0);
+            match id {
+                51 | 52 => with(&mut |m| m.span(3, key, at, id == 51, || Mark::UsbWake)),
+                _ => with(&mut |m| m.mark(at, at, Mark::UsbReset)),
+            }
+        } else if p == USBXHCI {
+            let key = u64_at(data, 0).unwrap_or(0);
+            match id {
+                16 | 17 => with(&mut |m| m.span(4, key, at, id == 16, || Mark::UsbWake)),
+                28 | 29 => with(&mut |m| m.span(5, key, at, id == 28, || Mark::UsbReset)),
+                _ => with(&mut |m| m.mark(at, at, Mark::UsbReset)),
+            }
+        } else if p == EVENT_TRACING {
+            // Sesja (10): GUID, tryb (u32), nazwa; dostawca (14): GUID, nazwa sesji.
+            let (name, _) = zstr_utf16(data, if id == 10 { 20 } else { 16 })?;
+            if !name.starts_with("TuneCenter") {
+                with(&mut |m| m.mark(at, at, Mark::TraceSession(name.clone())));
+            }
+        } else if p == IRQ_STEERING {
+            // Gsiv, Group, NewTarget, OldTarget, Vector, ServiceRoutine.
+            let routine = u64_at(data, 26)?;
+            with(&mut |m| m.mark(at, at, Mark::IrqMoved(routine)));
+        } else if p == KERNEL_MEMORY {
+            let us = u64_at(data, 0)?;
+            if (1000..10_000_000).contains(&us) {
+                let ms = us as f64 / 1000.0;
+                with(&mut |m| m.mark(at - ticks(ms), at, Mark::Alloc));
+            }
+        } else {
+            return None;
+        }
+        Some(())
+    }
+
     unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
         let r = unsafe { &*record };
         if r.UserContext.is_null() {
@@ -1837,6 +2047,11 @@ mod sys {
                 if let Ok(mut c) = collector.lock() {
                     c.context.audio_gap(h.TimeStamp);
                 }
+            } else if AUDIO_DEVICE.contains(&id) {
+                let name = if id == 65 { crate::hitch_more::zstr_utf16(data, 0).map(|s| s.0).unwrap_or_default() } else { String::new() };
+                if let Ok(mut c) = collector.lock() {
+                    c.context.more.mark(h.TimeStamp, h.TimeStamp, crate::hitch_more::Mark::AudioDevice(name));
+                }
             }
             return;
         }
@@ -1872,6 +2087,22 @@ mod sys {
 
         // Start procesów i biblioteki wczytywane przez procesy.
         if h.ProviderId == KERNEL_PROCESS {
+            if matches!(id, 7 | 9 | 10 | 11) {
+                use crate::hitch_more::Mark;
+                let mark = match (id, u32_at(data, 0), data.get(8), data.get(9)) {
+                    (11, Some(pid), ..) => Some(Mark::Frozen(pid)),
+                    (_, Some(pid), Some(old), Some(new)) if new < old => Some(Mark::Priority(pid, u32_at(data, 4).unwrap_or(0), match id { 7 => "cpu", 9 => "page", _ => "io" })),
+                    _ => None,
+                };
+                // Tylko procesy, które oddają klatki (gra) - Windows zmienia
+                // priorytety wątków wszystkich programów setki razy na sekundę.
+                if let (Some(mark), Some(pid), Ok(mut c)) = (mark, u32_at(data, 0), collector.lock()) {
+                    if c.procs.contains_key(&pid) {
+                        c.context.more.mark(h.TimeStamp, h.TimeStamp, mark);
+                    }
+                }
+                return;
+            }
             let pid = match id {
                 PROCESS_START => u32_at(data, 0),
                 IMAGE_LOAD => u32_at(data, 16),
@@ -1920,6 +2151,18 @@ mod sys {
                 }
             }
             return;
+        }
+        // Utworzenie obrazu gry (10) i przebudowa (45): tryb hybrydowy -
+        // klatki kopiowane z karty, która liczy, do karty podłączonej do ekranu.
+        if h.ProviderId == DXGI && (id == 10 || id == 45) {
+            if let Some(mode) = event_layout(r).and_then(|l| l.uint(data, "HybridPresentMode")) {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.more.hybrid_mode(h.ProcessId, mode as u32);
+                }
+            }
+            if id == 10 {
+                return;
+            }
         }
         if h.ProviderId == DXGI && DXGI_SWAP.contains(&id) {
             if let Ok(mut c) = collector.lock() {
@@ -1995,6 +2238,26 @@ mod sys {
                 }
                 return;
             }
+            // Pełny ekran wyłączny (jak w PresentMon): paczka Present gry (178,
+            // SubmitSequence, bPresent) i przerwanie VSync (17, FlipFenceId -
+            // numer wysyłki w starszych 32 bitach).
+            if id == 178 || id == 17 {
+                let Some(layout) = event_layout(r) else { return };
+                let field = |name: &str| layout.uint(data, name);
+                if let Ok(mut c) = collector.lock() {
+                    if id == 178 {
+                        let legacy = c.context.display.modes(h.ProcessId).is_some_and(|m| m.legacy > 0);
+                        if let (true, Some(seq), Some(1..)) = (legacy, field("SubmitSequence"), field("bPresent")) {
+                            c.context.flips.legacy_submitted(seq as u32, h.ProcessId);
+                        }
+                    } else if let Some(fence) = field("FlipFenceId").filter(|f| *f != 0) {
+                        if let Some((pid, at)) = c.context.flips.legacy_shown((fence >> 32) as u32, h.TimeStamp) {
+                            c.context.on_screen(pid, at);
+                        }
+                    }
+                }
+                return;
+            }
             if DXGKRNL_SHOWN.contains(&id) {
                 for seq in crate::frame_flow::completed(data) {
                     if let Ok(mut c) = collector.lock() {
@@ -2021,6 +2284,23 @@ mod sys {
                     let ticks = |ms: f64| if c.ms_per_tick > 0.0 { (ms / c.ms_per_tick) as i64 } else { 0 };
                     let (from, to) = (h.TimeStamp - ticks(2500.0), h.TimeStamp + ticks(2500.0));
                     c.context.moment(from, to, crate::hitch_events::Moment::GpuReset);
+                }
+                return;
+            }
+            // Budżet pamięci karty procesu (366) i przechwytywanie ekranu (192, 193).
+            if id == 366 {
+                if let (Some(new), Some(old), Some(pid)) = (u64_at(data, 0), u64_at(data, 8), u32_at(data, 24)) {
+                    if new < old {
+                        if let Ok(mut c) = collector.lock() {
+                            c.context.more.mark(h.TimeStamp, h.TimeStamp, crate::hitch_more::Mark::VramBudget(pid));
+                        }
+                    }
+                }
+                return;
+            }
+            if matches!(id, 192 | 193) {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.more.mark(h.TimeStamp, h.TimeStamp, crate::hitch_more::Mark::Capture);
                 }
                 return;
             }
@@ -2078,8 +2358,31 @@ mod sys {
             return;
         }
         if h.ProviderId == PROCESSOR_POWER {
+            use crate::hitch_more::Mark;
             if let Ok(mut c) = collector.lock() {
                 c.context.raw[2] += 1;
+                match id {
+                    46..=48 => {
+                        if let Some(cap) = u32_at(data, 3).filter(|c| *c < 100) {
+                            let _ = cap;
+                            let kind = match id { 46 => "platform", 47 => "bios", _ => "thermal" };
+                            c.context.more.mark(h.TimeStamp, h.TimeStamp, Mark::CpuCap(kind));
+                        }
+                    }
+                    103 => {
+                        if let Some((name, at)) = crate::hitch_more::zstr_utf16(data, 0) {
+                            if let Some(id) = data.get(at) {
+                                c.context.more.profile_name(*id, name);
+                            }
+                        }
+                    }
+                    104 => {
+                        if let Some(next) = data.get(1) {
+                            c.context.more.profile_changed(h.TimeStamp, *next);
+                        }
+                    }
+                    _ => {}
+                }
                 if let (POWER_LONG_CAP, Some(secs)) = (id, u32_at(data, 3)) {
                     if c.ms_per_tick > 0.0 && secs <= 86_400 {
                         let ticks = (secs as f64 * 1000.0 / c.ms_per_tick) as i64;
@@ -2311,6 +2614,9 @@ mod sys {
                     }
                 }
             }
+        } else if h.ProviderId != PERF_INFO {
+            // Druga runda źródeł - tu trafiają już tylko rzadkie zdarzenia.
+            let _ = second_round(h, id, data, collector);
         }
     }
 
@@ -2368,7 +2674,7 @@ mod sys {
             // Zasilanie procesora: tylko ostrzeżenia z kanału systemowego -
             // bez słowa kluczowego dostawca wysyła tysiące zdarzeń na sekundę.
             for (provider, level, keywords) in
-                [(D3D12, 4u8, D3D12_KEYWORDS), (PROCESSOR_POWER, 3, 0x8000_0000_0000_0000), (ANTIMALWARE, 4, 0)]
+                [(D3D12, 4u8, D3D12_KEYWORDS), (ANTIMALWARE, 4, 0)]
             {
                 let _ = unsafe { EnableTraceEx2(handle, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, level, keywords, 0, 0, None) };
             }
@@ -2378,10 +2684,32 @@ mod sys {
             // Bez filtra numerów przychodziłby każdy pakiet - wtedy wcale.
             let _ = enable_ids(handle, &KERNEL_NETWORK, NETWORK_KEYWORDS, &NETWORK_RESENT);
             let _ = enable_ids(handle, &STORPORT, STORPORT_KEYWORDS, &[STORPORT_DONE]);
-            let _ = enable_ids(handle, &AUDIO, AUDIO_KEYWORDS, &AUDIO_GAPS);
-            let _ = enable_ids(handle, &KERNEL_PROCESS, PROCESS_KEYWORDS, &[PROCESS_START, IMAGE_LOAD]);
-            let _ = enable_ids(handle, &TASK_SCHEDULER, 0, &[TASK_PROCESS]);
-            let _ = enable_ids(handle, &DWM_CORE, 0, &[DWM_GLITCH]);
+            let audio: Vec<u16> = AUDIO_GAPS.iter().chain(&AUDIO_DEVICE).copied().collect();
+            let _ = enable_ids(handle, &AUDIO, AUDIO_KEYWORDS | 0x4000_0000_0000_0000, &audio);
+            // Zasilanie procesora: ostrzeżenie o ograniczeniu (37), limity w
+            // chwili startu (46-48), profile (103, 104) - tylko te numery.
+            let _ = enable_ids(handle, &PROCESSOR_POWER, 0x8000_0000_0000_0000 | 0x2 | 0x40, &[POWER_LONG_CAP, 46, 47, 48, 103, 104]);
+            let _ = unsafe { EnableTraceEx2(handle, &PROCESSOR_POWER, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 4, 0x40, 0, 0, None) };
+            // Tylko słowa kluczowe tych zdarzeń (z definicji dostawców):
+            // wszystkie naraz włączyłyby kosztowne śledzenie w całym systemie.
+            const CHANNEL: u64 = 0x8000_0000_0000_0000;
+            for (provider, keywords, ids) in [
+                (POWER_SERVICE, 0u64, &[12u16][..]),
+                (KERNEL_POWER, 0x829, &[148, 114, 144]),
+                (KERNEL_ACPI, 0x3, &[7, 9]),
+                (VOLSNAP, CHANNEL, &[1024, 1025]),
+                (WLAN, 0x4000_0000_0020, &[20022, 20023]),
+                (USBHUB3, 0x4409, &[51, 52, 62, 64, 65, 66, 120, 121, 122]),
+                (USBXHCI, 0x4000_0000_1009, &[16, 17, 28, 29, 30]),
+                (EVENT_TRACING, 0x430, &[10, 14]),
+                (IRQ_STEERING, 0x1, &[6]),
+                (KERNEL_MEMORY, 0x200, &[10, 11]),
+            ] {
+                let _ = enable_ids(handle, &provider, keywords, ids);
+            }
+            let _ = enable_ids(handle, &KERNEL_PROCESS, PROCESS_KEYWORDS | 0x80 | 0x100 | 0x200, &[PROCESS_START, IMAGE_LOAD, 7, 9, 10, 11]);
+            let _ = enable_ids(handle, &TASK_SCHEDULER, 0x8000_0000_0000_0000, &[TASK_PROCESS]);
+            let _ = enable_ids(handle, &DWM_CORE, 0x8000_0000_0000_0004, &[DWM_GLITCH]);
             // Gry z NVIDIA Reflex: znaczniki opóźnienia (włączenie dostawcy
             // uruchamia w grze wysyłanie sygnałów wejścia, jak w FrameView).
             let _ = unsafe { EnableTraceEx2(handle, &PCL, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, u64::MAX, 0, 0, None) };
@@ -2429,6 +2757,8 @@ mod sys {
             let collector = Arc::new(Mutex::new(Collector::new(per_tick)));
             if let Ok(mut c) = collector.lock() {
                 c.context.period_ms = crate::stutter::refresh_period_ms().unwrap_or(0.0);
+                let period = c.context.period_ms;
+                c.context.latency.set_period(period);
             }
             let mut trace = Self { collector, sessions: Vec::new(), watch: None };
             let (handle, consumer) = open(FRAMES, &trace.collector)?;
@@ -2525,6 +2855,8 @@ pub struct Live {
     /// Co ograniczało grę: karta, procesor albo limit FPS.
     pub limits: Option<crate::frame_flow::Limits>,
     /// Część czasu głównego wątku gry na rdzeniach dla gry (P albo blok L3).
+    /// Obraz gry kopiowany między kartami (DXGI HybridPresentMode).
+    pub hybrid: Option<u32>,
     pub on_cores: Option<f32>,
     /// Programy w tle znane z powodowania zacięć, działające w trakcie pomiaru.
     pub background: Vec<BackgroundApp>,
@@ -2817,6 +3149,7 @@ impl Meter {
             live.on_cores = live.pid.and_then(|pid| c.context.sched.on_cores(pid, crate::irq::game_cpus()?, 1.0 / c.ms_per_tick));
             live.limits = live.pid.and_then(|pid| c.limits(pid));
             live.latency = live.pid.and_then(|pid| c.context.latency.summary(pid));
+            live.hybrid = live.pid.and_then(|pid| c.context.more.hybrid_of(pid));
         }
         let mut game_dir = String::new();
         if let Some((_, exe)) = processes.iter().find(|(pid, _)| Some(*pid) == live.pid) {
@@ -4060,6 +4393,63 @@ mod event_cause_tests {
     }
 
     #[test]
+    fn second_round_causes_in_classification() {
+        use crate::hitch_more::Mark;
+        let run = |f: &dyn Fn(&mut Context)| {
+            let mut ctx = Context::default();
+            f(&mut ctx);
+            classify((1000, 100.0), 0.0, 7, &ctx, 1.0, &|r| format!("drv{r}"))
+        };
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::Frozen(7))), Cause::GameFrozen);
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::Frozen(8))), Cause::Unknown);
+        assert_eq!(run(&|c| c.more.span(1, 0, 500, true, || Mark::Snapshot)), Cause::Unknown);
+        assert_eq!(
+            run(&|c| {
+                c.more.span(1, 0, 500, true, || Mark::Snapshot);
+                c.more.span(1, 0, 1500, false, || Mark::Snapshot);
+            }),
+            Cause::Snapshot
+        );
+        assert_eq!(run(&|c| c.more.mark(300, 300, Mark::AudioDevice("Słuchawki".into()))), Cause::AudioDevice("Słuchawki".into()));
+        // ACPI: 5 ms w oknie - tak, 1 ms - za mało.
+        assert_eq!(run(&|c| c.more.mark(950, 955, Mark::Acpi("_GPE._L02".into()))), Cause::Acpi("_GPE._L02".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 951, Mark::Acpi("_GPE._L02".into()))), Cause::Unknown);
+        assert_eq!(run(&|c| c.more.mark(990, 990, Mark::VramBudget(7))), Cause::VramBudget);
+        // Priorytet: tylko główny wątek gry (70), nie wątek roboczy (71).
+        let main = |c: &mut Context| {
+            for _ in 0..5 {
+                c.sched.presented(7, 70);
+            }
+        };
+        assert_eq!(
+            run(&|c| {
+                main(c);
+                c.more.mark(990, 990, Mark::Priority(7, 70, "io"));
+            }),
+            Cause::GamePriority("io".into())
+        );
+        assert_eq!(
+            run(&|c| {
+                main(c);
+                c.more.mark(990, 990, Mark::Priority(7, 71, "io"));
+            }),
+            Cause::Unknown
+        );
+        assert_eq!(run(&|c| c.more.mark(900, 900, Mark::PowerScheme("Cortex.exe".into()))), Cause::PowerChange("Cortex.exe".into()));
+        assert_eq!(run(&|c| c.more.mark(990, 990, Mark::CpuCap("bios"))), Cause::CpuCap("bios".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::IrqMoved(5))), Cause::IrqMoved("drv5".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::UsbReset)), Cause::Usb("reset".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 950, Mark::TraceSession("EDR".into()))), Cause::TraceSession("EDR".into()));
+        assert_eq!(
+            run(&|c| {
+                c.more.profile_name(12, "GameMode".into());
+                c.more.profile_changed(950, 12);
+            }),
+            Cause::Profile("GameMode".into())
+        );
+    }
+
+    #[test]
     fn more_causes_survive_the_history_file() {
         for c in [
             Cause::GpuSlow("thermal".into()),
@@ -4075,6 +4465,22 @@ mod event_cause_tests {
             Cause::MouseFlood,
             Cause::CoarseTimer,
             Cause::DeviceScan("steam.exe".into()),
+            Cause::GameFrozen,
+            Cause::Snapshot,
+            Cause::AudioDevice(String::new()),
+            Cause::Acpi("_GPE._L02".into()),
+            Cause::MemoryAlloc,
+            Cause::Usb("wake".into()),
+            Cause::VramBudget,
+            Cause::Capture,
+            Cause::WifiScan,
+            Cause::GamePriority("cpu".into()),
+            Cause::TraceSession("x".into()),
+            Cause::PowerChange("energy-saver".into()),
+            Cause::CpuCap("thermal".into()),
+            Cause::ThermalZone("TZ0".into()),
+            Cause::IrqMoved("ndis.sys".into()),
+            Cause::Profile("Eco".into()),
         ] {
             let json = serde_json::to_string(&c).unwrap();
             assert_eq!(serde_json::from_str::<Cause>(&json).unwrap(), c);

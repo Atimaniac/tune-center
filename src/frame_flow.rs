@@ -33,6 +33,8 @@ pub struct Flips {
     pending: VecDeque<Submitted>,
     /// Klatki pokazane, zanim Windows zgłosił stan ramki.
     done: VecDeque<((u64, u32, u64), i64)>,
+    /// Pełny ekran wyłączny: numer wysyłki paczki Present i proces.
+    legacy: VecDeque<(u32, u32)>,
 }
 
 impl Flips {
@@ -67,6 +69,23 @@ impl Flips {
         out
     }
 
+    /// Pełny ekran wyłączny: proces `pid` wysłał paczkę Present z numerem `seq`.
+    pub fn legacy_submitted(&mut self, seq: u32, pid: u32) {
+        if self.legacy.len() >= PENDING {
+            self.legacy.pop_front();
+        }
+        self.legacy.push_back((seq, pid));
+    }
+
+    /// Przerwanie VSync z numerem wysyłki `seq` (pełny ekran wyłączny):
+    /// proces, którego klatka weszła na ekran.
+    pub fn legacy_shown(&mut self, seq: u32, at: i64) -> Option<(u32, i64)> {
+        let i = self.legacy.iter().position(|l| l.0 == seq)?;
+        // Starsze wysyłki już nie przyjdą (zastąpione).
+        let (_, pid) = self.legacy.drain(..=i).last()?;
+        Some((pid, at))
+    }
+
     /// Karta pokazała wysyłkę `seq`.
     pub fn shown(&mut self, seq: u32, at: i64) -> Option<(u32, i64)> {
         let i = self.pending.iter().position(|p| p.seq == seq)?;
@@ -91,6 +110,23 @@ pub fn completed(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
     let count_at = 12 + planes * 8 + 8;
     let count = u32_at(count_at).unwrap_or(0).min(64) as usize;
     (0..count).filter_map(move |i| data.get(count_at + 4 + i * 8 + 4..count_at + 4 + i * 8 + 8).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes))
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_fullscreen_flips() {
+        let mut f = Flips::default();
+        f.legacy_submitted(10, 7);
+        f.legacy_submitted(11, 7);
+        f.legacy_submitted(12, 7);
+        assert_eq!(f.legacy_shown(11, 500), Some((7, 500)));
+        // Wysyłka 10 była zastąpiona przez 11 - już jej nie ma.
+        assert_eq!(f.legacy_shown(10, 600), None);
+        assert_eq!(f.legacy_shown(12, 700), Some((7, 700)));
+    }
 }
 
 // --------------------------- szarpanie ----------------------------------------

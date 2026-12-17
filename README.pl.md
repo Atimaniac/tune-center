@@ -147,7 +147,10 @@ nie ma żaden znany nam darmowy program:
 - **Gry spowolnione przez Windows** - Naprawa znajduje gry, którym system po
   kilku awariach na stałe włączył wolniejszą pamięć (Fault Tolerant Heap),
   i kilkanaście kolejnych szkodliwych pozostałości po programach do
-  "optymalizacji".
+  "optymalizacji". Sprawdza też ustawienia zapisane dla pojedynczych gier: gra
+  wymuszona na karcie oszczędzającej energię, wyłączona optymalizacja gier w
+  oknie (Windows 11), wyłączone optymalizacje pełnego ekranu i tryby zgodności
+  (np. Windows 7) - naprawa usuwa tylko tę jedną opcję, z kopią zapasową.
 - **Testy sprzętu** (TUNE) - prawdziwa częstotliwość myszy i zgubione raporty,
   opóźnienie internetu pod obciążeniem (serwery Cloudflare, do 360 MB w każdą
   stronę, tylko po kliknięciu Start), szukanie błędów pamięci karty po
@@ -901,9 +904,13 @@ PC Latency, klatka → ekran albo Present → ekran), ze zmianą w procentach
 ## TUNE - Test ustawień (Tune Mark)
 
 Sprawdza, czy ustawienie ze strony System naprawdę coś zmienia na tym
-komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie 4 razy
-naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą (naprzemienność
-usuwa wpływ nagrzewania, dwa przebiegi wariantu pokazują rozrzut). Gdy
+komputerze. Dla każdego wybranego ustawienia, po przebiegu rozgrzewkowym, test
+Tune Mark biegnie 6 razy w parach ABBA: bez zmiany, ze zmianą | ze zmianą, bez
+zmiany | bez zmiany, ze zmianą (kolejność usuwa wpływ nagrzewania). Wynik to
+różnica średnich z przebiegów z 95-procentowym przedziałem ufności (bootstrap
+po parach); gdy przedział obejmuje zero, program pisze „brak dowiedzionego
+efektu”, a zmniejszy od progu - „poniżej progu”. Obok średniej porównuje 95.
+percentyl czasu klatki. Gdy
 zalecana wartość jest już ustawiona, test sprawdza powrót do oryginału. Po
 każdym przebiegu ze zmianą i po teście ustawienie wraca do stanu sprzed
 testu. Testowane są tylko ustawienia działające bez restartu (bez sieci,
@@ -1152,9 +1159,28 @@ Kafelek **Opóźnienie** (i kolumna w historii):
   oddana przed tą chwilą). Zmieniają to m.in. Low Latency, limit FPS, V-Sync
   i tryb okna.
 
-W pełnym ekranie wyłącznym Windows nie zgłasza wyświetlenia klatki - wtedy
-jest tylko część do Present. Historia porównuje opóźnienie z poprzednim
+W pełnym ekranie wyłącznym chwilę wyświetlenia program łączy, jak PresentMon,
+z paczki Present gry i przerwania VSync z tym samym numerem wysyłki (DxgKrnl).
+Historia porównuje opóźnienie z poprzednim
 pomiarem tej samej gry tą samą miarą.
+
+Pod kafelkami program pokazuje też:
+
+- **kolejkę klatek i ogranicznik** - czas spędzony przez grę w wywołaniu
+  Present (ponad pół klatki: limit FPS albo V-Sync poza grą, który czeka już
+  po odczycie myszy) i czekanie klatki między Present a ekranem (co najmniej
+  dwie klatki przy karcie zajętej cały czas: pełna kolejka; w grze z Reflex -
+  „Reflex wygląda na wyłączony”, bo znaczniki są wysyłane także przy
+  wyłączonym Reflex),
+- **zmienne odświeżanie (VRR)** - czy klatki wolniejsze niż odświeżanie
+  trafiały na ekran w dowolnej chwili (G-SYNC / FreeSync albo wyłączony V-Sync,
+  wtedy z rwaniem obrazu), czy na pełne odświeżenia, oraz ile klatek było
+  szybszych niż odświeżanie,
+- **generowanie klatek** - w grach z Reflex: ile klatek liczy sama gra wobec
+  tych na ekranie (DLSS Frame Generation, Smooth Motion); porady o kolejce
+  liczą się wtedy od klatek gry,
+- **kopiowanie obrazu między kartami** - gdy Windows zgłosi tryb hybrydowy
+  (laptop bez przełącznika MUX, monitor w złączu płyty).
 
 Wiersz **Obraz** mówi, jak klatki gry trafiały na ekran (zdarzenia Windows
 o ramkach pulpitu, Win32k i DxgKrnl): **bezpośrednio** (flip niezależny -
@@ -1296,6 +1322,23 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
   klatki, w większości na rdzeniach energooszczędnych,
 - **sama gra: logika / wysyłanie renderowania, Present (Reflex)** - w grach z
   NVIDIA Reflex etap klatki, który zajął co najmniej pół zacięcia,
+- **gra zamrożona przez inny program**, **obniżony priorytet procesora / dysku
+  / pamięci gry** - zdarzenia procesów Windows,
+- **migawka dysku (VSS) wstrzymała zapisy** - punkt przywracania, kopia,
+  instalator,
+- **zmiana urządzenia dźwięku** - np. słuchawki Bluetooth w trybie z
+  mikrofonem; silnik dźwięku gry przebudowuje się do 300 ms,
+- **firmware ACPI: metoda (nazwa)** - kod BIOS-u wykonywany co najmniej 2 ms
+  (zdarzenia ACPI wysyła głównie część laptopów),
+- **sterownik przydzielał pamięć RAM**, **reset / budzenie urządzenia USB**,
+- **Windows obciął grze pamięć karty** - wcześniejszy objaw niż brak VRAM,
+- **przechwytywanie ekranu**, **skanowanie Wi-Fi** (gdy była przerwa w sieci),
+- **program uruchomił śledzenie zdarzeń**, **(program) zmienił plan
+  zasilania**, **oszczędzanie energii Windows**,
+- **ograniczenie procesora przez firmware** (temperatura, BIOS, platforma) i
+  **strefa termiczna ACPI chłodzi** - w chwili startu ograniczenia,
+- **przerwanie przeniesione na inny rdzeń**, **zmiana profilu procesora** -
+  słabe ślady, wskazywane na końcu,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
 
 Zajęcie procesora przez programy, pamięć i powód ograniczenia procesora

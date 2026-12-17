@@ -88,6 +88,63 @@ fn stage_of(marker: u64) -> Option<(Stage, bool)> {
 }
 
 const CAP: usize = 200_000;
+
+/// Zdarzenie systemu, które może zatrzymać grę (druga runda przyczyn).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Inny program przełączył plan zasilania (ścieżka programu).
+    PowerScheme(String),
+    /// Oszczędzanie energii Windows włączone albo wyłączone.
+    EnergySaver,
+    /// Strefa termiczna ACPI (płyta, laptop) zaczęła chłodzić procesor.
+    ThermalZone(String),
+    /// Metoda firmware ACPI (nazwa) wykonywana przez `ms`.
+    Acpi(String),
+    /// Proces zamrożony (np. przez inny program).
+    Frozen(u32),
+    /// Priorytet wątku obniżony: proces, wątek, rodzaj ("cpu", "io", "page").
+    Priority(u32, u32, &'static str),
+    /// Zmiana domyślnego urządzenia dźwięku albo jego stanu (nazwa).
+    AudioDevice(String),
+    /// Migawka VSS wstrzymała zapisy na dyskach.
+    Snapshot,
+    /// Windows obciął budżet pamięci karty procesu.
+    VramBudget(u32),
+    /// Przechwytywanie ekranu (duplikacja) rozpoczęte albo zakończone.
+    Capture,
+    /// Skanowanie sieci Wi-Fi.
+    WifiScan,
+    /// Urządzenie USB budziło się z uśpienia.
+    UsbWake,
+    /// Reset portu, huba albo kontrolera USB.
+    UsbReset,
+    /// Ograniczenie procesora: "thermal" (strefa), "bios" (_PPC), "platform" (PCC).
+    CpuCap(&'static str),
+    /// Inny program uruchomił sesję śledzenia zdarzeń (nazwa sesji).
+    TraceSession(String),
+    /// Zmiana profilu zarządzania procesorem (nazwa profilu).
+    Profile(String),
+    /// Przerwanie urządzenia przeniesione na inny rdzeń (adres procedury).
+    IrqMoved(u64),
+    /// Sterownik długo przydzielał ciągłą pamięć fizyczną.
+    Alloc,
+}
+
+/// Licznik długości (u16, znaki) i napis UTF-16 od `at`; zwraca napis i
+/// miejsce za nim.
+pub fn counted_utf16(data: &[u8], at: usize) -> Option<(String, usize)> {
+    let n = u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as usize;
+    let bytes = data.get(at + 2..at + 2 + n * 2)?;
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    Some((String::from_utf16_lossy(&units), at + 2 + n * 2))
+}
+
+/// Napis UTF-16 zakończony zerem od `at`; zwraca napis i miejsce za zerem.
+pub fn zstr_utf16(data: &[u8], at: usize) -> Option<(String, usize)> {
+    let units: Vec<u16> = data.get(at..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let next = at + units.len() * 2 + 2;
+    (next <= data.len()).then(|| (String::from_utf16_lossy(&units), next))
+}
 /// Odczytów myszy jest do 8000 na sekundę.
 const MOUSE_CAP: usize = 2_000_000;
 
@@ -115,6 +172,16 @@ pub struct More {
     stages: Vec<(i64, i64, u32, Stage)>,
     /// Otwarte etapy (proces, etap) -> początek.
     stage_open: HashMap<(u32, u8), i64>,
+    /// Zdarzenia systemu: od, do, rodzaj.
+    marks: Vec<(i64, i64, Mark)>,
+    /// Rozpoczęte, niezakończone okresy (migawka VSS, skanowanie Wi-Fi,
+    /// budzenie urządzenia USB) - klucz i początek.
+    open: HashMap<(u8, u64), i64>,
+    /// Nazwy profili zarządzania procesorem.
+    profiles: HashMap<u8, String>,
+    /// Tryb hybrydowy obrazu procesu (DXGI HybridPresentMode: 1, 2 - kopia
+    /// z karty, która liczy, do karty, która wyświetla).
+    hybrid: HashMap<u32, u32>,
 }
 
 /// Nazwa pliku z pełnej ścieżki.
@@ -236,6 +303,51 @@ impl More {
                 push_recent(&mut self.stages, (from, at, pid, stage), MOUSE_CAP);
             }
         }
+    }
+
+    /// Zdarzenie od `from` do `to`.
+    pub fn mark(&mut self, from: i64, to: i64, what: Mark) {
+        push_recent(&mut self.marks, (from, to.max(from), what), CAP);
+    }
+
+    /// Początek (`start`) albo koniec okresu `kind` dla obiektu `key`;
+    /// koniec zapisuje zdarzenie `what` na cały okres.
+    pub fn span(&mut self, kind: u8, key: u64, at: i64, start: bool, what: impl FnOnce() -> Mark) {
+        if start {
+            if self.open.len() < 4096 {
+                self.open.insert((kind, key), at);
+            }
+        } else if let Some(from) = self.open.remove(&(kind, key)) {
+            self.mark(from, at, what());
+        }
+    }
+
+    pub fn hybrid_mode(&mut self, pid: u32, mode: u32) {
+        if self.hybrid.len() < 1000 {
+            self.hybrid.insert(pid, mode);
+        }
+    }
+
+    /// Obraz gry kopiowany między kartami (laptop bez przełącznika MUX).
+    pub fn hybrid_of(&self, pid: u32) -> Option<u32> {
+        self.hybrid.get(&pid).copied().filter(|m| *m != 0)
+    }
+
+    pub fn profile_name(&mut self, id: u8, name: String) {
+        if self.profiles.len() < 256 {
+            self.profiles.insert(id, name);
+        }
+    }
+
+    pub fn profile_changed(&mut self, at: i64, id: u8) {
+        let name = self.profiles.get(&id).cloned().unwrap_or_else(|| format!("#{id}"));
+        self.mark(at, at, Mark::Profile(name));
+    }
+
+    /// Pierwsze zdarzenie spełniające `want`, które zachodzi na okno
+    /// `start - before ..= end`.
+    pub fn mark_near(&self, start: i64, end: i64, before: i64, want: impl Fn(&Mark) -> bool) -> Option<&Mark> {
+        self.marks.iter().filter(|(a, b, _)| *a <= end && start - before <= *b).map(|m| &m.2).find(|m| want(m))
     }
 
     /// Powód spowolnienia karty w oknie `start..=end`.
@@ -444,6 +556,17 @@ mod tests {
     }
 
     #[test]
+    fn event_strings() {
+        let mut d: Vec<u8> = 3u16.to_le_bytes().to_vec();
+        d.extend("_L2".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        d.extend([1, 0]);
+        assert_eq!(counted_utf16(&d, 0), Some(("_L2".to_owned(), 8)));
+        let z: Vec<u8> = "C:\\a.exe".encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).chain([7, 0, 0, 0]).collect();
+        assert_eq!(zstr_utf16(&z, 0), Some(("C:\\a.exe".to_owned(), 18)));
+        assert_eq!(counted_utf16(&[9, 0, 1], 0), None);
+    }
+
+    #[test]
     fn vsync_and_timer_patterns() {
         let period = 1000.0 / 60.0;
         assert!(vsync_rounded(33.4, 16.7, period));
@@ -477,7 +600,16 @@ impl More {
     pub fn samples(&self) -> String {
         let started: Vec<&str> = self.started.iter().rev().take(5).map(|s| s.2.as_str()).collect();
         let dlls: Vec<&str> = self.dlls.iter().rev().take(5).map(|s| s.2.as_str()).collect();
-        format!("started {started:?}\ndlls {dlls:?}\ntasks {:?}", self.tasks.values().take(5).collect::<Vec<_>>())
+        let mut kinds: std::collections::BTreeMap<String, (usize, i64)> = Default::default();
+        for (a, b, m) in &self.marks {
+            let k = format!("{m:?}");
+            let k = k.split('(').next().unwrap_or("").to_owned();
+            let e = kinds.entry(k).or_default();
+            e.0 += 1;
+            e.1 = e.1.max(b - a);
+        }
+        let acpi: Vec<String> = self.marks.iter().filter_map(|(a, b, m)| match m { Mark::Acpi(n) => Some(format!("{n}:{}", b - a)), _ => None }).take(8).collect();
+        format!("started {started:?}\ndlls {dlls:?}\ntasks {:?}\nmarks (count, longest ticks) {kinds:?}\nacpi {acpi:?}\nprofiles {:?}", self.tasks.values().take(5).collect::<Vec<_>>(), self.profiles)
     }
 }
 
@@ -520,5 +652,36 @@ mod live {
         }
         eprintln!("{}", c.context.more.counts());
         eprintln!("modes {:?}", c.context.display.modes(pid));
+        let l = c.context.latency.summary(pid);
+        eprintln!("in_present {:?} queue {:?} vrr {:?} rendered {:?} lost events {}", l.and_then(|l| l.in_present), l.and_then(|l| l.queue_to_display), l.and_then(|l| l.vrr), l.and_then(|l| l.rendered_fps), c.context.lost_count());
+        eprintln!("{}", c.context.more.samples().lines().filter(|l| l.starts_with("marks")).collect::<String>());
+    }
+
+    /// Wpływ nakładki OSD na wyświetlanie gry: Tune Mark bez i z oknem
+    /// identycznym z OSD (`TC_OSD=1`): `cargo test osd_flip_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn osd_flip_live() {
+        let with_osd = std::env::var("TC_OSD").is_ok();
+        let trace = crate::fps::Trace::start().expect("trace");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let shower = with_osd.then(|| std::thread::spawn(|| crate::osd::show_for_test(240)));
+        let ran = crate::tunemark::run_blocking(&stop, std::time::Duration::from_secs(300), || {});
+        eprintln!("osd {with_osd} tunemark: {:?}", ran.map(|_| "done"));
+        let c = trace.collector.lock().unwrap();
+        let pid = c.counts().into_iter().max_by_key(|(_, n)| *n).map(|(p, _)| p).expect("frames");
+        let s = crate::fps::stats(c.frames(pid));
+        let l = c.context.latency.summary(pid);
+        eprintln!("fps {:.1} low1 {:.1} modes {:?}", s.avg, s.low1, c.context.display.modes(pid));
+        eprintln!("present->screen {:?} in_present {:?} vrr {:?}", l.and_then(|l| l.queue_to_display), l.and_then(|l| l.in_present), l.and_then(|l| l.vrr));
+        drop(c);
+        drop(shower);
+    }
+}
+
+impl More {
+    /// Wszystkie zdarzenia systemu: od, do, rodzaj.
+    pub fn marks(&self) -> &[(i64, i64, Mark)] {
+        &self.marks
     }
 }

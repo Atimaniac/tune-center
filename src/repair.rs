@@ -105,7 +105,8 @@ pub fn odd_priority(value: u32) -> bool {
 #[cfg(windows)]
 mod sys {
     use super::*;
-    use crate::tune::reg::{self, HKLM};
+    use crate::game_overrides as go;
+    use crate::tune::reg::{self, HKCU, HKLM};
 
     const MULTIMEDIA: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
     const PRIORITY: &str = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
@@ -230,6 +231,99 @@ mod sys {
             }
         }
     }
+
+    /// Gałąź rejestru z nazwy zapisanej w `Finding::target` flag zgodności.
+    fn root(name: &str) -> reg::Hkey {
+        if name == "HKLM" { HKLM } else { HKCU }
+    }
+
+    /// Ustawienia przypisane pojedynczym grom: wybór karty i optymalizacja gier
+    /// w oknie (`UserGpuPreferences`) oraz flagi zgodności (`Layers`). Gra =
+    /// istniejący plik .exe w bibliotece sklepu albo w folderze gry znanym
+    /// programowi. `target` = (ścieżka .exe, para do usunięcia albo gałąź).
+    fn game_overrides(out: &mut Vec<Finding>) {
+        let known: Vec<String> = crate::shaders::games::find_all().iter().map(|g| g.dir.to_string_lossy().into_owned()).collect();
+        let game = |exe: &str| go::is_game_path(exe, &known) && std::path::Path::new(exe).is_file();
+        let hybrid = go::hybrid(&go::gpu_vendors());
+        // Optymalizacja gier w oknie istnieje od Windows 11 (kompilacja 22000).
+        let build: u32 = reg::get_string(HKLM, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|b| b.trim().parse().ok()).unwrap_or(0);
+        for exe in reg::values(HKCU, go::GPU_PREFS) {
+            if exe.eq_ignore_ascii_case(go::GLOBAL_SETTINGS) || !game(&exe) {
+                continue;
+            }
+            let Some(data) = reg::get_string(HKCU, go::GPU_PREFS, &exe) else { continue };
+            let file = go::file_name(&exe).to_owned();
+            if hybrid && go::has_pref(&data, "GpuPreference", "1") {
+                out.push(Finding {
+                    key: "game_gpu_power_saving",
+                    name: crate::trf!("{file}: gra na karcie oszczędzającej energię", "{file}: game on the power saving GPU"),
+                    current: data.clone(),
+                    default: tr("usunie GpuPreference=1 - kartę znów wybierze Windows i sterownik; działa po ponownym uruchomieniu gry", "removes GpuPreference=1 - Windows and the driver pick the GPU again; works after the game is restarted").to_owned(),
+                    why: tr(
+                        "Windows uruchamia tę grę na karcie oszczędzającej energię, czyli zwykle na układzie graficznym w procesorze, a nie na osobnej karcie. Ustawienie pochodzi z Ustawienia > System > Ekran > Grafika albo z programu do \"optymalizacji\".",
+                        "Windows renders this game on the power saving GPU, which is usually the graphics built into the processor, not the separate graphics card. The setting comes from Settings > System > Display > Graphics or from an \"optimizer\" program.",
+                    ),
+                    restart: false,
+                    target: Some((exe.clone(), "GpuPreference=1".to_owned())),
+                });
+            }
+            if build >= 22000 && go::has_pref(&data, "SwapEffectUpgradeEnable", "0") {
+                out.push(Finding {
+                    key: "game_windowed_opt_off",
+                    name: crate::trf!("{file}: wyłączona optymalizacja gier w oknie", "{file}: windowed games optimization off"),
+                    current: data.clone(),
+                    default: tr("usunie SwapEffectUpgradeEnable=0 - gra wróci do ustawienia ogólnego; działa po ponownym uruchomieniu gry", "removes SwapEffectUpgradeEnable=0 - the game goes back to the general setting; works after the game is restarted").to_owned(),
+                    why: tr(
+                        "Optymalizacja gier w oknie z Windows 11 jest wyłączona dla tej gry. Gra DirectX 10/11 w oknie albo w oknie bez ramki pokazuje wtedy klatki starszym sposobem, z większym opóźnieniem i bez VRR oraz Auto HDR w oknie.",
+                        "Windows 11's windowed games optimization is off for this game. A DirectX 10/11 game in a window or a borderless window then shows frames the older way, with more latency and without VRR and Auto HDR in a window.",
+                    ),
+                    restart: false,
+                    target: Some((exe.clone(), "SwapEffectUpgradeEnable=0".to_owned())),
+                });
+            }
+        }
+        for (hive, hive_name) in [(HKCU, "HKCU"), (HKLM, "HKLM")] {
+            for exe in reg::values(hive, go::LAYERS) {
+                if !game(&exe) {
+                    continue;
+                }
+                let Some(data) = reg::get_string(hive, go::LAYERS, &exe) else { continue };
+                let file = go::file_name(&exe).to_owned();
+                let all = if hive == HKLM { tr(" (wszyscy użytkownicy)", " (all users)") } else { "" };
+                if !go::layer_flags(&data, go::is_fso_off).is_empty() {
+                    out.push(Finding {
+                        key: "game_fso_off",
+                        name: crate::trf!("{file}: wyłączone optymalizacje pełnego ekranu{all}", "{file}: fullscreen optimizations disabled{all}"),
+                        current: data.clone(),
+                        default: crate::trf!("usunie flagę {} (inne flagi zostaną); działa po ponownym uruchomieniu gry", "removes the {} flag (other flags stay); works after the game is restarted", go::FSO_OFF),
+                        why: tr(
+                            "Wyłącza optymalizacje pełnego ekranu dla tej gry - stara porada \"na mniejsze opóźnienie\". Gry DirectX 12 i z nowym sposobem pokazywania klatek (flip) nie mają już osobnego trybu pełnego ekranu, więc nic to nie daje; starsze gry DirectX 9-11 wracają do dawnego trybu wyłączności, w którym Alt+Tab trwa dłużej, a ekran przy nim mruga. Jeśli ustawiono to celowo dla takiej gry, można zostawić.",
+                            "Turns off fullscreen optimizations for this game - an old \"lower latency\" tip. DirectX 12 games and games with the newer (flip) way of showing frames no longer have a separate fullscreen mode, so it gains nothing; older DirectX 9-11 games go back to the old exclusive mode, where Alt+Tab takes longer and the screen blinks. If it was set on purpose for such a game, it can stay.",
+                        ),
+                        restart: false,
+                        target: Some((exe.clone(), hive_name.to_owned())),
+                    });
+                }
+                let modes = go::layer_flags(&data, go::is_os_mode);
+                if !modes.is_empty() {
+                    let modes = modes.join(" ");
+                    out.push(Finding {
+                        key: "game_compat_mode",
+                        name: crate::trf!("{file}: tryb zgodności {modes}{all}", "{file}: compatibility mode {modes}{all}"),
+                        current: data.clone(),
+                        default: crate::trf!("usunie tryb {modes} (inne flagi zostaną); działa po ponownym uruchomieniu gry", "removes the {modes} mode (other flags stay); works after the game is restarted"),
+                        why: tr(
+                            "Windows podaje tej grze starszą wersję systemu i włącza dla niej poprawki zgodności dla starych programów. Nowsza gra może przez to nie użyć DirectX 12 albo funkcji Windows 10/11. Bardzo stare gry czasem naprawdę tego potrzebują - jeśli gra bez tego nie działa, ustaw tryb z powrotem.",
+                            "Windows reports an older system version to this game and turns on compatibility fixes meant for old programs. A newer game may then not use DirectX 12 or Windows 10/11 features. Very old games sometimes really need it - if the game does not work without it, set the mode back.",
+                        ),
+                        restart: false,
+                        target: Some((exe.clone(), hive_name.to_owned())),
+                    });
+                }
+            }
+        }
+    }
+
     /// Podgrupa procesora i ustawienie „wyłącz bezczynność procesora” (IDLEDISABLE).
     const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
     const IDLE_DISABLE: &str = "5d76a2ca-e8c0-402f-a133-2158492d58ad";
@@ -451,6 +545,7 @@ mod sys {
             }
         }
         slowed_games(&mut out);
+        game_overrides(&mut out);
         // Wyłączona bezczynność procesora zostawiona na stałe w planie zasilania.
         {
             use crate::tune::power::{self, Guid};
@@ -496,7 +591,8 @@ mod sys {
         let mut all: Vec<serde_json::Value> =
             std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        all.push(serde_json::json!({ "key": f.key, "name": f.name, "was": f.current, "unix": unix }));
+        // `target` - gdzie była wartość (np. ścieżka gry), żeby dało się ją odtworzyć.
+        all.push(serde_json::json!({ "key": f.key, "name": f.name, "was": f.current, "target": f.target, "unix": unix }));
         if let Ok(text) = serde_json::to_string_pretty(&all) {
             let _ = std::fs::write(path, text);
         }
@@ -531,6 +627,28 @@ mod sys {
                 Some((path, value)) => reg::set_dword(HKLM, path, value, None),
                 None => Err(format!("{}?", f.key)),
             },
+            // Usuwa tylko jedną parę z tekstu gry, czytanego od nowa (inna
+            // pozycja tej samej gry mogła go już zmienić).
+            "game_gpu_power_saving" | "game_windowed_opt_off" => {
+                let Some((exe, pair)) = &f.target else { return Err(format!("{}?", f.key)) };
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let Some(data) = reg::get_string(HKCU, go::GPU_PREFS, exe) else { return Ok(()) };
+                match go::remove_pref(&data, k, v) {
+                    None => Ok(()),
+                    Some(rest) => reg::set_string(HKCU, go::GPU_PREFS, exe, Some(rest.as_str()).filter(|r| !r.is_empty())),
+                }
+            }
+            // Usuwa tylko flagi tej pozycji; zostaje sam "~" - wartość znika.
+            "game_fso_off" | "game_compat_mode" => {
+                let Some((exe, hive)) = &f.target else { return Err(format!("{}?", f.key)) };
+                let hive = root(hive);
+                let Some(data) = reg::get_string(hive, go::LAYERS, exe) else { return Ok(()) };
+                let rest = if f.key == "game_fso_off" { go::remove_layers(&data, go::is_fso_off) } else { go::remove_layers(&data, go::is_os_mode) };
+                match rest {
+                    None => Ok(()),
+                    Some(rest) => reg::set_string(hive, go::LAYERS, exe, Some(rest.as_str()).filter(|r| !r.is_empty())),
+                }
+            }
             key if DWORDS.iter().any(|d| d.0 == key) => match DWORDS.iter().find(|d| d.0 == key) {
                 Some((_, path, value, default)) => reg::set_dword(HKLM, path, value, *default),
                 None => Err(format!("{key}?")),
@@ -603,8 +721,8 @@ impl Panel {
         ui.label(RichText::new(tr("Naprawa po programach do \"optymalizacji\"", "Repair after \"optimizer\" programs")).strong().color(accent()));
         ui.label(
             RichText::new(tr(
-                "Sprawdza ustawienia Windows, które zmieniają popularne paczki poprawek, a które według dokumentacji Microsoftu szkodzą, nic nie robią albo służą tylko do debugowania: opcje rozruchu zegara, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, wyłączone zabezpieczenia procesora, wyłączona lista zablokowanych sterowników, globalny zegar, wyłączona bezczynność procesora, wyłączone IPv6 i strojenie TCP, wyłączony reset karty graficznej, zmienione kolejki myszy i klawiatury, priorytety procesów systemu, wyłączona konserwacja dysków. Znajduje też gry, które Windows po awariach na stałe spowolnił (Fault Tolerant Heap). Niczego nie zmienia, dopóki nie klikniesz przywrócenia; poprzednie wartości zapisuje w pliku repair-backup.json obok programu.",
-                "Checks the Windows settings that popular tweak packs change and that, according to Microsoft's documentation, do harm, do nothing or are meant for debugging only: clock boot options, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, disabled processor protections, the disabled vulnerable driver blocklist, the global timer, disabled processor idle, disabled IPv6 and TCP tuning, a disabled graphics card reset, changed mouse and keyboard queues, system process priorities, disabled drive maintenance. It also finds games that Windows permanently slowed down after crashes (Fault Tolerant Heap). Nothing is changed until you click restore; the previous values are saved to repair-backup.json next to the program.",
+                "Sprawdza ustawienia Windows, które zmieniają popularne paczki poprawek, a które według dokumentacji Microsoftu szkodzą, nic nie robią albo służą tylko do debugowania: opcje rozruchu zegara, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, wyłączone zabezpieczenia procesora, wyłączona lista zablokowanych sterowników, globalny zegar, wyłączona bezczynność procesora, wyłączone IPv6 i strojenie TCP, wyłączony reset karty graficznej, zmienione kolejki myszy i klawiatury, priorytety procesów systemu, wyłączona konserwacja dysków. Znajduje też gry, które Windows po awariach na stałe spowolnił (Fault Tolerant Heap), oraz ustawienia przypisane pojedynczym grom: karta oszczędzająca energię, wyłączona optymalizacja gier w oknie, wyłączone optymalizacje pełnego ekranu i tryby zgodności ze starszym Windows. Niczego nie zmienia, dopóki nie klikniesz przywrócenia; poprzednie wartości zapisuje w pliku repair-backup.json obok programu.",
+                "Checks the Windows settings that popular tweak packs change and that, according to Microsoft's documentation, do harm, do nothing or are meant for debugging only: clock boot options, NetworkThrottlingIndex, SystemResponsiveness, Win32PrioritySeparation, disabled processor protections, the disabled vulnerable driver blocklist, the global timer, disabled processor idle, disabled IPv6 and TCP tuning, a disabled graphics card reset, changed mouse and keyboard queues, system process priorities, disabled drive maintenance. It also finds games that Windows permanently slowed down after crashes (Fault Tolerant Heap), and settings attached to single games: the power saving GPU, the windowed games optimization turned off, fullscreen optimizations disabled and compatibility modes for older Windows. Nothing is changed until you click restore; the previous values are saved to repair-backup.json next to the program.",
             ))
             .small()
             .color(muted()),

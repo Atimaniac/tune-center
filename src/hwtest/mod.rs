@@ -78,6 +78,10 @@ pub struct HwTest {
     net: Job<u8, net::Outcome>,
     vram: Job<vram::Progress, vram::Progress>,
     cores: Job<Vec<cores::Core>, Vec<cores::Core>>,
+    /// Droga myszy przez USB i karta sieciowa - odczyt raz, przy otwarciu strony.
+    usb: Job<(), Vec<mouse::UsbPath>>,
+    link: Job<(), net::Link>,
+    checked: bool,
     vram_minutes: u32,
     core_secs: u32,
     /// Rdzeń, na którym urwał się poprzedni test.
@@ -91,6 +95,9 @@ impl Default for HwTest {
             net: Job::new(),
             vram: Job::new(),
             cores: Job::new(),
+            usb: Job::new(),
+            link: Job::new(),
+            checked: false,
             vram_minutes: 2,
             core_secs: 30,
             interrupted: cores::interrupted(),
@@ -114,12 +121,17 @@ impl HwTest {
         theme::info(
             ui,
             tr(
-                "Cztery pomiary sprzętu i łącza. Niczego nie ustawiają ani nie zmieniają - mówią, czy sprzęt działa tak, jak powinien. Zamknij grę przed testem pamięci karty i procesora.",
-                "Four measurements of your hardware and connection. They set and change nothing - they tell whether the hardware works as it should. Close the game before the graphics memory and processor tests.",
+                "Pomiary sprzętu i łącza oraz odczyt drogi USB myszy i karty sieciowej. Niczego nie ustawiają ani nie zmieniają - mówią, czy sprzęt działa tak, jak powinien. Zamknij grę przed testem pamięci karty i procesora.",
+                "Measurements of your hardware and connection, plus a reading of the mouse USB route and the network adapter. They set and change nothing - they tell whether the hardware works as it should. Close the game before the graphics memory and processor tests.",
             ),
         );
+        if !self.checked {
+            self.checked = true;
+            self.usb.start(ui.ctx(), |_, _| Ok(mouse::usb_paths()));
+            self.link.start(ui.ctx(), |_, _| net::link());
+        }
         egui::ScrollArea::vertical().id_salt("hwtest").auto_shrink([false, false]).show(ui, |ui| {
-            for part in [Self::mouse_ui, Self::net_ui, Self::vram_ui, Self::cores_ui] {
+            for part in [Self::mouse_ui, Self::link_ui, Self::net_ui, Self::vram_ui, Self::cores_ui] {
                 theme::card(8, 14).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     part(self, ui);
@@ -197,6 +209,33 @@ impl HwTest {
                 }
             }
             None => {}
+        }
+        ui.add_space(6.0);
+        match self.usb.read().1 {
+            Some(Ok(paths)) => mouse::usb_ui(ui, &paths),
+            Some(Err(e)) => error(ui, &e),
+            None => {}
+        }
+    }
+
+    fn link_ui(&mut self, ui: &mut egui::Ui) {
+        theme::subheading(ui, Icon::Sync, tr("Karta sieciowa: łącze i rdzenie", "Network adapter: link and cores"));
+        note(
+            ui,
+            tr(
+                "Odczyt aktywnego połączenia: prędkość kabla albo pasmo i sygnał Wi-Fi oraz rdzenie procesora, które obsługują odbiór pakietów. Niczego nie zmienia.",
+                "A reading of the active connection: the cable speed or the Wi-Fi band and signal, and the processor cores that handle incoming packets. It changes nothing.",
+            ),
+        );
+        match self.link.read().1 {
+            Some(Ok(l)) => net::link_ui(ui, &l),
+            Some(Err(e)) => error(ui, &e),
+            None => {
+                ui.spinner();
+            }
+        }
+        if !self.link.running && ui.small_button(tr("Sprawdź ponownie", "Check again")).clicked() {
+            self.link.start(ui.ctx(), |_, _| net::link());
         }
     }
 

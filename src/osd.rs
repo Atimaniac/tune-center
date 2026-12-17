@@ -1145,6 +1145,8 @@ impl Osd {
 #[cfg(windows)]
 mod sys {
     use super::{Frame, Hotkey, Placed, Shared, Status};
+    #[cfg(test)]
+    use super::{Corner, Items, Layout};
     use std::sync::Mutex;
 
     #[repr(C)]
@@ -1370,6 +1372,28 @@ mod sys {
         unsafe fn raise(&self) {
             // NOSIZE | NOMOVE | NOACTIVATE
             SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Okno identyczne z nakładką, pokazane na `secs` sekund z przykładowymi
+    /// odczytami (do pomiaru wpływu OSD na wyświetlanie gry).
+    #[cfg(test)]
+    pub fn show_for(secs: u64) {
+        // SAFETY: okno tworzy i używa tylko ten wątek.
+        unsafe {
+            let Some(window) = Window::create() else { return };
+            let frame = Frame { visible: true, layout: Layout::default(), corner: Corner::default(), size: 18, groups: super::groups(&Items::default(), &super::sample()), pids: Vec::new() };
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            window.show(&frame);
+            while std::time::Instant::now() < end {
+                let mut msg: Msg = std::mem::zeroed();
+                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                window.raise();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            window.hide();
         }
     }
 
@@ -1887,4 +1911,10 @@ mod tests {
         assert!(unsafe { sys::PostThreadMessageW(thread, sys::WM_HOTKEY, SHOW_ID as usize, 0) } != 0);
         assert!(wait(&first, &|s| s.toggled), "show shortcut");
     }
+}
+
+/// Okno identyczne z nakładką na `secs` sekund (test wpływu OSD na grę).
+#[cfg(all(test, windows))]
+pub fn show_for_test(secs: u64) {
+    sys::show_for(secs)
 }

@@ -1,10 +1,14 @@
 //! Test ustawień na wbudowanym teście Tune Mark (TUNE > Test ustawień).
 //!
-//! Dla każdego wybranego ustawienia program robi przebieg rozgrzewkowy (nie liczy się), potem przebiegi naprzemiennie:
-//! bez zmiany - ze zmianą - bez zmiany - ze zmianą (ABAB). Naprzemienność
-//! usuwa wpływ nagrzewania się karty i procesora, a dwa przebiegi każdego
-//! wariantu pokazują rozrzut między przebiegami. Po teście każde ustawienie
-//! wraca do stanu sprzed testu.
+//! Dla każdego wybranego ustawienia program robi przebieg rozgrzewkowy (nie liczy się), potem `PAIRS` par
+//! przebiegów w kolejności ABBA (A B, B A, A B...; A - bez zmiany, B - ze zmianą).
+//! Taka kolejność usuwa wpływ nagrzewania się karty i procesora (także liniowy
+//! dryf w czasie). Zmianę liczymy ze średnich całych przebiegów (klatki w
+//! przebiegu są od siebie zależne, więc nie są niezależnymi próbkami), z 95 %
+//! przedziałem ufności z bootstrapu par przebiegów. Ustawienie jest „lepsze”
+//! albo „gorsze” tylko wtedy, gdy przedział nie obejmuje zera i zmiana
+//! przekracza próg praktycznego znaczenia. Po teście każde ustawienie wraca do
+//! stanu sprzed testu.
 //!
 //! W każdym przebiegu, obok wyniku testu, w tle działają:
 //!
@@ -30,8 +34,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Przebiegi każdego wariantu (bez zmiany i ze zmianą).
-pub const RUNS: usize = 2;
+/// Pary przebiegów (w każdej jeden bez zmiany i jeden ze zmianą), kolejność ABBA.
+pub const PAIRS: usize = 3;
+/// Losowania bootstrapu przedziału ufności.
+const BOOT: usize = 2000;
 /// Czas jednego przebiegu z wczytaniem (do szacowania czasu testu), s.
 const RUN_SECS: u64 = 80;
 const FILE: &str = "setting-tests.json";
@@ -70,6 +76,9 @@ pub struct Measure {
     /// Najdłuższe czekanie wątku testu na procesor (ms) - diagnostyka z pomiaru FPS.
     #[serde(default)]
     pub wait_max: f32,
+    /// 95. percentyl czasu klatki w przebiegu (ms); brak w wynikach starszych wersji.
+    #[serde(default)]
+    pub frame_p95: Option<f32>,
 }
 
 /// Wynik jednego ustawienia.
@@ -80,6 +89,7 @@ pub struct Outcome {
     /// Wariant ze zmianą to wartość zalecana (`true`) albo powrót do
     /// oryginału, gdy zalecana była już ustawiona (`false`).
     pub to_optimized: bool,
+    /// Przebiegi bez zmiany i ze zmianą; `base[i]` i `changed[i]` są z tej samej pary.
     pub base: Vec<Measure>,
     pub changed: Vec<Measure>,
     #[serde(default)]
@@ -116,34 +126,108 @@ impl Saved {
     }
 }
 
-/// Porównanie jednej miary: zmiana w procentach (ze zmianą wobec bez) i czy
-/// jest wyraźna - większa niż próg i niż rozrzut między przebiegami tego
-/// samego wariantu.
+/// Porównanie jednej miary: zmiana w procentach (ze zmianą wobec bez), jej
+/// 95 % przedział ufności, czy efekt jest dowiedziony (przedział nie obejmuje
+/// zera) i czy jest wyraźny - dowiedziony i większy niż próg.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Diff {
     pub before: f32,
     pub after: f32,
     pub pct: f32,
+    /// 95 % przedział ufności zmiany (%); brak, gdy wariant ma mniej niż 2 przebiegi.
+    pub ci: Option<(f32, f32)>,
+    pub proven: bool,
     pub clear: bool,
 }
 
+/// Wartości jednej miary: jedna na przebieg (średnia albo percentyl z całego
+/// przebiegu). Próg to minimalna zmiana o praktycznym znaczeniu (%).
 pub fn diff(base: &[f32], changed: &[f32], threshold_pct: f32) -> Option<Diff> {
     let mean = |v: &[f32]| (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32);
-    let spread = |v: &[f32], m: f32| if v.len() > 1 && m > 0.0 { (v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min)) / m * 100.0 } else { 0.0 };
     let (b, a) = (mean(base)?, mean(changed)?);
     if b <= 0.0 {
         return None;
     }
     let pct = (a / b - 1.0) * 100.0;
-    let noise = spread(base, b).max(spread(changed, a));
-    Some(Diff { before: b, after: a, pct, clear: pct.abs() > threshold_pct.max(noise) })
+    let ci = interval(base, changed, b as f64);
+    let proven = ci.is_some_and(|(lo, hi)| lo > 0.0 || hi < 0.0);
+    Some(Diff { before: b, after: a, pct, ci, proven, clear: proven && pct.abs() > threshold_pct })
+}
+
+/// 95 % przedział ufności różnicy średnich (ze zmianą - bez zmiany) w %
+/// średniej `b`: bootstrap percentylowy po przebiegach. Przy równej liczbie
+/// przebiegów losowane są całe pary (ten sam indeks z obu wariantów - pary
+/// ABBA dzielą warunki), inaczej każdy wariant osobno. Ziarno stałe, więc
+/// wynik jest powtarzalny. Przy 3 parach dolna i górna granica to w praktyce
+/// najmniejsza i największa różnica w parze: efekt jest dowiedziony, gdy
+/// wszystkie pary pokazują zmianę w tę samą stronę.
+pub fn interval(base: &[f32], changed: &[f32], b: f64) -> Option<(f32, f32)> {
+    if base.len() < 2 || changed.len() < 2 || b <= 0.0 {
+        return None;
+    }
+    let paired = base.len() == changed.len();
+    // xorshift64 - wystarczy do losowania indeksów, bez dodatkowych bibliotek.
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut pick = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % n as u64) as usize
+    };
+    let mut est = Vec::with_capacity(BOOT);
+    for _ in 0..BOOT {
+        let (mut sa, mut sb) = (0.0f64, 0.0f64);
+        if paired {
+            for _ in 0..base.len() {
+                let k = pick(base.len());
+                sa += base[k] as f64;
+                sb += changed[k] as f64;
+            }
+        } else {
+            for _ in 0..base.len() {
+                sa += base[pick(base.len())] as f64;
+            }
+            for _ in 0..changed.len() {
+                sb += changed[pick(changed.len())] as f64;
+            }
+        }
+        est.push((sb / changed.len() as f64 - sa / base.len() as f64) / b * 100.0);
+    }
+    est.sort_by(f64::total_cmp);
+    let q = |p: f64| est[((est.len() - 1) as f64 * p).round() as usize] as f32;
+    Some((q(0.025), q(0.975)))
+}
+
+/// Kolejność przebiegów (`false` - bez zmiany, `true` - ze zmianą): pary na
+/// zmianę AB i BA, czyli A B B A A B... Każda para daje jeden przebieg wariantu.
+pub fn order(pairs: usize) -> Vec<bool> {
+    (0..pairs).flat_map(|i| if i % 2 == 0 { [false, true] } else { [true, false] }).collect()
+}
+
+/// 95. percentyl czasu klatki (ms); przerwy od 1 s pomijane jak w `fps::stats`.
+pub fn frame_p95(frame_ms: &[f32]) -> Option<f32> {
+    let mut v: Vec<f32> = frame_ms.iter().copied().filter(|v| *v > 0.0 && *v < 1000.0).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f32::total_cmp);
+    Some(v[((v.len() - 1) as f32 * 0.95).round() as usize])
 }
 
 /// Miary do porównania: (nazwa, wartości, próg %, więcej = lepiej, jednostka).
 pub fn metrics(o: &Outcome) -> Vec<(&'static str, Option<Diff>, bool, &'static str)> {
     use crate::i18n::tr;
     let col = |v: &[Measure], f: &dyn Fn(&Measure) -> Option<f32>| v.iter().filter_map(f).collect::<Vec<f32>>();
-    let d = |f: &dyn Fn(&Measure) -> Option<f32>, th: f32| diff(&col(&o.base, f), &col(&o.changed, f), th);
+    // Przy równej liczbie przebiegów pary zostają razem (bootstrap losuje
+    // całe pary); para bez wartości po jednej stronie odpada w całości.
+    let d = |f: &dyn Fn(&Measure) -> Option<f32>, th: f32| {
+        if o.base.len() == o.changed.len() {
+            let (b, c): (Vec<f32>, Vec<f32>) = o.base.iter().zip(&o.changed).filter_map(|(x, y)| Some((f(x)?, f(y)?))).unzip();
+            diff(&b, &c, th)
+        } else {
+            diff(&col(&o.base, f), &col(&o.changed, f), th)
+        }
+    };
     // Opóźnienie porównujemy tylko tą samą miarą we wszystkich przebiegach.
     let kinds: Vec<u8> = o.base.iter().chain(&o.changed).filter(|m| m.latency.is_some()).map(|m| m.latency_kind).collect();
     let same_kind = !kinds.is_empty() && kinds.iter().all(|k| *k == kinds[0]);
@@ -151,6 +235,7 @@ pub fn metrics(o: &Outcome) -> Vec<(&'static str, Option<Diff>, bool, &'static s
         (tr("Wynik testu", "Benchmark score"), d(&|m| Some(m.score as f32), 2.0), true, ""),
         (tr("Średni FPS", "Average FPS"), d(&|m| Some(m.fps).filter(|v| *v > 0.0), 2.0), true, ""),
         ("1% low", d(&|m| Some(m.low1).filter(|v| *v > 0.0), 3.0), true, ""),
+        (tr("Czas klatki (95%)", "Frame time (95%)"), d(&|m| m.frame_p95, 3.0), false, " ms"),
         (tr("Płynność", "Smoothness"), d(&|m| Some(m.jitter).filter(|v| *v > 0.0), 5.0), false, " ms"),
         (tr("Opóźnienie", "Latency"), if same_kind { d(&|m| m.latency, 5.0) } else { None }, false, " ms"),
         (tr("Reakcja systemu (średnio)", "System response (mean)"), d(&|m| Some(m.wake_mean), 10.0), false, " ms"),
@@ -375,6 +460,7 @@ fn run_once(opts: Options, stop: &AtomicBool) -> Result<Measure, String> {
     // Proces testu: najwięcej wyświetlonych klatek.
     let pid = c.counts().into_iter().max_by_key(|(_, n)| *n).map(|(p, _)| p);
     let stats = pid.map(|p| crate::fps::stats(c.frames(p))).unwrap_or_default();
+    let p95 = pid.and_then(|p| frame_p95(c.frames(p)));
     let latency = pid.and_then(|p| c.context.latency.summary(p)).and_then(|l| l.headline());
     let (dpc_count, dpc_max) = c.context.dpc_summary();
     let hitches = pid.map(|p| c.hitch_count(p)).unwrap_or(0);
@@ -407,6 +493,7 @@ fn run_once(opts: Options, stop: &AtomicBool) -> Result<Measure, String> {
         cpu_multi: cpu.and_then(|s| s.multi),
         dpc_total,
         wait_max,
+        frame_p95: p95,
     })
 }
 
@@ -639,7 +726,7 @@ impl Runner {
             s.running = true;
             s.message = None;
             s.done = 0;
-            s.total = list.len() * (RUNS * 2 + 1);
+            s.total = list.len() * (PAIRS * 2 + 1);
         }
         self.stop.store(false, Relaxed);
         let (shared, stop) = (self.shared.clone(), self.stop.clone());
@@ -661,7 +748,7 @@ impl Runner {
 
 /// Szacowany czas testu (minuty) dla liczby ustawień.
 pub fn minutes(settings: usize) -> u64 {
-    (settings as u64 * (RUNS as u64 * 2 + 1) * RUN_SECS).div_ceil(60)
+    (settings as u64 * (PAIRS as u64 * 2 + 1) * RUN_SECS).div_ceil(60)
 }
 
 /// Globalny limit FPS sterownika NVIDIA (Max Frame Rate) zdjęty na czas
@@ -773,51 +860,49 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, list: &[Candidate], opts
             }
             wake();
         }
-        // Naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą.
-        let warm_failed = o.error.is_some();
-        'runs: for round in 0..if warm_failed { 0 } else { RUNS } {
-            for changed in [false, true] {
-                if stop.load(Relaxed) {
-                    break 'runs;
-                }
-                if let Ok(mut s) = shared.lock() {
-                    let variant = if changed { tr("ze zmianą", "changed") } else { tr("bez zmiany", "unchanged") };
-                    set(&mut s, crate::trf!("{}: {} ({}/{})", "{}: {} ({}/{})", c.name, variant, round + 1, RUNS));
-                }
-                wake();
-                if changed {
-                    if let Err(e) = apply(c, !c.optimized, plan.as_ref()) {
-                        o.error = Some(e);
-                        break 'runs;
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-                let r = run_once(Options { reflex: reflex.then_some(changed as u8), ..opts }, stop);
-                if changed {
-                    // Powrót do stanu sprzed testu po każdym przebiegu ze zmianą.
-                    if let Err(e) = apply(c, c.optimized, plan.as_ref()) {
-                        o.error = Some(crate::trf!("nie udało się przywrócić ustawienia: {e}", "could not restore the setting: {e}"));
-                        break 'runs;
-                    }
-                }
-                match r {
-                    Ok(m) => {
-                        if changed {
-                            o.changed.push(m);
-                        } else {
-                            o.base.push(m);
-                        }
-                    }
-                    Err(e) => {
-                        o.error = Some(e);
-                        break 'runs;
-                    }
-                }
-                if let Ok(mut s) = shared.lock() {
-                    s.done += 1;
-                }
-                wake();
+        // Pary w kolejności ABBA: bez zmiany, ze zmianą, ze zmianą, bez zmiany...
+        let runs = if o.error.is_some() { Vec::new() } else { order(PAIRS) };
+        for (i, changed) in runs.into_iter().enumerate() {
+            if stop.load(Relaxed) {
+                break;
             }
+            if let Ok(mut s) = shared.lock() {
+                let variant = if changed { tr("ze zmianą", "changed") } else { tr("bez zmiany", "unchanged") };
+                set(&mut s, crate::trf!("{}: {} ({}/{})", "{}: {} ({}/{})", c.name, variant, i + 1, PAIRS * 2));
+            }
+            wake();
+            if changed {
+                if let Err(e) = apply(c, !c.optimized, plan.as_ref()) {
+                    o.error = Some(e);
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let r = run_once(Options { reflex: reflex.then_some(changed as u8), ..opts }, stop);
+            if changed {
+                // Powrót do stanu sprzed testu po każdym przebiegu ze zmianą.
+                if let Err(e) = apply(c, c.optimized, plan.as_ref()) {
+                    o.error = Some(crate::trf!("nie udało się przywrócić ustawienia: {e}", "could not restore the setting: {e}"));
+                    break;
+                }
+            }
+            match r {
+                Ok(m) => {
+                    if changed {
+                        o.changed.push(m);
+                    } else {
+                        o.base.push(m);
+                    }
+                }
+                Err(e) => {
+                    o.error = Some(e);
+                    break;
+                }
+            }
+            if let Ok(mut s) = shared.lock() {
+                s.done += 1;
+            }
+            wake();
         }
         // Po teście: plan sprzed testu i parkowanie rdzeni E planu wariantu jak przed nim.
         if let Some(g) = a_plan {
@@ -889,8 +974,8 @@ impl Page {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(
                 RichText::new(tr(
-                    "Sprawdza, czy ustawienie naprawdę coś zmienia na tym komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie najpierw raz na rozgrzewkę (nie liczy się - pierwszy przebieg wychodzi o kilka % gorzej), potem 4 razy naprzemiennie: bez zmiany, ze zmianą, bez zmiany, ze zmianą - naprzemienność usuwa wpływ nagrzewania, a dwa przebiegi wariantu pokazują rozrzut. W tle mierzone są: klatki i opóźnienie (jak na stronie FPS), reakcja systemu (wątek budzony co 1 ms - o ile Windows się spóźnia; od tego zależy też obsługa myszy), najdłuższe DPC/ISR sterowników i moc karty. Zmiana jest „wyraźna”, gdy przekracza próg i rozrzut między przebiegami. Po teście każde ustawienie wraca do stanu sprzed testu. Testowane są tylko ustawienia ze strony System działające bez restartu. Globalny limit FPS sterownika NVIDIA jest na czas testu zdejmowany i potem przywracany. Test zajmuje cały ekran - nie używaj w tym czasie komputera.",
-                    "Checks whether a setting really changes anything on this computer. For each chosen setting the Tune Mark benchmark first runs once to warm up (not counted - the first run comes out a few % worse), then 4 times alternating: unchanged, changed, unchanged, changed - alternating removes the effect of warming up, and two runs per variant show the spread. In the background it measures frames and latency (as on the FPS page), system response (a thread woken every 1 ms - how late Windows is; mouse handling depends on the same), the longest driver DPC/ISR and GPU power. A change is \"clear\" when it exceeds both a threshold and the spread between runs. Afterwards every setting returns to its state from before the test. Only System page settings that work without a restart are tested. The NVIDIA driver's global FPS limit is removed for the test and restored afterwards. The benchmark takes the whole screen - do not use the computer meanwhile.",
+                    "Sprawdza, czy ustawienie naprawdę coś zmienia na tym komputerze. Dla każdego wybranego ustawienia test Tune Mark biegnie najpierw raz na rozgrzewkę (nie liczy się - pierwszy przebieg wychodzi o kilka % gorzej), potem 6 razy w kolejności ABBA: bez zmiany, ze zmianą, ze zmianą, bez zmiany, bez zmiany, ze zmianą - taka kolejność usuwa wpływ nagrzewania. W tle mierzone są: klatki i opóźnienie (jak na stronie FPS), reakcja systemu (wątek budzony co 1 ms - o ile Windows się spóźnia; od tego zależy też obsługa myszy), najdłuższe DPC/ISR sterowników i moc karty. Zmiana liczona jest ze średnich całych przebiegów, z 95 % przedziałem ufności (bootstrap par przebiegów). Jest „wyraźna”, gdy przedział nie obejmuje zera i zmiana przekracza próg; gdy obejmuje zero - brak dowiedzionego efektu. Po teście każde ustawienie wraca do stanu sprzed testu. Testowane są tylko ustawienia ze strony System działające bez restartu. Globalny limit FPS sterownika NVIDIA jest na czas testu zdejmowany i potem przywracany. Test zajmuje cały ekran - nie używaj w tym czasie komputera.",
+                    "Checks whether a setting really changes anything on this computer. For each chosen setting the Tune Mark benchmark first runs once to warm up (not counted - the first run comes out a few % worse), then 6 times in ABBA order: unchanged, changed, changed, unchanged, unchanged, changed - this order removes the effect of warming up. In the background it measures frames and latency (as on the FPS page), system response (a thread woken every 1 ms - how late Windows is; mouse handling depends on the same), the longest driver DPC/ISR and GPU power. The change is computed from whole-run averages, with a 95 % confidence interval (bootstrap over run pairs). It is \"clear\" when the interval excludes zero and the change exceeds a threshold; when the interval includes zero - no proven effect. Afterwards every setting returns to its state from before the test. Only System page settings that work without a restart are tested. The NVIDIA driver's global FPS limit is removed for the test and restored afterwards. The benchmark takes the whole screen - do not use the computer meanwhile.",
                 ))
                 .small()
                 .color(muted()),
@@ -1027,8 +1112,16 @@ fn results_ui(ui: &mut egui::Ui, o: &Outcome, i: usize) {
                     ui.label(RichText::new(fmt(d.after)).strong());
                     let good = (d.pct > 0.0) == higher;
                     let color = if !d.clear { muted() } else if good { ok() } else { warn() };
-                    let tag = if d.clear { "" } else { tr(" (w rozrzucie)", " (within spread)") };
-                    ui.label(RichText::new(format!("{:+.1} %{tag}", d.pct)).color(color));
+                    // Np. „+3.1 % (95 %: +1.2…+5.0)”; bez dowodu albo poniżej progu - dopisek.
+                    let ci = d.ci.map(|(lo, hi)| format!(" (95 %: {lo:+.1}…{hi:+.1})")).unwrap_or_default();
+                    let tag = if !d.proven {
+                        tr(" - brak dowiedzionego efektu", " - no proven effect")
+                    } else if !d.clear {
+                        tr(" - poniżej progu", " - below threshold")
+                    } else {
+                        ""
+                    };
+                    ui.label(RichText::new(format!("{:+.1} %{ci}{tag}", d.pct)).color(color));
                     ui.end_row();
                 }
             });
@@ -1052,20 +1145,85 @@ mod tests {
     }
 
     #[test]
-    fn diff_needs_more_than_threshold_and_spread() {
-        // Rozrzut 1 %, zmiana 5 % - wyraźna.
-        let d = diff(&[100.0, 101.0], &[105.0, 106.0], 2.0).unwrap();
-        assert!(d.clear && (d.pct - 4.975).abs() < 0.01);
-        // Zmiana 3 %, ale rozrzut 6 % - w rozrzucie.
-        let d = diff(&[100.0, 106.0], &[106.0, 106.0], 2.0).unwrap();
-        assert!(!d.clear);
-        // Poniżej progu.
-        assert!(!diff(&[100.0, 100.0], &[101.0, 101.0], 2.0).unwrap().clear);
+    fn diff_needs_proven_effect_above_threshold() {
+        // Wszystkie pary +4..+5 % - dowiedzione i ponad próg.
+        let d = diff(&[100.0, 101.0, 99.0], &[105.0, 106.0, 103.5], 2.0).unwrap();
+        assert!(d.proven && d.clear && (d.pct - 4.83).abs() < 0.01);
+        let (lo, hi) = d.ci.unwrap();
+        assert!(lo > 0.0 && lo <= d.pct && hi >= d.pct);
+        // Średnio +3 %, ale jedna para w drugą stronę - brak dowodu.
+        let d = diff(&[100.0, 100.0, 100.0], &[106.0, 105.0, 98.0], 2.0).unwrap();
+        assert!(!d.proven && !d.clear);
+        // Dowiedzione, ale poniżej progu praktycznego znaczenia.
+        let d = diff(&[100.0, 100.0, 100.0], &[101.0, 101.2, 100.9], 2.0).unwrap();
+        assert!(d.proven && !d.clear);
+        // Jeden przebieg wariantu - nie ma przedziału ani dowodu.
+        let d = diff(&[100.0], &[110.0], 2.0).unwrap();
+        assert!(d.ci.is_none() && !d.clear);
         assert!(diff(&[], &[1.0], 2.0).is_none());
     }
 
+    #[test]
+    fn bootstrap_interval() {
+        // Sam szum (te same wartości w obu wariantach, inaczej sparowane) - przedział obejmuje 0.
+        let noise = [100.2, 99.1, 100.9, 99.6, 100.4, 99.8];
+        let shuffled = [99.8, 100.9, 99.1, 100.4, 100.2, 99.6];
+        let (lo, hi) = interval(&noise, &shuffled, 100.0).unwrap();
+        assert!(lo < 0.0 && hi > 0.0, "{lo} {hi}");
+        let (lo, hi) = interval(&noise[..3], &noise[3..], 100.0).unwrap();
+        assert!(lo < 0.0 && hi > 0.0, "{lo} {hi}");
+        // Wyraźne przesunięcie o 5 - przedział nie obejmuje 0.
+        let shifted: Vec<f32> = noise.iter().map(|v| v + 5.0).collect();
+        let (lo, hi) = interval(&noise, &shifted, 100.0).unwrap();
+        assert!(lo > 0.0 && hi >= lo && (lo - 5.0).abs() < 0.01 && (hi - 5.0).abs() < 0.01);
+        let (lo, _) = interval(&noise[..3], &shifted[..4], 100.0).unwrap();
+        assert!(lo > 0.0);
+        // Powtarzalny (stałe ziarno) i za mało przebiegów - brak przedziału.
+        assert_eq!(interval(&noise, &shuffled, 100.0), interval(&noise, &shuffled, 100.0));
+        assert_eq!(diff(&noise, &shuffled, 2.0), diff(&noise, &shuffled, 2.0));
+        assert!(interval(&[1.0], &[2.0, 3.0], 1.0).is_none());
+    }
+
+    #[test]
+    fn abba_order() {
+        let a = false;
+        let b = true;
+        assert_eq!(order(3), [a, b, b, a, a, b]);
+        assert_eq!(order(4), [a, b, b, a, a, b, b, a]);
+        // Każda para daje jeden przebieg każdego wariantu.
+        let o = order(PAIRS);
+        assert_eq!(o.len(), PAIRS * 2);
+        assert!(o.chunks(2).all(|p| p[0] != p[1]));
+        assert!(PAIRS >= 3);
+    }
+
+    #[test]
+    fn frame_time_p95() {
+        let v: Vec<f32> = (1..=100).map(|i| i as f32).chain([0.0, 5000.0]).collect();
+        assert_eq!(frame_p95(&v), Some(95.0));
+        assert_eq!(frame_p95(&[]), None);
+    }
+
+    #[test]
+    fn old_saved_results_still_load() {
+        // Wynik starszej wersji: bez frame_p95, hitches, cpu_*, dpc_total, wait_max.
+        let json = r#"{"results":[{"key":"game_mode","name":"Game Mode","to_optimized":true,
+            "base":[{"score":3900.0,"fps":390.0,"low1":200.0,"jitter":0.5,"latency":8.0,"latency_kind":2,"wake_mean":0.1,"wake_p99":0.5,"wake_max":1.0,"dpc_count":0,"dpc_max":0.0,"watts":null},
+                    {"score":3905.0,"fps":390.5,"low1":201.0,"jitter":0.5,"latency":8.1,"latency_kind":2,"wake_mean":0.1,"wake_p99":0.5,"wake_max":1.0,"dpc_count":0,"dpc_max":0.0,"watts":null}],
+            "changed":[{"score":3950.0,"fps":395.0,"low1":205.0,"jitter":0.4,"latency":7.0,"latency_kind":2,"wake_mean":0.1,"wake_p99":0.2,"wake_max":1.0,"dpc_count":0,"dpc_max":0.0,"watts":null},
+                       {"score":3960.0,"fps":396.0,"low1":206.0,"jitter":0.4,"latency":7.1,"latency_kind":2,"wake_mean":0.1,"wake_p99":0.2,"wake_max":1.0,"dpc_count":0,"dpc_max":0.0,"watts":null}],
+            "cpu_bound":true}]}"#;
+        let s: Saved = serde_json::from_str(json).unwrap();
+        let o = &s.results[0];
+        assert!(o.small_window && o.base[0].frame_p95.is_none() && o.base[0].hitches == 0);
+        // Stare wyniki ABAB (2 pary) dalej dają ocenę.
+        let score = metrics(o).into_iter().next().unwrap().1.unwrap();
+        assert!(score.ci.is_some() && score.proven);
+        let _ = verdict(o);
+    }
+
     fn m(score: f64, wake_p99: f32, latency: f32) -> Measure {
-        Measure { score, fps: score as f32 / 10.0, low1: 0.0, jitter: 0.0, latency: Some(latency), latency_kind: 2, wake_mean: 0.1, wake_p99, wake_max: 1.0, dpc_count: 0, dpc_max: 0.0, watts: None, hitches: 0, cpu_single: None, cpu_multi: None, dpc_total: 0.0, wait_max: 0.0 }
+        Measure { score, fps: score as f32 / 10.0, low1: 0.0, jitter: 0.0, latency: Some(latency), latency_kind: 2, wake_mean: 0.1, wake_p99, wake_max: 1.0, dpc_count: 0, dpc_max: 0.0, watts: None, hitches: 0, cpu_single: None, cpu_multi: None, dpc_total: 0.0, wait_max: 0.0, frame_p95: None }
     }
 
     #[test]
@@ -1129,8 +1287,9 @@ mod tests {
 
     #[test]
     fn time_estimate() {
-        assert_eq!(minutes(1), 7);
-        assert_eq!(minutes(10), 67);
+        // Rozgrzewka i 3 pary po 80 s.
+        assert_eq!(minutes(1), 10);
+        assert_eq!(minutes(10), 94);
     }
 }
 
