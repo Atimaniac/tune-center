@@ -175,7 +175,25 @@ pub enum Mark {
     ShaderCacheFull,
     /// Proces gry używa co najmniej 95 % przydzielonej pamięci karty.
     VramFull(u32),
+    // --- czwarta runda ---
+    /// Wątek procesu czekał na globalną blokadę interfejsu Windows (UserCrit).
+    UiWait(u32),
+    /// Proces trzymał globalną blokadę interfejsu Windows.
+    UiHeld(u32),
+    /// Zapytanie DNS w wątku procesu (szukana nazwa).
+    Dns(u32, String),
+    /// Duży TRIM na dysku (bajty).
+    Trim(u64),
+    /// Proces czytał albo zapisywał plik w folderze OneDrive.
+    OneDrive(u32),
+    /// Od serwera gry nic nie przychodziło, choć gra wysyłała.
+    ServerSilent(u32),
+    /// Karta w niskim stanie zasilania albo z niskim zegarem pamięci.
+    GpuLowClock,
+    /// Dysk blisko temperatury ostrzegawczej (nazwa).
+    DiskHot(String),
 }
+
 
 
 /// Licznik długości (u16, znaki) i napis UTF-16 od `at`; zwraca napis i
@@ -241,6 +259,12 @@ pub struct More {
     log_last: HashMap<u32, i64>,
     /// Sprawdzanie podpisu w toku: wątek -> początek, proces, plik.
     code_open: HashMap<u64, (i64, (u32, String))>,
+    /// Foldery OneDrive (ścieżki urządzeń, małe litery) i otwarte w nich pliki.
+    onedrive_roots: Vec<String>,
+    onedrive_files: std::collections::HashSet<u64>,
+    onedrive_last: HashMap<u32, i64>,
+    /// Zapytania DNS w toku: wątek -> początek, proces, nazwa.
+    dns_open: HashMap<u64, (i64, u32, String)>,
     /// Tryb hybrydowy obrazu procesu (DXGI HybridPresentMode: 1, 2 - kopia
     /// z karty, która liczy, do karty, która wyświetla).
     hybrid: HashMap<u32, u32>,
@@ -463,8 +487,51 @@ impl More {
         }
     }
 
+    /// Foldery OneDrive jako ścieżki urządzeń (\Device\HarddiskVolumeN\...).
+    pub fn set_onedrive(&mut self, roots: Vec<String>) {
+        self.onedrive_roots = roots.into_iter().map(|r| r.to_ascii_lowercase().trim_end_matches('\\').to_owned() + "\\").collect();
+    }
+
+    /// Odczyt albo zapis pliku: plik w folderze OneDrive (jeden ślad na `gap`).
+    pub fn file_io(&mut self, at: i64, pid: u32, object: u64, gap: i64) {
+        if !self.onedrive_files.contains(&object) {
+            return;
+        }
+        let last = self.onedrive_last.entry(pid).or_insert(i64::MIN);
+        if at.saturating_sub(*last) >= gap {
+            *last = at;
+            self.mark(at, at, Mark::OneDrive(pid));
+        }
+    }
+
+    /// Zapytanie DNS w wątku `tid`: początek (proces, nazwa) albo koniec.
+    pub fn dns(&mut self, tid: u64, at: i64, start: Option<(u32, String)>) {
+        match start {
+            Some((pid, name)) => {
+                if self.dns_open.len() < 4096 {
+                    self.dns_open.insert(tid, (at, pid, name));
+                }
+            }
+            None => {
+                if let Some((from, pid, name)) = self.dns_open.remove(&tid) {
+                    self.mark(from, at, Mark::Dns(pid, name));
+                }
+            }
+        }
+    }
+
     /// Otwarcie pliku: zapamiętuje logi silnika gry.
     pub fn file_opened(&mut self, object: u64, path: &str) {
+        if !self.onedrive_roots.is_empty() {
+            let p = path.to_ascii_lowercase();
+            if self.onedrive_roots.iter().any(|r| p.starts_with(r.as_str())) {
+                if self.onedrive_files.len() < 100_000 {
+                    self.onedrive_files.insert(object);
+                }
+            } else {
+                self.onedrive_files.remove(&object);
+            }
+        }
         if is_engine_log(path) {
             if self.log_files.len() < 1024 {
                 self.log_files.insert(object, path.to_owned());
@@ -645,6 +712,17 @@ pub fn zstr_ansi(data: &[u8], at: usize) -> Option<(String, usize)> {
     Some((String::from_utf8_lossy(&rest[..n]).into_owned(), at + n + 1))
 }
 
+/// Cisza w odbiorze UDP gry: odstęp `gap_ms` od poprzedniego odebranego
+/// pakietu, typowy odstęp `typical_ms`; gra wysyłała w tym czasie.
+pub fn server_silent(gap_ms: f64, typical_ms: f64, sent_meanwhile: bool) -> bool {
+    sent_meanwhile && gap_ms >= 150.0f64.max(typical_ms * 4.0) && gap_ms < 30_000.0
+}
+
+/// Dysk blisko temperatury ostrzegawczej (2 °C).
+pub fn disk_hot(temp_c: f32, warning_c: Option<f32>) -> bool {
+    warning_c.is_some_and(|w| w > 0.0 && temp_c >= w - 2.0)
+}
+
 /// Klatka dłuższa o pełne odświeżenia ekranu: przy V-Sync klatka spóźniona
 /// o chwilę czeka na następne odświeżenie (17 ms staje się 33 ms). Gra szła
 /// równo z odświeżaniem (`typical_ms` blisko okresu), a długa klatka to
@@ -814,6 +892,30 @@ mod tests {
     }
 
     #[test]
+    fn fourth_round_helpers() {
+        assert!(server_silent(400.0, 16.0, true));
+        assert!(!server_silent(400.0, 16.0, false));
+        assert!(!server_silent(100.0, 16.0, true));
+        assert!(!server_silent(300.0, 100.0, true));
+        assert!(disk_hot(69.0, Some(70.0)));
+        assert!(!disk_hot(60.0, Some(70.0)));
+        assert!(!disk_hot(90.0, None));
+        let mut m = More::default();
+        m.set_onedrive(vec!["\\Device\\HarddiskVolume3\\Users\\A\\OneDrive".into()]);
+        m.file_opened(1, "\\Device\\HarddiskVolume3\\Users\\A\\OneDrive\\Documents\\My Games\\x.sav");
+        m.file_opened(2, "\\Device\\HarddiskVolume3\\Games\\x.pak");
+        m.file_io(100, 7, 1, 10);
+        m.file_io(105, 7, 1, 10);
+        m.file_io(100, 7, 2, 10);
+        assert_eq!(m.overlap(0, 200, |k| *k == Mark::OneDrive(7)), 0);
+        assert!(m.mark_near(90, 110, 0, |k| *k == Mark::OneDrive(7)).is_some());
+        assert_eq!(m.marks().iter().filter(|x| x.2 == Mark::OneDrive(7)).count(), 1);
+        m.dns(5, 200, Some((7, "api.game.com".into())));
+        m.dns(5, 260, None);
+        assert_eq!(m.overlap(200, 300, |k| matches!(k, Mark::Dns(7, _))), 60);
+    }
+
+    #[test]
     fn vsync_and_timer_patterns() {
         let period = 1000.0 / 60.0;
         assert!(vsync_rounded(33.4, 16.7, period));
@@ -872,6 +974,12 @@ mod live {
         std::thread::sleep(std::time::Duration::from_secs(2));
         // Start procesu i wczytanie bibliotek przez niego.
         let _ = std::process::Command::new("cmd").args(["/c", "ver"]).output();
+        // Zapytanie DNS w tym wątku i usunięcie pliku 256 MB (TRIM).
+        let _ = std::net::ToSocketAddrs::to_socket_addrs(&("tunecenter-test.invalid", 80));
+        let big = std::env::temp_dir().join("tc_trim_test.bin");
+        let _ = std::fs::write(&big, vec![1u8; 256 << 20]);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let _ = std::fs::remove_file(&big);
         std::thread::sleep(std::time::Duration::from_secs(secs));
         let c = trace.collector.lock().unwrap();
         eprintln!("period {} ms", c.context.period_ms);
@@ -932,3 +1040,4 @@ impl More {
         &self.marks
     }
 }
+

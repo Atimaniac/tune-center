@@ -1363,6 +1363,17 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
 - **pamięć podręczna shaderów Windows pełna** (zamiast „kompilacja shaderów”),
 - **zapytanie WMI** - program (z nazwą) odpytywał Windows o czujniki; słaby
   ślad,
+- **blokada interfejsu Windows** (UserCrit) - gra czekała, a inny program
+  (z nazwą, zwykle właśnie zamykany) ją trzymał,
+- **gra czekała na DNS** (z nazwą serwera), **serwer gry przestał
+  odpowiadać** (gra wysyłała, nic nie przychodziło, router odpowiadał),
+- przy wolnym odczycie: **dysk wykonywał TRIM** (duże usuwanie), **dysk blisko
+  przegrzania** (2 °C od progu ostrzegawczego), **plik gry w folderze
+  OneDrive**,
+- **karta w niskim stanie zasilania** - długa klatka karty albo czekanie na
+  kartę tuż po niskim stanie (P5 i niżej) lub niskim zegarze pamięci;
+  nagrywanie w tle przez Xbox Game Bar i NVIDIA Container są na liście
+  programów w tle,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
 
 Zajęcie procesora przez programy, pamięć i powód ograniczenia procesora

@@ -585,6 +585,7 @@ mod sys {
                 // temperatura). Odczyt co pół sekundy - częstsze potrafi
                 // spowalniać grę na niektórych kartach.
                 let nvml = crate::gpu::nvml::Nvml::load();
+                let (mut mem_max, mut gpu_last) = (0u32, qpc());
                 let mut tracker = CpuTracker::default();
                 let mut thread_prev: HashMap<u32, u64> = HashMap::new();
                 let mut memory_prev: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -594,11 +595,27 @@ mod sys {
                 let mut round = 0u32;
                 while !s.load(Ordering::Relaxed) {
                     // Krótkie drzemki, żeby zatrzymanie pomiaru nie czekało.
-                    for _ in 0..PERIOD_MS / 50 {
+                    for tick in 0..PERIOD_MS / 50 {
                         if s.load(Ordering::Relaxed) {
                             return;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(50));
+                        // Stan zasilania karty co 100 ms: niski stan (P5 i niżej)
+                        // albo zegar pamięci poniżej połowy najwyższego w pomiarze.
+                        if tick % 2 == 1 {
+                            if let Some(n) = nvml.as_ref() {
+                                let (pstate, mem) = n.pstate_mem(0);
+                                mem_max = mem_max.max(mem.unwrap_or(0));
+                                let low = pstate.is_some_and(|p| p >= 5) || mem.is_some_and(|m| mem_max > 0 && m * 2 < mem_max);
+                                let now = qpc();
+                                if low {
+                                    if let Ok(mut c) = c.lock() {
+                                        c.context.more.mark(gpu_last, now, crate::hitch_more::Mark::GpuLowClock);
+                                    }
+                                }
+                                gpu_last = now;
+                            }
+                        }
                     }
                     round += 1;
                     let now = qpc();
@@ -637,6 +654,16 @@ mod sys {
                         ctx.resolve_reads(&threads);
                         ctx.sched.resolve(&threads, procs.iter().map(|p| (p.pid, p.name.clone())));
                         ctx.sched.sample(crate::stutter::Sample { from: last, to: now, busy });
+                    }
+                    // Temperatura dysków co 2 s: blisko progu ostrzegawczego.
+                    if round % 4 == 0 {
+                        for d in crate::disks::read_now() {
+                            if crate::hitch_more::disk_hot(d.temp_c, d.warn_c) {
+                                if let Ok(mut c) = c.lock() {
+                                    c.context.more.mark(last, now, crate::hitch_more::Mark::DiskHot(d.name.clone()));
+                                }
+                            }
+                        }
                     }
                     if round % LOG_EVERY == 0 {
                         if let Ok(mut log) = l.lock() {

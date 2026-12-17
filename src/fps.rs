@@ -948,6 +948,21 @@ pub enum Cause {
     Wmi(String),
     /// Pamięć podręczna shaderów Windows pełna - shadery kompilują się od nowa.
     ShaderCacheFull,
+    /// Globalna blokada interfejsu Windows (UserCrit): "" - gra czekała,
+    /// inaczej program, który ją trzymał.
+    UiLock(String),
+    /// Zapytanie DNS w wątku gry (szukana nazwa).
+    Dns(String),
+    /// Duży TRIM na dysku w chwili wolnego odczytu.
+    Trim,
+    /// Gra czytała albo zapisywała plik w folderze OneDrive.
+    OneDrive,
+    /// Od serwera gry nic nie przychodziło, choć gra wysyłała, a router odpowiadał.
+    ServerSilent,
+    /// Karta była w niskim stanie zasilania albo z niskim zegarem pamięci.
+    GpuLowClock,
+    /// Dysk blisko temperatury ostrzegawczej (nazwa).
+    DiskHot(String),
 }
 
 /// Program w tle znany z powodowania zacięć, działający w trakcie pomiaru.
@@ -1100,6 +1115,22 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     if let Some(dll) = ctx.more.dll_in(pid, start, end) {
         return Cause::DllLoad(dll);
     }
+    // Globalna blokada interfejsu Windows: wątek gry czekał co najmniej 4 ms i 30 % klatki.
+    let ui = ctx.more.overlap(start, end, |m| *m == M3::UiWait(pid)) as f64;
+    if ui >= 4.0 * ticks_per_ms && ui >= ms as f64 * 0.3 * ticks_per_ms {
+        let own = std::process::id();
+        let holder = ctx.more.marks().iter().filter(|(a, b, m)| *a <= end && start <= *b && matches!(m, M3::UiHeld(p) if *p != pid && *p != own)).max_by_key(|(a, b, _)| b - a);
+        return Cause::UiLock(match holder {
+            Some((_, _, M3::UiHeld(p))) => ctx.sched.name(*p),
+            _ => String::new(),
+        });
+    }
+    // Wątek gry czekał na odpowiedź DNS przez co najmniej pół klatki.
+    if let Some((t, M3::Dns(_, name))) = ctx.more.marks().iter().filter(|(a, b, m)| *a <= end && start <= *b && matches!(m, M3::Dns(p, _) if *p == pid)).map(|(a, b, m)| ((*b).min(end) - (*a).max(start), m)).max_by_key(|x| x.0) {
+        if t as f64 >= ms as f64 * 0.5 * ticks_per_ms {
+            return Cause::Dns(name.clone());
+        }
+    }
     // Wątek gry czekał na zapis rejestru (co najmniej 2 ms).
     if ctx.more.overlap(start, end, |m| *m == M3::RegistryWait(pid)) as f64 >= 2.0 * ticks_per_ms {
         return Cause::RegistryWait;
@@ -1209,6 +1240,17 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     // 20 % klatki (odczyty równoległe nie sumują się).
     let waiting = ctx.slow_io.iter().filter(|io| io.3 == pid).map(|io| (overlap(io.0, io.1), io)).max_by(|a, b| a.0.total_cmp(&b.0));
     if let Some((_, io)) = waiting.filter(|w| w.0 >= 8.0 && w.0 >= ms * 0.2) {
+        // Duży TRIM (od 64 MB), dysk blisko temperatury ostrzegawczej albo plik w OneDrive.
+        let slack = (500.0 * ticks_per_ms) as i64;
+        if ctx.more.mark_near(start, end, slack, |m| matches!(m, M3::Trim(b) if *b >= 64 << 20)).is_some() {
+            return Cause::Trim;
+        }
+        if let Some(M3::DiskHot(name)) = ctx.more.mark_near(start, end, 0, |m| matches!(m, M3::DiskHot(_))) {
+            return Cause::DiskHot(name.clone());
+        }
+        if ctx.more.mark_near(start, end, 0, |m| *m == M3::OneDrive(pid)).is_some() {
+            return Cause::OneDrive;
+        }
         // Dysk zajmował najwyżej trzecią część czasu odczytu: reszta to kolejka.
         return match ctx.device_ms(io.0, io.1, io.4, ticks_per_ms) {
             Some(device) if device * 3.0 <= io.1 => Cause::DiskQueue,
@@ -1247,12 +1289,21 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     if marks.mark_near(start, end, 0, |m| *m == Mark::WifiScan).is_some() && ctx.net.explains(pid, start, end, ticks_per_ms) {
         return Cause::WifiScan;
     }
+    // Serwer gry milczał, choć gra wysyłała, a router odpowiadał.
+    if ctx.more.mark_near(start, end, 0, |m| *m == M3::ServerSilent(pid)).is_some() && !ctx.net.explains(pid, start, end, ticks_per_ms) {
+        return Cause::ServerSilent;
+    }
     // Sieć: przerwa w odpowiedziach routera albo ponowne wysyłki gry.
     if ctx.net.explains(pid, start, end, ticks_per_ms) {
         return Cause::Network;
     }
     // Dysk: gra czytała co najmniej 4 MiB albo zapisała 256 KiB.
     let bytes = |want: Io| ctx.io.iter().filter(|(t, p, _, kind)| *kind == want && *p == pid && inside(*t)).map(|x| x.2).sum::<u64>();
+    if bytes(Io::Read) >= 4 << 20 || bytes(Io::Write) >= 256 << 10 {
+        if ctx.more.mark_near(start, end, 0, |m| *m == M3::OneDrive(pid)).is_some() {
+            return Cause::OneDrive;
+        }
+    }
     if bytes(Io::Read) >= 4 << 20 {
         return Cause::DiskRead;
     }
@@ -1337,6 +1388,9 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
         }
         // Czekał na przerwanie, a karta liczyła w tym czasie klatkę gry.
         if interrupt && !sleep(reason) && t * 2 >= span && own_gpu >= ms * 0.5 {
+            if ctx.more.mark_near(start, end, near3(300.0), |m| *m == M3::GpuLowClock).is_some() {
+                return Cause::GpuLowClock;
+            }
             return Cause::GpuSync;
         }
     }
@@ -1361,6 +1415,10 @@ pub fn classify(hitch: (i64, f32), typical_ms: f32, pid: u32, ctx: &Context, tic
     }
     // Karta liczyła klatkę gry przez co najmniej 70 % zacięcia.
     if own_gpu >= ms * 0.7 {
+        // Karta zaczynała klatkę w niskim stanie zasilania (do 0,3 s wcześniej).
+        if ctx.more.mark_near(start, end, near3(300.0), |m| *m == M3::GpuLowClock).is_some() {
+            return Cause::GpuLowClock;
+        }
         return Cause::GpuFrame;
     }
     // Urządzenie USB budziło się z uśpienia w trakcie klatki (słaby ślad).
@@ -1860,6 +1918,12 @@ mod sys {
     /// Sterownik NVIDIA: planowany czas flipu (FlipRequest, TraceLogging: alloc,
     /// vidPnSourceId, ts, token) - jak w PresentMon.
     const NV_DISPLAY: GUID = GUID::from_u128(0xAE4F8626_8265_40D1_A70B_11B64240E8E9);
+    /// Czwarta runda: klient DNS (3006 zapytanie, 3008 wynik) i diagnostyka
+    /// dysków (222: TRIM wyższego poziomu - rozmiar od 48 bajtu).
+    const DNS_CLIENT: GUID = GUID::from_u128(0x1C95126E_7EEA_49A9_A3FE_A378B03DDB4D);
+    const STOR_DIAG: GUID = GUID::from_u128(0xF5D05B38_80A6_4653_825D_C414E4AB3C68);
+    /// Kernel-Network: UDP wysłane / odebrane (IPv4 42/43, IPv6 58/59).
+    const UDP_EVENTS: [u16; 4] = [42, 43, 58, 59];
 
     /// Układ pól zdarzenia TraceLogging: wszystkie mają numer 0, więc
     /// rozróżniamy je po opisie pól dołączonym do zdarzenia.
@@ -1963,6 +2027,35 @@ mod sys {
         priority: i32,
         flags: u32,
         exe: [u16; 260],
+    }
+
+    /// Foldery OneDrive użytkownika jako ścieżki urządzeń (tak jak w zdarzeniach
+    /// plików): zmienne środowiska OneDrive*, litera dysku zamieniona przez
+    /// QueryDosDeviceW na \Device\HarddiskVolumeN.
+    pub fn onedrive_roots() -> Vec<String> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+        }
+        let mut out = Vec::new();
+        for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+            let Ok(path) = std::env::var(var) else { continue };
+            let Some((drive, rest)) = path.split_once(':') else { continue };
+            let name: Vec<u16> = format!("{drive}:").encode_utf16().chain([0]).collect();
+            let mut buf = [0u16; 512];
+            // SAFETY: nazwa zakończona zerem, bufor o podanej długości.
+            let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n == 0 {
+                continue;
+            }
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(n);
+            let device = String::from_utf16_lossy(&buf[..end]);
+            let root = format!("{device}{rest}");
+            if !out.contains(&root) {
+                out.push(root);
+            }
+        }
+        out
     }
 
     /// Nazwy plików działających procesów.
@@ -2225,6 +2318,19 @@ mod sys {
             }
         } else if p == SHADER_CACHE {
             with(&mut |m| m.mark(at, at, Mark::ShaderCacheFull));
+        } else if p == DNS_CLIENT {
+            let key = h.ThreadId as u64;
+            if id == 3006 {
+                let name = zstr_utf16(data, 0).map(|s| s.0).unwrap_or_default();
+                let pid = h.ProcessId;
+                with(&mut |m| m.dns(key, at, Some((pid, name.clone()))));
+            } else {
+                with(&mut |m| m.dns(key, at, None));
+            }
+        } else if p == STOR_DIAG {
+            // GUID (16), numer dysku, Irp, stan, flagi, liczba zakresów, przesunięcie, długość.
+            let bytes = u64_at(data, 48)?;
+            with(&mut |m| m.mark(at, at, Mark::Trim(bytes)));
         } else if p == KERNEL_MEMORY {
             let us = u64_at(data, 0)?;
             if (1000..10_000_000).contains(&us) {
@@ -2378,8 +2484,47 @@ mod sys {
             }
             return;
         }
+        if h.ProviderId == KERNEL_NETWORK && UDP_EVENTS.contains(&id) {
+            // Cisza serwera: pamięć wątku na proces (ostatni odbiór, ostatnie
+            // wysłanie, typowy odstęp); blokada tylko przy ciszy.
+            thread_local! {
+                static UDP: std::cell::RefCell<HashMap<u32, (i64, i64, f64)>> = std::cell::RefCell::new(HashMap::new());
+            }
+            let Some(pid) = u32_at(data, 0).filter(|p| *p > 4) else { return };
+            let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+            let receive = id == 43 || id == 59;
+            let silent = UDP.with(|u| {
+                let mut u = u.borrow_mut();
+                if u.len() > 4096 {
+                    u.clear();
+                }
+                let s = u.entry(pid).or_insert((0, 0, 0.0));
+                if !receive {
+                    s.1 = h.TimeStamp;
+                    return None;
+                }
+                let (last, sent) = (s.0, s.1);
+                s.0 = h.TimeStamp;
+                if last == 0 {
+                    return None;
+                }
+                let gap = (h.TimeStamp - last) as f64 * per_tick;
+                let typical = s.2;
+                if gap < 1000.0 {
+                    s.2 = if typical == 0.0 { gap } else { typical * 0.95 + gap * 0.05 };
+                }
+                (typical > 0.0 && crate::hitch_more::server_silent(gap, typical, sent > last)).then_some(last)
+            });
+            if let Some(from) = silent {
+                if let Ok(mut c) = collector.lock() {
+                    c.context.more.mark(from, h.TimeStamp, crate::hitch_more::Mark::ServerSilent(pid));
+                }
+            }
+            return;
+        }
         if h.ProviderId == KERNEL_NETWORK {
             if let (true, Some(pid)) = (NETWORK_RESENT.contains(&id), u32_at(data, 0)) {
+
                 if let Ok(mut c) = collector.lock() {
                     c.context.net.resent(h.TimeStamp, pid);
                 }
@@ -2556,6 +2701,21 @@ mod sys {
             if let Ok(mut c) = collector.lock() {
                 let per_tick = c.ms_per_tick;
                 c.context.swap_chain(h.TimeStamp, h.ProcessId, h.ThreadId, id % 2 == 1, per_tick);
+            }
+            return;
+        }
+        if h.ProviderId == WIN32K && matches!(id, 164 | 166 | 167) {
+            // Czekanie (µs od 8 bajtu) od 4 ms, trzymanie (ms od 8 bajtu) od 8 ms.
+            let Some(v) = u32_at(data, 8) else { return };
+            let per_tick = f64::from_bits(MS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+            let ms = if id == 167 { v as f64 } else { v as f64 / 1000.0 };
+            if ms < if id == 167 { 8.0 } else { 4.0 } || ms > 60_000.0 || per_tick <= 0.0 {
+                return;
+            }
+            let from = h.TimeStamp - (ms / per_tick) as i64;
+            let mark = if id == 167 { crate::hitch_more::Mark::UiHeld(h.ProcessId) } else { crate::hitch_more::Mark::UiWait(h.ProcessId) };
+            if let Ok(mut c) = collector.lock() {
+                c.context.more.mark(from, h.TimeStamp, mark);
             }
             return;
         }
@@ -2837,6 +2997,7 @@ mod sys {
                     if let (Some(object), Some(size)) = (u64_at(data, 16), u32_at(data, 36)) {
                         if let Ok(mut c) = collector.lock() {
                             let merge = c.io_merge_ticks();
+                            c.context.more.file_io(h.TimeStamp, h.ProcessId, object, merge * 5);
                             if id == FILE_WRITE {
                                 let gap = merge * 5;
                                 c.context.more.file_written(h.TimeStamp, h.ProcessId, object, gap);
@@ -3067,6 +3228,9 @@ mod sys {
         if s.name == EXTRA.name {
             let _ = enable_ids(handle, &DXGKRNL, 0x0100_0000 | 0x20_0000 | 0x40, &[1100, 1101, 1102, 350, 352, 1106, 1107, 33]);
             let _ = enable_ids(handle, &D3D12, 0x2 | 0x8, &[132, 133, 139, 140]);
+            // Globalna blokada interfejsu (UserCrit): tysiące zdarzeń na sekundę,
+            // krótkie odrzucane przed blokadą zbieracza.
+            let _ = enable_ids(handle, &WIN32K, 0x1000_0000, &[164, 166, 167]);
         } else if s.name == LIGHT.name {
             for (provider, keywords) in [(DXGI, 0u64), (D3D9, 0), (DXGKRNL, DXGKRNL_PRESENT_KEYWORDS)] {
                 let code =
@@ -3098,7 +3262,10 @@ mod sys {
             let _ = unsafe { EnableTraceEx2(handle, &DXGKRNL, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 4, DXGKRNL_KEYWORDS, 0, 0, None) };
             enable_win32k(handle);
             // Bez filtra numerów przychodziłby każdy pakiet - wtedy wcale.
-            let _ = enable_ids(handle, &KERNEL_NETWORK, NETWORK_KEYWORDS, &NETWORK_RESENT);
+            let network: Vec<u16> = NETWORK_RESENT.iter().chain(&UDP_EVENTS).copied().collect();
+            let _ = enable_ids(handle, &KERNEL_NETWORK, NETWORK_KEYWORDS, &network);
+            let _ = enable_ids_level(handle, &DNS_CLIENT, 4, 0x8000_0000_0000_0000, &[3006, 3008]);
+            let _ = enable_ids_level(handle, &STOR_DIAG, 4, 0x4000_0000_0000, &[222]);
             let _ = enable_ids(handle, &STORPORT, STORPORT_KEYWORDS, &[STORPORT_DONE]);
             let audio: Vec<u16> = AUDIO_GAPS.iter().chain(&AUDIO_DEVICE).copied().collect();
             let _ = enable_ids(handle, &AUDIO, AUDIO_KEYWORDS | 0x4000_0000_0000_0000, &audio);
@@ -3188,6 +3355,7 @@ mod sys {
                 c.context.period_ms = crate::stutter::refresh_period_ms().unwrap_or(0.0);
                 let period = c.context.period_ms;
                 c.context.latency.set_period(period);
+                c.context.more.set_onedrive(onedrive_roots());
             }
             let mut trace = Self { collector, sessions: Vec::new(), watch: None };
             let (handle, consumer) = open(FRAMES, &trace.collector)?;
@@ -4940,6 +5108,36 @@ mod event_cause_tests {
     }
 
     #[test]
+    fn fourth_round_causes_in_classification() {
+        use crate::hitch_more::Mark;
+        let run = |f: &dyn Fn(&mut Context)| {
+            let mut ctx = Context::default();
+            f(&mut ctx);
+            classify((1000, 100.0), 0.0, 7, &ctx, 1.0, &|_| String::new())
+        };
+        assert_eq!(run(&|c| c.more.mark(920, 980, Mark::UiWait(7))), Cause::UiLock(String::new()));
+        assert_eq!(
+            run(&|c| {
+                c.more.mark(920, 980, Mark::UiWait(7));
+                c.more.mark(900, 990, Mark::UiHeld(44));
+            }),
+            Cause::UiLock("PID 44".into())
+        );
+        assert_eq!(run(&|c| c.more.mark(910, 990, Mark::Dns(7, "api.x".into()))), Cause::Dns("api.x".into()));
+        assert_eq!(run(&|c| c.more.mark(950, 960, Mark::Dns(7, "api.x".into()))), Cause::Unknown);
+        assert_eq!(run(&|c| c.more.mark(930, 990, Mark::ServerSilent(7))), Cause::ServerSilent);
+        // Wolny odczyt gry: TRIM 128 MB, gorący dysk, plik w OneDrive.
+        let slow = |c: &mut Context| {
+            c.slow_read(990, 40.0, 1, 5);
+            c.slow_io.last_mut().unwrap().3 = 7;
+        };
+        assert_eq!(run(&|c| { slow(c); c.more.mark(960, 960, Mark::Trim(128 << 20)); }), Cause::Trim);
+        assert_eq!(run(&|c| { slow(c); c.more.mark(900, 1000, Mark::DiskHot("NM760".into())); }), Cause::DiskHot("NM760".into()));
+        assert_eq!(run(&|c| { slow(c); c.more.mark(960, 960, Mark::OneDrive(7)); }), Cause::OneDrive);
+        assert_eq!(run(&|c| slow(c)), Cause::SlowDisk);
+    }
+
+    #[test]
     fn more_causes_survive_the_history_file() {
         for c in [
             Cause::GpuSlow("thermal".into()),
@@ -4993,6 +5191,13 @@ mod event_cause_tests {
             Cause::EngineLog("unload".into()),
             Cause::Wmi("x".into()),
             Cause::ShaderCacheFull,
+            Cause::UiLock(String::new()),
+            Cause::Dns("a".into()),
+            Cause::Trim,
+            Cause::OneDrive,
+            Cause::ServerSilent,
+            Cause::GpuLowClock,
+            Cause::DiskHot("d".into()),
         ] {
             let json = serde_json::to_string(&c).unwrap();
             assert_eq!(serde_json::from_str::<Cause>(&json).unwrap(), c);

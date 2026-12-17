@@ -13,6 +13,8 @@ use std::time::Duration;
 pub struct Disk {
     pub name: String,
     pub temp_c: f32,
+    /// Temperatura ostrzegawcza podana przez dysk (°C).
+    pub warn_c: Option<f32>,
 }
 
 pub struct Disks {
@@ -71,6 +73,13 @@ pub fn parse_temperature(buf: &[u8]) -> Option<f32> {
     }
     best.map(f32::from)
 }
+
+/// Temperatura ostrzegawcza dysku (WarningTemperature, i16 pod adresem 10).
+pub fn parse_warning(buf: &[u8]) -> Option<f32> {
+    let t = u16_at(buf, 10)? as i16;
+    (t > 0 && t < 150).then_some(t as f32)
+}
+
 
 /// Nazwa dysku z odpowiedzi STORAGE_DEVICE_DESCRIPTOR: producent i model.
 /// VendorIdOffset jest pod adresem 12, ProductIdOffset pod 16; zero = brak.
@@ -168,7 +177,7 @@ pub fn nvme_power() -> Vec<NvmePower> {
 
 #[cfg(windows)]
 mod imp {
-    use super::{parse_name, parse_temperature, Disk};
+    use super::{parse_name, parse_temperature, parse_warning, Disk};
     use std::ffi::c_void;
 
     const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
@@ -328,13 +337,14 @@ mod imp {
             if handle == INVALID_HANDLE || handle == 0 {
                 continue;
             }
-            let temp = query(handle, STORAGE_DEVICE_TEMPERATURE_PROPERTY)
-                .and_then(|buf| parse_temperature(&buf));
+            let descriptor = query(handle, STORAGE_DEVICE_TEMPERATURE_PROPERTY);
+            let warn_c = descriptor.as_deref().and_then(parse_warning);
+            let temp = descriptor.and_then(|buf| parse_temperature(&buf));
             if let Some(temp_c) = temp {
                 let name = query(handle, STORAGE_DEVICE_PROPERTY)
                     .and_then(|buf| parse_name(&buf))
                     .unwrap_or_else(|| format!("Disk {n}"));
-                out.push(Disk { name, temp_c });
+                out.push(Disk { name, temp_c, warn_c });
             }
             // SAFETY: uchwyt jest poprawny i zamykany dokładnie raz.
             unsafe { CloseHandle(handle) };

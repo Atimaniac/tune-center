@@ -410,6 +410,7 @@ mod tests {
         let disks = [Disk {
             name: "Samsung SSD 980 PRO 1TB".to_owned(),
             temp_c: 43.0,
+            warn_c: None,
         }];
         let out = tiles(&temps, None, &disks);
         // Samsung z Windows, WDC z czujników, pamięć na końcu.

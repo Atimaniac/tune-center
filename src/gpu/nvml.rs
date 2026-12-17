@@ -280,6 +280,18 @@ impl Nvml {
         pick(&names, index, name).map(|i| self.devices[i].0)
     }
 
+    /// Stan zasilania (P0-P15) i zegar pamięci (MHz) karty `index` - dwa
+    /// lekkie odczyty, do pomiaru FPS 10 razy na sekundę.
+    pub fn pstate_mem(&self, index: usize) -> (Option<u32>, Option<u32>) {
+        let Some(dev) = self.devices.get(index).map(|d| d.0) else { return (None, None) };
+        let mut p = 0u32;
+        let mut m = 0u32;
+        // SAFETY: uchwyt z NVML, wskaźniki na lokalne zmienne u32.
+        let pstate = self.pstate.and_then(|f| (unsafe { f(dev, &mut p) } == 0 && p < 32).then_some(p));
+        let mem = self.clock.and_then(|f| (unsafe { f(dev, 2, &mut m) } == 0).then_some(m));
+        (pstate, mem)
+    }
+
     /// Przyczyny obniżenia zegara karty `index` (bity nvml.h) - jeden odczyt,
     /// do pomiaru FPS co pół sekundy.
     pub fn clock_reasons(&self, index: usize) -> Option<u64> {

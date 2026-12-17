@@ -370,6 +370,14 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         },
         Cause::Wmi(name) => crate::trf!("zapytanie WMI: {name}", "WMI query: {name}"),
         Cause::ShaderCacheFull => tr("pamięć podręczna shaderów Windows pełna", "Windows shader cache full").to_owned(),
+        Cause::UiLock(name) if name.is_empty() => tr("gra czekała na blokadę interfejsu Windows", "the game waited for the Windows UI lock").to_owned(),
+        Cause::UiLock(name) => crate::trf!("{name} trzymał blokadę interfejsu Windows", "{name} held the Windows UI lock"),
+        Cause::Dns(name) => crate::trf!("gra czekała na DNS ({name})", "the game waited for DNS ({name})"),
+        Cause::Trim => tr("dysk wykonywał TRIM (usuwanie plików)", "the drive was running TRIM (file deletion)").to_owned(),
+        Cause::OneDrive => tr("plik gry w folderze OneDrive", "a game file in the OneDrive folder").to_owned(),
+        Cause::ServerSilent => tr("serwer gry przestał odpowiadać", "the game server went silent").to_owned(),
+        Cause::GpuLowClock => tr("karta w niskim stanie zasilania", "graphics card in a low power state").to_owned(),
+        Cause::DiskHot(name) => crate::trf!("dysk {name} blisko przegrzania", "drive {name} close to overheating"),
         Cause::Starved(name) if name.is_empty() => tr("budzenie rdzenia procesora", "processor core waking up").to_owned(),
         Cause::Starved(name) => crate::trf!("procesor zajęty przez {name}", "processor taken by {name}"),
     }
@@ -704,6 +712,34 @@ fn cause_hint(cause: &Cause) -> &'static str {
         Cause::ShaderCacheFull => tr(
             "Gra kompilowała shadery, a pamięć podręczna shaderów Windows (D3DSCache) zgłosiła, że jest pełna - nowe shadery nie są zapisywane i kompilują się przy każdym uruchomieniu. Wyczyść pamięć podręczną DirectX w Oczyszczaniu dysku albo zwiększ jej rozmiar w panelu sterownika (Shader Cache Size).",
             "The game compiled shaders and the Windows shader cache (D3DSCache) reported it is full - new shaders are not saved and compile on every launch. Clear the DirectX shader cache in Disk Cleanup or raise its size in the driver panel (Shader Cache Size).",
+        ),
+        Cause::UiLock(_) => tr(
+            "Wątek gry czekał co najmniej 4 ms i 30 % klatki na globalną blokadę interfejsu Windows (UserCrit), którą trzymał inny proces - najczęściej program, który właśnie się zamykał i sprzątał swoje okna. Na tej blokadzie stoją wtedy wszystkie programy, także pobieranie wejścia przez grę. Pomaga niezamykanie ciężkich programów w trakcie gry.",
+            "The game thread waited at least 4 ms and 30 % of the frame for the global Windows UI lock (UserCrit) that another process held - most often a program that was just closing and cleaning up its windows. Every program waits on that lock, including the game taking input. Not closing heavy programs while playing helps.",
+        ),
+        Cause::Dns(_) => tr(
+            "Wątek gry czekał na odpowiedź DNS (zamiana nazwy serwera na adres) przez co najmniej pół klatki - gra pytała o nazwę w głównym wątku. Pomaga szybszy serwer DNS (np. routera albo 1.1.1.1) i stabilne łącze; przyczyna leży w samej grze.",
+            "The game thread waited for a DNS answer (turning a server name into an address) for at least half the frame - the game looked a name up on its main thread. A faster DNS server (e.g. the router's or 1.1.1.1) and a stable connection help; the root cause is in the game.",
+        ),
+        Cause::Trim => tr(
+            "Gra czekała na dysk, a dysk wykonywał w tym czasie TRIM dużego obszaru (od 64 MB) - zwykle po usunięciu dużych plików (aktualizacja, instalator, kosz). Na części dysków TRIM wstrzymuje inne operacje. Nie usuwaj dużych plików w trakcie gry.",
+            "The game waited for the drive while the drive ran TRIM over a large area (64 MB or more) - usually after deleting large files (an update, an installer, the recycle bin). On some drives TRIM stalls other operations. Do not delete large files while playing.",
+        ),
+        Cause::OneDrive => tr(
+            "W trakcie klatki gra czytała albo zapisywała plik w folderze synchronizowanym przez OneDrive (np. Dokumenty\\My Games: zapisy, ustawienia, pamięć shaderów). OneDrive synchronizuje go w tym samym czasie. Wyłącz synchronizację folderu Dokumenty albo przenieś dane gry poza OneDrive.",
+            "During the frame the game read or wrote a file in a folder synced by OneDrive (e.g. Documents\\My Games: saves, settings, shader cache). OneDrive syncs it at the same time. Turn off syncing of the Documents folder or move the game data out of OneDrive.",
+        ),
+        Cause::ServerSilent => tr(
+            "Gra wysyłała pakiety, ale przez co najmniej 150 ms (i 4 razy dłużej niż zwykle) nic nie przychodziło od serwera, a router odpowiadał normalnie - przerwa jest dalej w sieci albo na serwerze gry. W grze sieciowej obraz staje albo postać się cofa.",
+            "The game kept sending packets, but for at least 150 ms (and 4 times longer than usual) nothing came back from the server, while the router answered normally - the gap is further out in the network or on the game server. In an online game the picture stops or the character rubber-bands.",
+        ),
+        Cause::GpuLowClock => tr(
+            "Ta klatka długo liczyła się na karcie albo gra czekała na kartę, a do 0,3 s wcześniej karta była w niskim stanie zasilania (P5 i niżej) albo z niskim zegarem pamięci i musiała przyspieszyć. Pomaga tryb zasilania karty „maksymalna wydajność” na czas gry.",
+            "This frame took long on the graphics card or the game waited for it, and up to 0.3 s earlier the card was in a low power state (P5 or lower) or had a low memory clock and had to speed up. The card's \"prefer maximum performance\" power mode while playing helps.",
+        ),
+        Cause::DiskHot(_) => tr(
+            "Gra czekała na dysk, a dysk był w granicach 2 °C od swojej temperatury ostrzegawczej - przy niej dyski NVMe same zwalniają. Pomaga radiator na dysk i przepływ powietrza w obudowie.",
+            "The game waited for the drive while the drive was within 2 °C of its warning temperature - NVMe drives slow themselves down there. A heatsink on the drive and case airflow help.",
         ),
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",

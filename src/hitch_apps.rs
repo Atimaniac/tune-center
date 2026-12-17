@@ -138,6 +138,9 @@ const BACKGROUND: &[(&str, &str, Group)] = &[
     ("amdrsserv.exe", "AMD Software", Group::Capture),
     ("amdrssrcext.exe", "AMD ReLive", Group::Capture),
     ("obs64.exe", "OBS Studio", Group::Capture),
+    // Xbox Game Bar: nagrywanie w tle (Microsoft: może obniżać wydajność gry).
+    ("bcastdvr.exe", "Xbox Game Bar - nagrywanie w tle", Group::Capture),
+    ("nvcontainer.exe", "NVIDIA Container", Group::Capture),
     ("obs32.exe", "OBS Studio", Group::Capture),
     ("streamlabs obs.exe", "Streamlabs", Group::Capture),
     ("tiktok live studio.exe", "TikTok LIVE Studio", Group::Capture),
