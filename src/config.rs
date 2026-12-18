@@ -174,7 +174,7 @@ pub struct Config {
     /// Cena energii za kWh do kosztu sesji w zakładce POWER (0 = nie pokazuj).
     #[serde(default = "default_price")]
     pub energy_price: f32,
-    /// Waluta ceny energii (np. "zł").
+    /// Kod waluty ceny energii (np. "PLN"; starsze wersje: "zł").
     #[serde(default = "default_currency")]
     pub energy_currency: String,
     /// Trwały licznik energii (dziś, tydzień, łącznie) w zakładce POWER.
@@ -208,7 +208,7 @@ fn default_price() -> f32 {
 }
 
 fn default_currency() -> String {
-    "zł".to_owned()
+    "PLN".to_owned()
 }
 
 fn yes() -> bool {

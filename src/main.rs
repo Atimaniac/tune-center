@@ -1129,31 +1129,6 @@ impl App {
                     "At startup and then every 15 minutes the program asks GitHub for the latest release and shows a note at the bottom of the window that a newer version is ready to install. It downloads nothing on its own.",
                 ),
             );
-
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::tr("Cena energii za kWh:", "Energy price per kWh:"));
-                let mut price = self.fans.config.energy_price;
-                let mut currency = self.fans.config.energy_currency.clone();
-                let a = ui.add(
-                    egui::DragValue::new(&mut price)
-                        .range(0.0..=100.0)
-                        .speed(0.01)
-                        .max_decimals(2),
-                );
-                let b = ui.add(egui::TextEdit::singleline(&mut currency).desired_width(48.0).char_limit(6));
-                if a.changed() || b.changed() {
-                    self.fans.config.energy_price = price;
-                    self.fans.config.energy_currency = currency;
-                    self.fans.config.save();
-                }
-            });
-            option_note(
-                ui,
-                crate::i18n::tr(
-                    "Do kosztu energii zużytej w sesji (zakładka POWER). 0 ukrywa koszt.",
-                    "Used for the cost of energy used in the session (POWER tab). 0 hides the cost.",
-                ),
-            );
         });
     }
 
@@ -1193,7 +1168,7 @@ impl App {
                     crate::i18n::tr("Kompilacja shaderów gier z góry, z samych plików gry: Unity, Unreal Engine (DX11 i DX12), Dagor, Source 2, REDengine 3, RAGE, ForzaTech, Santa Monica, Northlight, Luminous, Frostbite, CRYENGINE, Snowdrop, Nixxes, Stingray, Tank, Zouna, Dawn oraz gry DX12 z shaderami niosącymi root signature. Gry ze Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net i Riot Games.", "Ahead-of-time game shader compilation from the game files alone: Unity, Unreal Engine (DX11 and DX12), Dagor, Source 2, REDengine 3, RAGE, ForzaTech, Santa Monica, Northlight, Luminous, Frostbite, CRYENGINE, Snowdrop, Nixxes, Stingray, Tank, Zouna, Dawn and DX12 games whose shaders carry their root signature. Games from Steam, Epic, GOG, Ubisoft, EA, Xbox, Battle.net and Riot Games."),
                     crate::i18n::tr("CPU - Intel: limity mocy, offsety napięcia, IccMax, mnożniki turbo. AMD Ryzen: Curve Optimizer i limity PBO.", "CPU - Intel: power limits, voltage offsets, IccMax, turbo ratios. AMD Ryzen: Curve Optimizer and PBO limits."),
                     crate::i18n::tr("FAN - wentylatory płyty i karty: ręcznie albo krzywą zależną od temperatury, profile, także osobne dla gier.", "FAN - motherboard and card fans: manual or a temperature-based curve, profiles, also per game."),
-                    crate::i18n::tr("SENSORS i POWER - najważniejsze temperatury oraz pobór mocy procesora i karty z licznikiem energii i kosztem; zasilacz z USB (Corsair HXi/RMi, MSI Ai) i bateria laptopa pokazują pobór całego komputera.", "SENSORS and POWER - key temperatures and CPU and card power draw with an energy counter and cost; a USB power supply (Corsair HXi/RMi, MSI Ai) and a laptop battery show the whole computer's power draw."),
+                    crate::i18n::tr("SENSORS i POWER - najważniejsze temperatury oraz pobór mocy procesora i karty z licznikiem energii (dziś, tydzień, łącznie) i kosztem; zasilacz z USB (Corsair HXi/RMi, MSI Ai) i bateria laptopa pokazują pobór całego komputera.", "SENSORS and POWER - key temperatures and CPU and card power draw with an energy counter (today, this week, total) and cost; a USB power supply (Corsair HXi/RMi, MSI Ai) and a laptop battery show the whole computer's power draw."),
                     crate::i18n::tr("TUNE - ustawienia Windows wpływające na opóźnienia i DPC (przełączniki ON/OFF z kopią oryginałów), naprawa po programach do \"optymalizacji\", odczyt błędów sprzętowych WHEA, Stutter (czasy DPC i ISR sterowników, rdzenie przerwań), pomiar FPS z 1% low, wykresem czasu klatek, przyczynami zacięć i historią pomiarów, Fast Load (wczytanie gry do pamięci RAM, profil odczytów gry, gotowość do DirectStorage), plan zasilania przełączany na czas gry (z rdzeniami P i zdejmowaniem trybu wydajności z gry) oraz OSD - własna nakładka w grze z FPS, 1% low, zacięciami, odczytami karty i procesora, włączana skrótem klawiszowym.", "TUNE - Windows settings that affect latency and DPC (ON/OFF switches with a backup of the originals), repair after \"optimizer\" programs, WHEA hardware error readout, Stutter (DPC and ISR times per driver, interrupt cores), FPS measurement with 1% low, a frame-time chart, hitch causes and a run history, Fast Load (loading a game into RAM, per-game read profile, DirectStorage readiness), a power plan switched while a game runs (with P cores and efficiency mode removed from the game) and OSD - the program's own in-game overlay with FPS, 1% low, hitches, graphics card and processor readings, switched with a keyboard shortcut."),
                     crate::i18n::tr("RGB - podświetlenie RAM, taśm Skydimo, urządzeń Logitech G, kart NVIDIA, płyt ASUS, Gigabyte i MSI oraz kontrolerów Corsair: kolor z jasnością, efekty (oddychanie, miganie, cykl kolorów, tęcza - tyle, ile ma dane urządzenie) z szybkością albo wyłączenie.", "RGB - lighting of RAM, Skydimo strips, Logitech G devices, NVIDIA cards, ASUS, Gigabyte and MSI boards and Corsair controllers: color with brightness, effects (breathing, flashing, color cycle, rainbow - as many as the device has) with speed, or off."),
                     crate::i18n::tr("BENCH - test wydajności procesora i test karty graficznej Tune Mark (pobierany osobno).", "BENCH - CPU performance test and the Tune Mark graphics card benchmark (downloaded separately)."),

@@ -3,7 +3,8 @@
 //! taktowanie), a po jej zamknięciu wraca na drugi wybrany plan.
 //!
 //! Wątek co 2 s sprawdza procesy: gra to proces uruchomiony z folderu gry
-//! wykrytej w sklepach (jak w Fast Load i kompilacji shaderów). Plan jest
+//! wykrytej w sklepach (jak w Fast Load i kompilacji shaderów), z folderu
+//! Tune Mark albo trwający test procesora z zakładki BENCH. Plan jest
 //! zmieniany tylko przy uruchomieniu i zamknięciu gry - ręczna zmiana planu
 //! w Windows między grami nie jest cofana.
 
@@ -661,12 +662,18 @@ impl PowerPlan {
                             .into_iter()
                             .map(|g| (g.dir.to_string_lossy().to_lowercase(), g.name))
                             .collect();
+                        // Test karty z zakładki BENCH (Tune Mark) też jest grą.
+                        if let Some(dir) = crate::tunemark::game_dir() {
+                            games.push((dir.to_string_lossy().to_lowercase(), "Tune Mark".to_owned()));
+                        }
                         #[cfg(test)]
                         if let Ok(dir) = std::env::var("TC_GAME_DIR") {
                             games.push((dir.to_lowercase(), "test".to_owned()));
                         }
                     }
-                    running_game(&games)
+                    // Test procesora z zakładki BENCH działa w tym programie:
+                    // plany jak w grze, ale bez procesów do przypinania.
+                    running_game(&games).or_else(|| crate::bench::running().then(|| ("BENCH".to_owned(), Vec::new())))
                 } else {
                     None
                 };

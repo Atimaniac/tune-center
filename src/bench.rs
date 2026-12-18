@@ -162,6 +162,7 @@ impl Bench {
             };
         }
         std::thread::spawn(move || {
+            let _game = Running::start();
             let wake = Arc::new(wake);
             let single = measure(1, performance_mask(), &state, &stop, false, &wake);
             if let Ok(mut s) = state.lock() {
@@ -203,6 +204,31 @@ impl Bench {
 impl Drop for Bench {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+    }
+}
+
+/// Trwające testy z zakładki BENCH: plan zasilania traktuje je jak grę
+/// (plany wysokiej wydajności na czas testu).
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Czy trwa test procesora z zakładki BENCH.
+pub fn running() -> bool {
+    RUNNING.load(Relaxed) > 0
+}
+
+/// Znacznik trwającego testu; zdjęty przy końcu wątku testu.
+struct Running;
+
+impl Running {
+    fn start() -> Self {
+        RUNNING.fetch_add(1, Relaxed);
+        Running
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Relaxed);
     }
 }
 

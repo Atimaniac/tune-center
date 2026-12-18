@@ -360,6 +360,11 @@ fn dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("TuneCenter").join("TuneMark"))
 }
 
+/// Folder programu testu: plan zasilania traktuje go jak folder gry.
+pub fn game_dir() -> Option<PathBuf> {
+    Some(dir()?.join("app"))
+}
+
 fn installed() -> Option<(Installed, PathBuf)> {
     let dir = dir()?;
     let text = std::fs::read_to_string(dir.join("installed.json")).ok()?;
