@@ -44,6 +44,7 @@ mod curve;
 mod diagnose;
 mod dpc;
 mod energy_log;
+mod tuya;
 mod dpc_ui;
 mod disk_latency;
 mod disks;
@@ -370,6 +371,8 @@ struct App {
     fitted: bool,
     /// Czy istnieje zadanie uruchamiające program przy logowaniu do Windows.
     autostart: bool,
+    /// Gniazdko z pomiarem Tuya (zakładka POWER).
+    tuya: tuya::Tuya,
     /// Komunikat o nieudanej zmianie autostartu lub braku ikony w zasobniku.
     notice: Option<String>,
     /// Ikona w zasobniku systemowym; `None`, gdy nie udało się jej utworzyć.
@@ -556,6 +559,10 @@ impl App {
             fitted: false,
             elevated,
             autostart: autostart::is_enabled(),
+            tuya: {
+                let ctx = cc.egui_ctx.clone();
+                tuya::Tuya::start(move || ctx.request_repaint())
+            },
             // OLED fix: przywrócenie wpisu usuniętego przez instalację sterownika.
             notice: notice.or_else(gsp::startup_notice).or_else(oled_fix::reapply),
             tray,
@@ -2120,6 +2127,7 @@ impl eframe::App for App {
                         },
                         &mut self.fans.config,
                         &mut self.autostart,
+                        &mut self.tuya,
                     ) {
                         self.fans.config.save();
                     }

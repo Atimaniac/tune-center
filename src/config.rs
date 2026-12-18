@@ -183,6 +183,9 @@ pub struct Config {
     /// Kafelki podsumowania (dziś, tydzień, łącznie) w zakładce POWER.
     #[serde(default = "default_true")]
     pub energy_summary: bool,
+    /// Kafelki podsumowania liczą zużycie z licznika gniazdka Tuya (całe stanowisko).
+    #[serde(default = "default_true")]
+    pub tuya_kwh: bool,
     #[serde(default)]
     pub active: String,
     #[serde(default)]
@@ -259,6 +262,7 @@ impl Default for Config {
             energy_currency: default_currency(),
             energy_counter: true,
             energy_summary: true,
+            tuya_kwh: true,
             active: String::new(),
             profiles: BTreeMap::new(),
             global_profile: String::new(),

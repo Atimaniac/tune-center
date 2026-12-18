@@ -18,7 +18,7 @@ use crate::theme::{self, accent, muted, warn};
 const GAP: f32 = 12.0;
 const MARGIN: f32 = 14.0;
 /// Wysokość kafelka podsumowania i karty ustawień.
-const SUMMARY_H: f32 = 128.0;
+const SUMMARY_H: f32 = 108.0;
 const SETTINGS_H: f32 = 122.0;
 
 /// Klucz sumy w historii mocy.
@@ -118,6 +118,7 @@ pub fn ui(
     limits: Limits,
     cfg: &mut Config,
     autostart: &mut bool,
+    tuya: &mut crate::tuya::Tuya,
 ) -> bool {
     let (rows, total) = {
         let m = meter.lock().unwrap();
@@ -190,12 +191,13 @@ pub fn ui(
         // Kafelki obok siebie (tyle kolumn, ile się mieści), wysokość z
         // wolnego miejsca nad podsumowaniem i ustawieniami.
         let avail = ui.available_width();
-        let cols = (((avail + GAP) / (240.0 + GAP)).floor().max(1.0) as usize).min(tiles.len());
-        let rows_n = tiles.len().div_ceil(cols);
+        let concept = tuya.live.paired().is_some();
+        let cols = (((avail + GAP) / (240.0 + GAP)).floor().max(1.0) as usize).min(tiles.len() + concept as usize);
+        let rows_n = (tiles.len() + concept as usize).div_ceil(cols);
         let inner_w = (avail + GAP) / cols as f32 - GAP - 2.0 * MARGIN - 3.0;
         let below = if cfg.energy_counter && cfg.energy_summary { SUMMARY_H + GAP } else { 0.0 } + SETTINGS_H + 3.0 * GAP + 28.0;
         let free = ui.available_height() - below;
-        let tile_h = ((free - GAP * (rows_n as f32 - 1.0)) / rows_n as f32).max(220.0);
+        let tile_h = ((free - GAP * (rows_n as f32 - 1.0)) / rows_n as f32).clamp(200.0, 330.0);
         let inner_h = tile_h - 2.0 * MARGIN - 3.0;
 
         for chunk in tiles.chunks(cols) {
@@ -204,15 +206,20 @@ pub fn ui(
                 for tile in chunk {
                     power_tile(ui, tile, history, Vec2::new(inner_w, inner_h));
                 }
+                if concept && std::ptr::eq(chunk.as_ptr_range().end, tiles.as_ptr_range().end) {
+                    let today = energy_log::summary_plug().today_wh / 1000.0;
+                    crate::tuya::ui::plug_tile(ui, Vec2::new(inner_w, inner_h), tuya, total.watts, Some(today));
+                }
             });
             ui.add_space(GAP);
         }
 
         if cfg.energy_counter && cfg.energy_summary {
-            summary_row(ui, &energy_log::summary(), cfg);
+            summary_row(ui, &energy_log::summary(), cfg, tuya);
             ui.add_space(GAP + 2.0);
         }
-        changed = settings_card(ui, meter, cfg, autostart);
+        changed = settings_card(ui, meter, cfg, autostart, tuya);
+        crate::tuya::ui::window(ui.ctx(), tuya);
         ui.add_space(8.0);
     });
     changed
@@ -284,7 +291,11 @@ enum Mark {
     Infinity,
 }
 
-fn summary_row(ui: &mut egui::Ui, s: &Summary, cfg: &Config) {
+fn summary_row(ui: &mut egui::Ui, s: &Summary, cfg: &Config, tuya: &crate::tuya::Tuya) {
+    // Sparowane gniazdko i opcja „Licz kWh z gniazdka”: jego licznik i plakietka źródła.
+    let source = tuya.badge().filter(|_| cfg.tuya_kwh);
+    let plug = source.map(|_| energy_log::summary_plug());
+    let s = plug.as_ref().unwrap_or(s);
     let code = currency_code(&cfg.energy_currency);
     let cost = |wh: f64| (cfg.energy_price > 0.0).then(|| format!("≈ {}", fmt_cost(wh, cfg.energy_price, &code)));
     let w = (ui.available_width() - 2.0 * GAP) / 3.0;
@@ -301,6 +312,7 @@ fn summary_row(ui: &mut egui::Ui, s: &Summary, cfg: &Config) {
             accent(),
             false,
             crate::i18n::tr("Wykres: kolejne godziny dzisiejszego dnia", "Chart: the hours of today"),
+            source,
         );
         summary_card(
             ui,
@@ -313,6 +325,7 @@ fn summary_row(ui: &mut egui::Ui, s: &Summary, cfg: &Config) {
             violet(),
             true,
             crate::i18n::tr("Od poniedziałku; wykres: kolejne dni tygodnia", "Since Monday; chart: the days of the week"),
+            source,
         );
         summary_card(
             ui,
@@ -329,6 +342,7 @@ fn summary_row(ui: &mut egui::Ui, s: &Summary, cfg: &Config) {
                 "Since {}; chart: the last 30 days",
                 if s.since.is_empty() { "-" } else { s.since.as_str() }
             ),
+            source,
         );
     });
 }
@@ -345,6 +359,7 @@ fn summary_card(
     color: Color32,
     highlight: bool,
     hint: &str,
+    source: Option<&str>,
 ) {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     response.on_hover_text(hint);
@@ -373,26 +388,38 @@ fn summary_card(
 
     // Wykres w prawej dolnej części, pod tekstem.
     let chart = Rect::from_min_max(
-        Pos2::new(rect.left() + rect.width() * 0.48, rect.top() + rect.height() * 0.30),
+        Pos2::new(rect.left() + rect.width() * 0.56, rect.top() + rect.height() * 0.36),
         Pos2::new(rect.right() - 2.0, rect.bottom() - 10.0),
     );
     sparkline(&painter, chart, series, color);
 
     // Ikona, etykieta, wartość i koszt.
-    let icon = Rect::from_min_size(Pos2::new(rect.left() + 22.0, rect.top() + 24.0), Vec2::splat(34.0));
+    let icon = Rect::from_min_size(Pos2::new(rect.left() + 20.0, rect.top() + 22.0), Vec2::splat(30.0));
     draw_mark(&painter, icon, mark, color);
-    let x = icon.right() + 26.0;
+    let x = icon.right() + 22.0;
     let text = theme::text();
-    painter.text(Pos2::new(x, rect.top() + 22.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(14.0), color);
+    painter.text(Pos2::new(x, rect.top() + 16.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(13.5), color);
     painter.text(
-        Pos2::new(x, rect.top() + 42.0),
+        Pos2::new(x, rect.top() + 34.0),
         egui::Align2::LEFT_TOP,
         fmt_kwh(wh),
-        egui::FontId::proportional(30.0),
+        egui::FontId::proportional(26.0),
         if highlight { color.lerp_to_gamma(text, 0.45) } else { text },
     );
     if let Some(cost) = cost {
-        painter.text(Pos2::new(x, rect.top() + 84.0), egui::Align2::LEFT_TOP, cost, egui::FontId::proportional(15.0), text.gamma_multiply(0.85));
+        painter.text(Pos2::new(x, rect.top() + 68.0), egui::Align2::LEFT_TOP, cost, egui::FontId::proportional(14.0), text.gamma_multiply(0.85));
+    }
+    // Źródło pomiaru (np. gniazdko Tuya) w prawym górnym rogu.
+    if let Some(source) = source {
+        let galley = painter.layout_no_wrap(source.to_owned(), egui::FontId::proportional(11.0), color);
+        let pad = Vec2::new(8.0, 3.0);
+        let chip = Rect::from_min_size(
+            Pos2::new(rect.right() - 14.0 - galley.size().x - 2.0 * pad.x, rect.top() + 14.0),
+            galley.size() + 2.0 * pad,
+        );
+        painter.rect_filled(chip, 8, color.gamma_multiply(0.16));
+        painter.rect_stroke(chip, 8, Stroke::new(1.0, color.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+        painter.galley(chip.min + pad, galley, color);
     }
 }
 
@@ -512,7 +539,7 @@ fn coins(ui: &mut egui::Ui, color: Color32) {
 
 // ------------------------------------------------------------ karta ustawień
 
-fn settings_card(ui: &mut egui::Ui, meter: &SharedMeter, cfg: &mut Config, autostart: &mut bool) -> bool {
+fn settings_card(ui: &mut egui::Ui, meter: &SharedMeter, cfg: &mut Config, autostart: &mut bool, tuya: &mut crate::tuya::Tuya) -> bool {
     let mut changed = false;
     let width = ui.available_width() - 2.0 * MARGIN - 3.0;
     let reset_id = ui.make_persistent_id("power-reset-confirm");
@@ -626,6 +653,8 @@ fn settings_card(ui: &mut egui::Ui, meter: &SharedMeter, cfg: &mut Config, autos
                     }
                 }
             });
+            theme::vsep(ui, SETTINGS_H - 2.0 * MARGIN - 8.0);
+            changed |= crate::tuya::ui::settings_section(ui, tuya, &mut cfg.tuya_kwh);
         });
     });
     changed

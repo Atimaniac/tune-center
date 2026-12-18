@@ -18,7 +18,10 @@ const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 /// Czy licznik działa (opcja "Włącz licznik zużycia energii").
 static ON: AtomicBool = AtomicBool::new(true);
+/// Księgi: komputer (procesor + karta) i gniazdko z pomiarem (Tuya).
 static LOG: Mutex<Option<(Ledger, Instant)>> = Mutex::new(None);
+static PLUG: Mutex<Option<(Ledger, Instant)>> = Mutex::new(None);
+const PLUG_FILE: &str = "energy-log-plug.json";
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Ledger {
@@ -31,6 +34,10 @@ struct Ledger {
     total_wh: f64,
     /// Dzień wyzerowania albo pierwszego pomiaru.
     since: String,
+    /// Gniazdko: jego id i ostatni stan licznika (kWh) - przyrosty licznika
+    /// to energia, także między uruchomieniami programu.
+    #[serde(default)]
+    meter: Option<(String, f64)>,
 }
 
 /// Data lokalna: (rok, miesiąc, dzień, godzina, dzień tygodnia 0 = niedziela).
@@ -145,22 +152,22 @@ pub struct Summary {
     pub since: String,
 }
 
-fn path() -> Option<PathBuf> {
+fn path(file: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    Some(std::env::current_exe().ok()?.parent()?.join(FILE))
+    Some(std::env::current_exe().ok()?.parent()?.join(file))
 }
 
-fn load() -> Ledger {
-    path()
+fn load(file: &str) -> Ledger {
+    path(file)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn save(ledger: &Ledger) {
-    if let (Some(p), Ok(text)) = (path(), serde_json::to_string_pretty(ledger)) {
+fn save(file: &str, ledger: &Ledger) {
+    if let (Some(p), Ok(text)) = (path(file), serde_json::to_string_pretty(ledger)) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
@@ -168,9 +175,10 @@ fn save(ledger: &Ledger) {
     }
 }
 
-fn with<R>(f: impl FnOnce(&mut Ledger, &mut Instant) -> R) -> R {
-    let mut guard = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let (ledger, saved) = guard.get_or_insert_with(|| (load(), Instant::now()));
+fn with<R>(plug: bool, f: impl FnOnce(&mut Ledger, &mut Instant) -> R) -> R {
+    let (cell, file) = if plug { (&PLUG, PLUG_FILE) } else { (&LOG, FILE) };
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let (ledger, saved) = guard.get_or_insert_with(|| (load(file), Instant::now()));
     f(ledger, saved)
 }
 
@@ -178,45 +186,81 @@ pub fn set_enabled(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
-/// Dolicza energię (Wh) zużytą od poprzedniego odczytu.
-pub fn add(wh: f64) {
+fn add_to(plug: bool, wh: f64) {
     if !ON.load(Ordering::Relaxed) || !(wh > 0.0) {
         return;
     }
     let now = local_now();
-    with(|ledger, saved| {
+    with(plug, |ledger, saved| {
         ledger.add(wh, now);
         if saved.elapsed() >= SAVE_EVERY {
             *saved = Instant::now();
-            save(ledger);
+            save(if plug { PLUG_FILE } else { FILE }, ledger);
         }
     });
+}
+
+/// Dolicza energię (Wh) procesora i karty zużytą od poprzedniego odczytu.
+pub fn add(wh: f64) {
+    add_to(false, wh);
+}
+
+/// Stan licznika gniazdka (kWh): przyrost od poprzedniego stanu trafia do
+/// księgi gniazdka. Pierwszy odczyt (albo inne gniazdko, cofnięty licznik,
+/// nieprawdopodobny skok) tylko ustawia punkt odniesienia.
+pub fn plug_meter(plug_id: &str, kwh: f64) {
+    let (delta, rebase) = with(true, |ledger, _| {
+        let r = match &ledger.meter {
+            Some((id, last)) if id == plug_id && kwh >= *last && kwh - last < 50.0 => (kwh - last, false),
+            Some((id, last)) if id == plug_id && kwh == *last => (0.0, false),
+            _ => (0.0, true),
+        };
+        ledger.meter = Some((plug_id.to_owned(), kwh));
+        r
+    });
+    if delta > 0.0 {
+        add_to(true, delta * 1000.0);
+    } else if rebase {
+        // Nowy punkt odniesienia - zapis, żeby przetrwał restart programu.
+        with(true, |ledger, _| save(PLUG_FILE, ledger));
+    }
 }
 
 pub fn summary() -> Summary {
     let now = local_now();
-    with(|ledger, _| ledger.summary(now))
+    with(false, |ledger, _| ledger.summary(now))
 }
 
-/// Zeruje cały licznik (dni, godziny i sumę).
+/// Podsumowanie z gniazdka (całe stanowisko).
+pub fn summary_plug() -> Summary {
+    let now = local_now();
+    with(true, |ledger, _| ledger.summary(now))
+}
+
+/// Zeruje oba liczniki (dni, godziny i sumy); punkt odniesienia licznika
+/// gniazdka zostaje.
 pub fn reset() {
     let now = local_now();
-    with(|ledger, saved| {
-        *ledger = Ledger { since: date_text(day_number(now.year, now.month, now.day)), ..Default::default() };
-        *saved = Instant::now();
-        save(ledger);
-    });
+    for plug in [false, true] {
+        with(plug, |ledger, saved| {
+            let meter = ledger.meter.take();
+            *ledger = Ledger { since: date_text(day_number(now.year, now.month, now.day)), meter, ..Default::default() };
+            *saved = Instant::now();
+            save(if plug { PLUG_FILE } else { FILE }, ledger);
+        });
+    }
 }
 
 /// Zapis przy zamknięciu programu.
 pub fn flush() {
-    if let Ok(guard) = LOG.lock() {
-        if let Some((ledger, _)) = guard.as_ref() {
-            save(ledger);
+    for (cell, file) in [(&LOG, FILE), (&PLUG, PLUG_FILE)] {
+        if let Ok(guard) = cell.lock() {
+            if let Some((ledger, _)) = guard.as_ref() {
+                save(file, ledger);
+            }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +297,24 @@ mod tests {
         assert_eq!(s.recent_days.len(), 30);
         assert_eq!(*s.recent_days.last().unwrap(), 350.0);
         assert_eq!(s.since, "2026-12-13");
+    }
+}
+
+#[cfg(test)]
+mod plug_tests {
+    use super::*;
+
+    #[test]
+    fn plug_meter_deltas() {
+        // Księga gniazdka w pamięci (w testach bez pliku).
+        plug_meter("p1", 1848.580);
+        let before = summary_plug().total_wh;
+        plug_meter("p1", 1848.590);
+        let after = summary_plug().total_wh;
+        assert!((after - before - 10.0).abs() < 1e-6, "{before} {after}");
+        // Cofnięty licznik i inne gniazdko nie są energią.
+        plug_meter("p1", 1000.0);
+        plug_meter("p2", 1200.0);
+        assert!((summary_plug().total_wh - after).abs() < 1e-6);
     }
 }
