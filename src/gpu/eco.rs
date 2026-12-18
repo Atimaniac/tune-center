@@ -46,9 +46,12 @@ struct Locks {
     on: bool,
     /// Limit zegara ustawiony przez użytkownika na pierwszej karcie.
     user: Option<u32>,
+    /// Cichy tryb karty: dolne granice zegarów rdzenia i pamięci (bez
+    /// piszczenia cewek przy niskich zegarach w spoczynku).
+    quiet: bool,
 }
 
-static LOCKS: Mutex<Locks> = Mutex::new(Locks { on: false, user: None });
+static LOCKS: Mutex<Locks> = Mutex::new(Locks { on: false, user: None, quiet: false });
 static HOLDS: AtomicU32 = AtomicU32::new(0);
 
 /// Dopóki istnieje, plan Eco jest zdjęty (pomiary karty w zakładce NVIDIA).
@@ -58,6 +61,14 @@ impl Hold {
     pub fn new() -> Self {
         HOLDS.fetch_add(1, Ordering::SeqCst);
         release();
+        // Pomiary karty potrzebują wolnych zegarów: cichy tryb ustępuje.
+        if quiet_on() {
+            if let Some(n) = Nvml::load() {
+                let user = LOCKS.lock().map(|l| l.user).unwrap_or(None);
+                let _ = n.lock_core(user);
+                let _ = n.lock_memory(None);
+            }
+        }
         Hold
     }
 }
@@ -65,6 +76,9 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         HOLDS.fetch_sub(1, Ordering::SeqCst);
+        if !held() {
+            keep_quiet();
+        }
     }
 }
 
@@ -110,12 +124,15 @@ pub fn engage(n: &Nvml) -> Result<(), String> {
     Ok(())
 }
 
-/// Zdejmuje blokadę i przywraca limit zegara użytkownika.
+/// Zdejmuje blokadę i przywraca limit zegara użytkownika (oraz cichy tryb).
 pub fn disengage(n: &Nvml) {
     let mut l = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     if l.on {
         unlock(n, l.user);
         l.on = false;
+        if l.quiet && !held() {
+            let _ = base(n, &l);
+        }
     }
 }
 
@@ -123,6 +140,79 @@ fn unlock(n: &Nvml, user: Option<u32>) {
     let _ = n.lock_memory(None);
     if n.lock_core(user).is_ok() {
         crate::tune::forget(MARK);
+    }
+}
+
+/// Dolna granica rdzenia w cichym trybie (MHz): przy niższych zegarach cewki
+/// karty piszczą przy każdym przerysowaniu ekranu (RTX 5070: 180-340 MHz w P8).
+const QUIET_CORE_MHZ: u32 = 1000;
+/// Górna granica rdzenia, gdy użytkownik nie ustawił limitu (powyżej
+/// możliwości karty - sterownik i tak nie przekroczy krzywej).
+const QUIET_MAX_MHZ: u32 = 3500;
+/// Dolna granica pamięci: najniższy tryb od tej wartości w górę (np. 7001 MHz).
+/// Sama granica rdzenia nie wystarcza - przy wideo pamięć skacze między
+/// trybami i cewki znów słychać.
+const QUIET_MEMORY_FROM: u32 = 5000;
+
+/// Zakres pamięci cichego trybu z listy zegarów karty.
+fn quiet_memory(clocks: &[u32]) -> Option<(u32, u32)> {
+    let min = clocks.iter().copied().filter(|c| *c >= QUIET_MEMORY_FROM).min()?;
+    Some((min, clocks.iter().copied().max()?))
+}
+
+/// Blokady poza planem Eco: cichy tryb (dolne granice) albo sam limit
+/// użytkownika; bez obu - zegary bez blokady.
+fn base(n: &Nvml, l: &Locks) -> Result<(), String> {
+    if l.quiet {
+        n.lock_core_range(QUIET_CORE_MHZ, l.user.unwrap_or(QUIET_MAX_MHZ).max(QUIET_CORE_MHZ))?;
+        if let Some(range) = quiet_memory(&n.memory_clocks()) {
+            let _ = n.lock_memory(Some(range));
+        }
+    } else {
+        n.lock_core(l.user)?;
+        let _ = n.lock_memory(None);
+    }
+    Ok(())
+}
+
+/// Zapisuje limit użytkownika do karty razem z cichym trybem (gdy Eco nie
+/// działa i karta nie jest mierzona).
+pub fn reapply(n: &Nvml) -> Result<(), String> {
+    let l = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if l.on {
+        return Ok(());
+    }
+    // Pomiar karty: sam limit użytkownika, bez dolnych granic cichego trybu.
+    if held() {
+        return n.lock_core(l.user);
+    }
+    base(n, &l)
+}
+
+pub fn quiet_on() -> bool {
+    LOCKS.lock().map(|l| l.quiet).unwrap_or(false)
+}
+
+/// Włącza albo wyłącza cichy tryb karty.
+pub fn set_quiet(on: bool) -> Result<(), String> {
+    let was = {
+        let mut l = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut l.quiet, on)
+    };
+    if !on && !was {
+        return Ok(());
+    }
+    let n = Nvml::load().ok_or_else(|| crate::i18n::tr("brak biblioteki NVML (nvml.dll)", "NVML (nvml.dll) not available").to_owned())?;
+    reapply(&n)
+}
+
+/// Ponowne założenie cichego trybu - blokada znika po resecie sterownika
+/// (aktualizacja, odzyskanie po błędzie karty). Wołane co kilkadziesiąt sekund.
+pub fn keep_quiet() {
+    if quiet_on() && !held() {
+        if let Some(n) = Nvml::load() {
+            let _ = reapply(&n);
+        }
     }
 }
 
@@ -135,6 +225,10 @@ pub fn release() {
         if let Some(n) = Nvml::load() {
             unlock(&n, l.user);
             l.on = false;
+            // Cichy tryb zostaje także po zamknięciu programu (do restartu).
+            if l.quiet {
+                let _ = base(&n, &l);
+            }
         }
     }
 }
@@ -292,3 +386,16 @@ mod tests {
         assert!(crate::tune::original(MARK).is_none());
     }
 }
+
+#[cfg(test)]
+mod quiet_tests {
+    #[test]
+    fn quiet_memory_range() {
+        // RTX 5070: 14001, 13801, 7001, 810, 405 MHz.
+        assert_eq!(super::quiet_memory(&[14001, 13801, 7001, 810, 405]), Some((7001, 14001)));
+        // Karta bez średniego trybu pamięci: bez blokady pamięci.
+        assert_eq!(super::quiet_memory(&[810, 405]), None);
+        assert_eq!(super::quiet_memory(&[]), None);
+    }
+}
+

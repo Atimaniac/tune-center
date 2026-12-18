@@ -800,6 +800,10 @@ impl PowerPlan {
                 // Prefetchery rdzeni E: wyłączone, dopóki działa gra; co ok. 10 s
                 // sprawdzane, bo uśpienie systemu przywraca wartości fabryczne.
                 tick = tick.wrapping_add(1);
+                // Cichy tryb karty: ponowne założenie po resecie sterownika (co ~30 s).
+                if !dry && tick % 15 == 0 {
+                    crate::gpu::eco::keep_quiet();
+                }
                 let prefetch_changed = match s.lock() {
                     Ok(mut g) => {
                         let before = (g.prefetch.as_ref().map(|a| a.cores()), g.prefetch_error.clone());
