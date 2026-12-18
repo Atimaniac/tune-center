@@ -43,6 +43,7 @@ mod crash;
 mod curve;
 mod diagnose;
 mod dpc;
+mod energy_log;
 mod dpc_ui;
 mod disk_latency;
 mod disks;
@@ -453,6 +454,7 @@ impl App {
         let args: Vec<String> = std::env::args().collect();
         // Wczytanie ustawień ustala też język interfejsu.
         let mut fans = FansTab::new();
+        energy_log::set_enabled(fans.config.energy_counter);
         {
             // Profile gier: obserwator procesów przełącza profil wentylatorów.
             let ctx = cc.egui_ctx.clone();
@@ -2132,19 +2134,21 @@ impl eframe::App for App {
                         self.fans.config.save();
                     }
                 }
-                Tab::Power => power_tab::ui(
-                    ui,
-                    &self.meter,
-                    &self.power_hist,
-                    power_tab::Limits {
-                        cpu_w: self.cpu.power_limit_w(),
-                        gpu_w: self.gpu.power_limit_w(),
-                    },
-                    (
-                        self.fans.config.energy_price,
-                        &self.fans.config.energy_currency,
-                    ),
-                ),
+                Tab::Power => {
+                    if power_tab::ui(
+                        ui,
+                        &self.meter,
+                        &self.power_hist,
+                        power_tab::Limits {
+                            cpu_w: self.cpu.power_limit_w(),
+                            gpu_w: self.gpu.power_limit_w(),
+                        },
+                        &mut self.fans.config,
+                        &mut self.autostart,
+                    ) {
+                        self.fans.config.save();
+                    }
+                }
                 Tab::Options => self.options_ui(ui, &ctx),
                 Tab::About => self.about_ui(ui),
             });
@@ -2169,6 +2173,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.fans.config.save();
+        energy_log::flush();
         crash::watch_end();
     }
 }

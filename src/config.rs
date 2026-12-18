@@ -177,6 +177,12 @@ pub struct Config {
     /// Waluta ceny energii (np. "zł").
     #[serde(default = "default_currency")]
     pub energy_currency: String,
+    /// Trwały licznik energii (dziś, tydzień, łącznie) w zakładce POWER.
+    #[serde(default = "default_true")]
+    pub energy_counter: bool,
+    /// Kafelki podsumowania (dziś, tydzień, łącznie) w zakładce POWER.
+    #[serde(default = "default_true")]
+    pub energy_summary: bool,
     #[serde(default)]
     pub active: String,
     #[serde(default)]
@@ -251,6 +257,8 @@ impl Default for Config {
             auto_tune: Default::default(),
             energy_price: default_price(),
             energy_currency: default_currency(),
+            energy_counter: true,
+            energy_summary: true,
             active: String::new(),
             profiles: BTreeMap::new(),
             global_profile: String::new(),
@@ -468,4 +476,8 @@ mod gpu_id_tests {
         assert_eq!(gpu_id_from_lhm("/lpc/nct6796dr/0/temperature/0"), None);
         assert_eq!(gpu_id_from_lhm("driver-gpu-0/temp"), None);
     }
+}
+
+fn default_true() -> bool {
+    true
 }

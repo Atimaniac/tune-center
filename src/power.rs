@@ -244,6 +244,7 @@ impl Meter {
         if rows.iter().any(|r| !r.system) {
             let sum: f32 = rows.iter().filter(|r| !r.system).map(|r| r.watts).sum();
             self.total_max_w = self.total_max_w.max(sum);
+            crate::energy_log::add(sum as f64 * step.as_secs_f64() / 3600.0);
         }
         self.rows = rows;
     }
