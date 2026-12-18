@@ -30,6 +30,22 @@ pub struct Reading {
     pub changed: Option<Instant>,
     /// Zgłoszone wartości mocy z ostatnich 30 minut.
     pub history: Vec<(Instant, f32)>,
+    /// Przyrosty licznika zauważone na żywo: (kiedy, kWh) z ostatnich 30 min.
+    pub meter_steps: Vec<(Instant, f64)>,
+}
+
+impl Reading {
+    /// Moc średnia z licznika energii i czas, z którego policzona: między
+    /// pierwszym a ostatnim przyrostem z ostatnich 30 minut (licznik rośnie co
+    /// 10 Wh i jest zgłaszany niezawodnie, w przeciwieństwie do mocy).
+    pub fn meter_avg(&self) -> Option<(f32, Duration)> {
+        let (first, last) = (self.meter_steps.first()?, self.meter_steps.last()?);
+        let span = last.0.duration_since(first.0);
+        if span < Duration::from_secs(30) {
+            return None;
+        }
+        Some((((last.1 - first.1) * 1000.0 / (span.as_secs_f64() / 3600.0)) as f32, span))
+    }
 }
 
 pub struct Live {
@@ -197,6 +213,11 @@ fn apply(p: &Paired, m: &protocol::Message, reading: &Mutex<Reading>) -> bool {
         changed |= r.current_a.replace(a as f32) != Some(a as f32);
     }
     if let Some(kwh) = get(p.dps.energy) {
+        // Przyrost zauważony na żywo (nie pierwsza wartość po połączeniu).
+        if r.meter_kwh.is_some_and(|old| kwh > old) {
+            r.meter_steps.push((Instant::now(), kwh));
+            r.meter_steps.retain(|(t, _)| t.elapsed() <= WINDOW);
+        }
         changed |= r.meter_kwh.replace(kwh) != Some(kwh);
         crate::energy_log::plug_meter(&p.plug_id, kwh);
     }
@@ -225,4 +246,25 @@ mod tests {
         assert!(!apply(&p, &other, &r));
         assert_eq!(r.lock().unwrap().power_w, Some(80.0));
     }
+
+    #[test]
+    fn average_from_meter_steps() {
+        let now = Instant::now();
+        let mut r = Reading::default();
+        assert!(r.meter_avg().is_none());
+        // 10 Wh w 6 minut = 100 W.
+        r.meter_steps = vec![(now - Duration::from_secs(360), 1848.60), (now, 1848.61)];
+        let (w, span) = r.meter_avg().unwrap();
+        assert!((w - 100.0).abs() < 0.5, "{w}");
+        assert_eq!(span.as_secs(), 360);
+        // Pierwsza wartość po połączeniu nie jest przyrostem.
+        let p = Paired { cid: Some("c1".into()), dps: store::Dps::default_plug(), ..Default::default() };
+        let rr = Mutex::new(Reading::default());
+        let m = |kwh: u64| protocol::Message { cmd: STATUS, json: format!(r#"{{"dps":{{"17":{kwh}}},"cid":"c1"}}"#) };
+        apply(&p, &m(1848600), &rr);
+        assert!(rr.lock().unwrap().meter_steps.is_empty());
+        apply(&p, &m(1848610), &rr);
+        assert_eq!(rr.lock().unwrap().meter_steps.len(), 1);
+    }
 }
+

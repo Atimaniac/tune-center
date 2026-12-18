@@ -52,20 +52,43 @@ pub fn plug_tile(ui: &mut egui::Ui, inner: Vec2, tuya: &Tuya, cpu_gpu_w: f32, to
             };
             ui.add(egui::Label::new(RichText::new(via).size(11.5).color(muted())).truncate());
             ui.add_space(4.0);
+            // Główna wartość: świeże zgłoszenie gniazdka (do 2 min), a gdy go
+            // nie ma - moc średnia z licznika energii (niezawodna); na końcu
+            // ostatnia, zapamiętana wartość z bramki.
+            let fresh = r.changed.is_some_and(|t| t.elapsed().as_secs() < 120);
+            let avg = r.meter_avg();
+            let shown = match (fresh, avg) {
+                (false, Some((w, _))) => Some(w),
+                _ => r.power_w,
+            };
+            let hint = tr(
+                "Gniazdko Zigbee samo zgłasza moc rzadko i nieregularnie (czasem przez kilka minut wcale), a bramka podaje wtedy ostatnią zapamiętaną wartość. Dlatego, gdy zgłoszenie jest starsze niż 2 minuty, program pokazuje moc średnią z licznika energii - licznik rośnie co 10 Wh i jest zgłaszany niezawodnie.",
+                "A Zigbee plug reports power rarely and irregularly on its own (sometimes not for minutes), and the gateway then gives the last stored value. So when the report is older than 2 minutes, the program shows the average power from the energy counter - the counter grows in 10 Wh steps and is reported reliably.",
+            );
             ui.horizontal(|ui| {
-                let w = r.power_w.map_or("-".to_owned(), |w| format!("{w:.1} W"));
-                ui.label(RichText::new(w).size(26.0).strong().color(accent()));
-                let note = match (&r.error, r.changed) {
-                    (Some(e), _) => RichText::new(e).size(11.5).color(theme::warn()),
-                    (None, Some(t)) => RichText::new(ago(t)).size(11.5).color(muted()),
-                    (None, None) if r.power_w.is_some() => RichText::new(tr("ostatnia wartość z bramki", "last value from the gateway")).size(11.5).color(muted()),
-                    (None, None) => RichText::new(tr("łączenie…", "connecting…")).size(11.5).color(muted()),
+                let w = shown.map_or("-".to_owned(), |w| format!("{w:.1} W"));
+                ui.label(RichText::new(w).size(26.0).strong().color(accent())).on_hover_text(hint);
+                let note = match (&r.error, fresh, avg, r.changed) {
+                    (Some(e), ..) => RichText::new(e).size(11.5).color(theme::warn()),
+                    (None, true, _, Some(t)) => RichText::new(ago(t)).size(11.5).color(muted()),
+                    (None, false, Some((_, span)), _) => RichText::new(crate::trf!(
+                        "średnio z licznika, ostatnie {} min",
+                        "average from the counter, last {} min",
+                        (span.as_secs() + 30) / 60
+                    ))
+                    .size(11.5)
+                    .color(muted()),
+                    (None, false, None, _) if r.power_w.is_some() => RichText::new(tr("ostatnia wartość z bramki", "last value from the gateway")).size(11.5).color(muted()),
+                    _ => RichText::new(tr("łączenie…", "connecting…")).size(11.5).color(muted()),
                 };
-                ui.label(note).on_hover_text(tr(
-                    "Gniazdko Zigbee wysyła nową moc tylko przy większej zmianie, a bramka podaje ostatnią zapamiętaną wartość - bywa sprzed kilku minut. Licznik energii jest dokładny.",
-                    "A Zigbee plug sends a new power value only on a larger change, and the gateway gives the last stored value - it can be several minutes old. The energy counter is exact.",
-                ));
+                ui.label(note).on_hover_text(hint);
             });
+            if !fresh && avg.is_some() {
+                if let Some(w) = r.power_w {
+                    let when = r.changed.map_or(tr("wartość z bramki", "value from the gateway").to_owned(), ago);
+                    ui.label(RichText::new(crate::trf!("gniazdko zgłosiło {w:.1} W ({when})", "the plug reported {w:.1} W ({when})")).size(11.0).color(muted()));
+                }
+            }
             ui.add_space(4.0);
             ui.columns(3, |cols| {
                 stat(&mut cols[0], tr("Napięcie", "Voltage"), r.voltage_v.map_or("-".into(), |v| format!("{v:.1} V")));
@@ -73,7 +96,7 @@ pub fn plug_tile(ui: &mut egui::Ui, inner: Vec2, tuya: &Tuya, cpu_gpu_w: f32, to
                 stat(&mut cols[2], tr("Dziś", "Today"), today_kwh.map_or("-".into(), |k| format!("{k:.2} kWh")));
             });
             ui.add_space(6.0);
-            if let Some(w) = r.power_w {
+            if let Some(w) = shown {
                 ui.label(
                     RichText::new(crate::trf!(
                         "Reszta stanowiska: {:.0} W  (gniazdko − procesor − karta)",
