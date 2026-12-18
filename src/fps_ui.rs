@@ -378,6 +378,19 @@ pub(crate) fn cause_name(cause: &Cause) -> String {
         Cause::ServerSilent => tr("serwer gry przestał odpowiadać", "the game server went silent").to_owned(),
         Cause::GpuLowClock => tr("karta w niskim stanie zasilania", "graphics card in a low power state").to_owned(),
         Cause::DiskHot(name) => crate::trf!("dysk {name} blisko przegrzania", "drive {name} close to overheating"),
+        Cause::DeviceWake(name) if name.is_empty() => tr("urządzenie budziło się z oszczędzania energii", "a device was waking from power saving").to_owned(),
+        Cause::DeviceWake(name) => crate::trf!("urządzenie {name} budziło się z oszczędzania energii", "device {name} was waking from power saving"),
+        Cause::DiskWake => tr("dysk budził się z oszczędzania energii", "the drive was waking from power saving").to_owned(),
+        Cause::DiskSpinUp => tr("dysk talerzowy rozpędzał się po uśpieniu", "the hard disk was spinning up after sleep").to_owned(),
+        Cause::DiskPause => tr("sterownik dysku wstrzymał dysk", "the storage driver paused the drive").to_owned(),
+        Cause::PowerSource(true) => tr("podłączono ładowarkę", "the charger was plugged in").to_owned(),
+        Cause::PowerSource(false) => tr("odłączono ładowarkę", "the charger was unplugged").to_owned(),
+        Cause::Hdcp(name) => crate::trf!("{name} włączył ochronę HDCP", "{name} turned on HDCP protection"),
+        Cause::SecureBoot => tr("aktualizacja Secure Boot", "Secure Boot update").to_owned(),
+        Cause::GpuWake => tr("karta zmieniała stan zasilania", "the graphics card changed its power state").to_owned(),
+        Cause::WifiBtCoex => tr("Wi-Fi 2,4 GHz i Bluetooth dzielą pasmo", "2.4 GHz Wi-Fi and Bluetooth share the band").to_owned(),
+        Cause::CcdHop => tr("wątek gry przeskakiwał między blokami rdzeni", "the game thread hopped between core blocks").to_owned(),
+        Cause::SecurityModule(name) => crate::trf!("moduł zabezpieczeń {name}", "security module {name}"),
         Cause::Starved(name) if name.is_empty() => tr("budzenie rdzenia procesora", "processor core waking up").to_owned(),
         Cause::Starved(name) => crate::trf!("procesor zajęty przez {name}", "processor taken by {name}"),
     }
@@ -740,6 +753,50 @@ fn cause_hint(cause: &Cause) -> &'static str {
         Cause::DiskHot(_) => tr(
             "Gra czekała na dysk, a dysk był w granicach 2 °C od swojej temperatury ostrzegawczej - przy niej dyski NVMe same zwalniają. Pomaga radiator na dysk i przepływ powietrza w obudowie.",
             "The game waited for the drive while the drive was within 2 °C of its warning temperature - NVMe drives slow themselves down there. A heatsink on the drive and case airflow help.",
+        ),
+        Cause::DeviceWake(_) => tr(
+            "W trakcie klatki albo tuż przed nią urządzenie wróciło z oszczędzania energii (np. kodek dźwięku, karta sieciowa, Bluetooth). Pierwsze użycie czeka, aż urządzenie się obudzi. Najczęściej na laptopach; pomaga plan zasilania bez usypiania urządzeń na czas gry.",
+            "During the frame or just before it a device came back from power saving (e.g. the audio codec, network adapter, Bluetooth). The first use waits for the device to wake. Most common on laptops; a power plan that does not put devices to sleep while playing helps.",
+        ),
+        Cause::DiskWake => tr(
+            "Gra czekała na dysk, a do 0,3 s wcześniej dysk budził się z oszczędzania energii (stany zasilania NVMe/SATA). Pomaga wyłączenie usypiania dysku w planie zasilania na czas gry.",
+            "The game waited for the drive, and up to 0.3 s earlier the drive was waking from power saving (NVMe/SATA power states). Turning off drive sleep in the power plan while playing helps.",
+        ),
+        Cause::DiskSpinUp => tr(
+            "Gra czekała co najmniej 1,5 s na odczyt, a w komputerze jest dysk talerzowy - po uśpieniu rozpędza się 2-8 s. Ustaw w planie zasilania „Wyłącz dysk twardy po” na Nigdy albo przenieś grę na SSD.",
+            "The game waited at least 1.5 s for a read and the computer has a hard disk - after sleeping it takes 2-8 s to spin up. Set \"Turn off hard disk after\" to Never in the power plan, or move the game to an SSD.",
+        ),
+        Cause::DiskPause => tr(
+            "Sterownik dysku wstrzymał port albo urządzenie (reset, odzyskiwanie po błędzie, utrata łącza SATA) - wszystkie odczyty czekały. Sprawdź kabel, złącze i oprogramowanie dysku; powtarzające się resety to znak problemu z dyskiem.",
+            "The storage driver paused a port or device (a reset, error recovery, a lost SATA link) - every read waited. Check the cable, the slot and the drive firmware; repeated resets point to a drive problem.",
+        ),
+        Cause::PowerSource(_) => tr(
+            "Do 2 s przed zacięciem ładowarkę laptopa podłączono albo odłączono. Windows przełącza wtedy ustawienia zasilania: limity mocy procesora i karty, odświeżanie, parkowanie rdzeni.",
+            "Up to 2 s before the hitch the laptop charger was plugged in or unplugged. Windows then switches power settings: processor and GPU power limits, refresh rate, core parking.",
+        ),
+        Cause::Hdcp(_) => tr(
+            "Do 0,5 s przed zacięciem ten program włączył albo zmienił ochronę HDCP - zwykle wideo z zabezpieczeniem (Netflix, Disney+) na drugim monitorze. Łącze z monitorem negocjuje się wtedy od nowa. Zatrzymaj takie wideo na czas gry.",
+            "Up to 0.5 s before the hitch this program turned on or changed HDCP protection - usually protected video (Netflix, Disney+) on a second monitor. The link to the monitor renegotiates. Pause such video while playing.",
+        ),
+        Cause::SecureBoot => tr(
+            "Do 30 s przed zacięciem uruchomiło się zadanie Windows aktualizujące certyfikaty Secure Boot - zapis zmiennych UEFI potrafi na części płyt zatrzymać komputer. Zadanie powtarza się, dopóki aktualizacja się nie uda; pomaga aktualizacja BIOS-u.",
+            "Up to 30 s before the hitch the Windows task that updates Secure Boot certificates started - writing UEFI variables can freeze the computer on some boards. The task repeats until the update succeeds; a BIOS update helps.",
+        ),
+        Cause::GpuWake => tr(
+            "W trakcie klatki karta graficzna zmieniała stan zasilania przez co najmniej 2 ms (budzenie albo usypianie) - głównie laptopy z dwiema kartami. Pomaga tryb tylko karty graficznej (MUX) albo plan zasilania bez usypiania karty.",
+            "During the frame the graphics card changed its power state for at least 2 ms (waking or going to sleep) - mostly laptops with two GPUs. A discrete-GPU-only mode (MUX) or a power plan that does not put the card to sleep helps.",
+        ),
+        Cause::WifiBtCoex => tr(
+            "Przerwa w sieci przy Wi-Fi w paśmie 2,4 GHz i aktywnym urządzeniu Bluetooth - na karcie Wi-Fi z Bluetooth oba dzielą ten sam czas nadawania. Pomaga Wi-Fi 5/6 GHz, kabel albo osobny odbiornik Bluetooth.",
+            "A network gap with Wi-Fi on 2.4 GHz and an active Bluetooth device - on a combined Wi-Fi/Bluetooth card both share the same airtime. 5/6 GHz Wi-Fi, a cable or a separate Bluetooth dongle help.",
+        ),
+        Cause::CcdHop => tr(
+            "Główny wątek gry co najmniej 3 razy w tej klatce przeszedł między blokiem rdzeni z największą pamięcią L3 a innym blokiem (Ryzen z dwoma CCD) - po przejściu pamięć podręczna jest zimna. Pomaga przypisanie gry do jednego bloku rdzeni (strona Power plan).",
+            "The game's main thread moved at least 3 times in this frame between the core block with the largest L3 cache and another block (Ryzen with two CCDs) - after a move the cache is cold. Assigning the game to one core block (Power plan page) helps.",
+        ),
+        Cause::SecurityModule(_) => tr(
+            "W trakcie klatki gra wczytała moduł zabezpieczeń (ochrona klawiatury albo blokada przechwytywania ekranu z bankowości internetowej). Takie moduły wstrzymują wątki gry; odinstaluj je, gdy nie są potrzebne.",
+            "During the frame the game loaded a security module (keyboard protection or screen capture blocking from online banking). Such modules stall the game's threads; uninstall them when not needed.",
         ),
         Cause::Driver(_) => tr(
             "W trakcie długiej klatki procedury DPC/ISR tego sterownika zajęły procesor na co najmniej 2 ms i 20 % czasu klatki. Szczegóły pokaże pomiar na stronie Stutter.",
@@ -1179,6 +1236,24 @@ impl Meter {
             if let Some(l) = live.limits.as_ref() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(crate::trf!("Co ogranicza FPS: {}", "What limits FPS: {}", l.text())).size(12.5)).on_hover_text(crate::frame_flow::Limits::hint());
+            }
+            if live.indirect > 0 {
+                ui.label(RichText::new(crate::trf!("Aktywny monitor pośredni ({}): DisplayLink albo ekran wirtualny", "Active indirect display ({}): DisplayLink or a virtual display", live.indirect)).size(12.5).color(theme::warn())).on_hover_text(tr(
+                    "Windows ma podłączony monitor pośredni - przez USB (DisplayLink) albo wirtualny (Parsec, Sunshine, spacedesk). Jego obraz robi oprogramowanie, co wymusza składanie obrazu przez pulpit i kopie klatek; użytkownicy zgłaszają spadki FPS, które znikają po odłączeniu. Odłącz go na czas gry.",
+                    "Windows has an indirect display connected - over USB (DisplayLink) or virtual (Parsec, Sunshine, spacedesk). Software produces its picture, which forces desktop composition and frame copies; users report FPS drops that go away when it is unplugged. Disconnect it while playing.",
+                ));
+            }
+            if live.ecoqos {
+                ui.label(RichText::new(tr("Windows ogranicza grę (tryb wydajności / EcoQoS)", "Windows throttles the game (efficiency mode / EcoQoS)")).size(12.5).color(theme::warn())).on_hover_text(tr(
+                    "Windows włączył dla procesu gry tryb wydajności (EcoQoS): procesor i karta traktują ją jak program w tle. Zwykle robi to Menedżer zadań („Tryb wydajności”) albo program do zarządzania procesami. Wyłącz go dla gry.",
+                    "Windows put the game process in efficiency mode (EcoQoS): the processor and GPU treat it like a background program. Task Manager (\"Efficiency mode\") or a process manager usually does this. Turn it off for the game.",
+                ));
+            }
+            for issue in &live.driver_issues {
+                ui.label(RichText::new(crate::trf!("Znany błąd sterownika: {issue}", "Known driver issue: {issue}")).size(12.5).color(theme::warn())).on_hover_text(tr(
+                    "Ta wersja sterownika karty ma w notatkach do wydania opisany błąd powodujący zacięcia w podanych warunkach. Jeśli te warunki Cię dotyczą, zainstaluj nowszy sterownik.",
+                    "This graphics driver version has a stutter bug listed in its release notes under the stated conditions. If they apply to you, install a newer driver.",
+                ));
             }
             if !live.bypass.is_empty() {
                 ui.label(RichText::new(crate::trf!("Filtr dysku blokuje grze szybki odczyt (BypassIO): {}", "A disk filter blocks fast reads for the game (BypassIO): {}", live.bypass.join(", "))).size(12.5).color(theme::warn())).on_hover_text(tr(

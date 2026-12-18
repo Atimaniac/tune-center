@@ -60,6 +60,7 @@ mod hags;
 mod hitch_apps;
 mod hitch_events;
 mod hitch_more;
+mod sys_checks;
 mod frame_flow;
 mod hitch_net;
 mod hwtest;

@@ -578,6 +578,15 @@ mod sys {
                     c.context.net.ping(sent, now, ok);
                 }
             });
+            // Dysk talerzowy i Wi-Fi 2,4 GHz z Bluetooth: raz, w tle.
+            let hw = collector.clone();
+            crate::spawn("fps-hw-state", move || {
+                let (hdd, coex) = crate::sys_checks::hdd_and_coex();
+                if let Ok(mut c) = hw.lock() {
+                    c.context.more.has_hdd = hdd;
+                    c.context.more.coex = coex;
+                }
+            });
             let (s, l, c) = (stop.clone(), log.clone(), collector.clone());
             let thread = crate::spawn("fps-watch", move || {
                 let mut probe = Probe::open();

@@ -1182,7 +1182,10 @@ Pod kafelkami program pokazuje też:
 - **kopiowanie obrazu między kartami** - gdy Windows zgłosi tryb hybrydowy
   (laptop bez przełącznika MUX, monitor w złączu płyty),
 - **filtr dysku blokujący szybki odczyt (BypassIO)** - antywirus,
-  szyfrowanie albo Intel RST spowalnia gry z DirectStorage.
+  szyfrowanie albo Intel RST spowalnia gry z DirectStorage,
+- **monitor pośredni** (DisplayLink, ekrany wirtualne Parsec, Sunshine,
+  spacedesk), **gra w trybie wydajności (EcoQoS)** i **znane błędy
+  zainstalowanego sterownika karty** z notatek do wydań NVIDIA i AMD.
 
 Wiersz **Obraz** mówi, jak klatki gry trafiały na ekran (zdarzenia Windows
 o ramkach pulpitu, Win32k i DxgKrnl): **bezpośrednio** (flip niezależny -
@@ -1374,6 +1377,17 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
   kartę tuż po niskim stanie (P5 i niżej) lub niskim zegarze pamięci;
   nagrywanie w tle przez Xbox Game Bar i NVIDIA Container są na liście
   programów w tle,
+- **urządzenie budziło się z oszczędzania energii** (z nazwą), przy wolnym
+  odczycie **dysk budził się z oszczędzania energii**, **dysk talerzowy
+  rozpędzał się po uśpieniu**, **sterownik dysku wstrzymał dysk**,
+- **podłączono / odłączono ładowarkę** (laptop), **karta zmieniała stan
+  zasilania**, **(program) włączył ochronę HDCP** (np. Netflix na drugim
+  monitorze), **aktualizacja Secure Boot** (zadanie Windows zapisujące
+  zmienne UEFI),
+- **Wi-Fi 2,4 GHz i Bluetooth dzielą pasmo** (przy przerwie w sieci),
+  **wątek gry przeskakiwał między blokami rdzeni** (Ryzen z dwoma CCD),
+  **moduł zabezpieczeń** (bankowość), a na liście programów w tle Dell
+  SupportAssist, Nahimic, Tencent ACE i Microsoft PC Manager,
 - **nieustalona** - nic z powyższych; zwykle sama gra albo zajęty procesor.
 
 Zajęcie procesora przez programy, pamięć i powód ograniczenia procesora

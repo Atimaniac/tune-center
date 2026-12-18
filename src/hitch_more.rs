@@ -192,7 +192,40 @@ pub enum Mark {
     GpuLowClock,
     /// Dysk blisko temperatury ostrzegawczej (nazwa).
     DiskHot(String),
+    // --- piąta runda ---
+    /// Urządzenie wróciło do pełnego zasilania (nazwa urządzenia).
+    DeviceWake(String),
+    /// Dysk budził się z oszczędzania energii.
+    DiskWake,
+    /// Zmiana źródła zasilania laptopa (`true` - ładowarka podłączona).
+    PowerSource(bool),
+    /// Program włączył albo zmienił ochronę HDCP (proces).
+    Hdcp(u32),
+    /// Uruchomiło się zadanie aktualizacji Secure Boot.
+    SecureBoot,
+    /// Karta graficzna zmieniała stan zasilania (sterownik).
+    GpuWake,
+    /// Sterownik dysku wstrzymał port albo urządzenie.
+    DiskPause,
 }
+
+/// Moduły zabezpieczeń (bankowość w Korei i Chinach: ochrona klawiatury,
+/// blokada przechwytywania ekranu) znane z wstrzymywania gier, małe litery.
+pub const SECURITY_MODULES: [&str; 6] = [
+    "imgsf50filter_x64.dll",
+    "imgsf50filter.dll",
+    "protectora.sys",
+    "nprotect.dll",
+    "npkcrypt.sys",
+    "ahnlab safe transaction.dll",
+];
+
+/// Czy biblioteka to znany moduł zabezpieczeń.
+pub fn is_security_module(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    SECURITY_MODULES.iter().any(|m| n == *m)
+}
+
 
 
 
@@ -265,6 +298,10 @@ pub struct More {
     onedrive_last: HashMap<u32, i64>,
     /// Zapytania DNS w toku: wątek -> początek, proces, nazwa.
     dns_open: HashMap<u64, (i64, u32, String)>,
+    /// W komputerze jest dysk talerzowy (HDD).
+    pub has_hdd: bool,
+    /// Wi-Fi w paśmie 2,4 GHz i aktywne urządzenie Bluetooth (wspólne pasmo).
+    pub coex: bool,
     /// Tryb hybrydowy obrazu procesu (DXGI HybridPresentMode: 1, 2 - kopia
     /// z karty, która liczy, do karty, która wyświetla).
     hybrid: HashMap<u32, u32>,
@@ -354,7 +391,10 @@ impl More {
         push_recent(&mut self.started, (at, pid, name), CAP);
     }
 
-    pub fn task(&mut self, pid: u32, name: String) {
+    pub fn task(&mut self, at: i64, pid: u32, name: String) {
+        if name.to_ascii_lowercase().contains("secure-boot-update") {
+            self.mark(at, at, Mark::SecureBoot);
+        }
         if self.tasks.len() < 10_000 {
             self.tasks.insert(pid, name);
         }
@@ -788,7 +828,7 @@ mod tests {
         let mut m = More::default();
         m.process_started(100, 50, "game.exe".into());
         m.process_started(110, 51, "MpCmdRun.exe".into());
-        m.task(51, "\\Microsoft\\Windows\\Windows Defender\\Scheduled Scan".into());
+        m.task(110, 51, "\\Microsoft\\Windows\\Windows Defender\\Scheduled Scan".into());
         m.process_started(500, 52, "conhost.exe".into());
         assert_eq!(m.started_name(51, 0, 200).as_deref(), Some("MpCmdRun.exe (\\Microsoft\\Windows\\Windows Defender\\Scheduled Scan)"));
         assert_eq!(m.started_name(50, 0, 200).as_deref(), Some("game.exe"));
@@ -913,6 +953,16 @@ mod tests {
         m.dns(5, 200, Some((7, "api.game.com".into())));
         m.dns(5, 260, None);
         assert_eq!(m.overlap(200, 300, |k| matches!(k, Mark::Dns(7, _))), 60);
+    }
+
+    #[test]
+    fn security_modules_and_secure_boot_task() {
+        assert!(is_security_module("IMGSF50Filter_x64.dll"));
+        assert!(!is_security_module("d3d12.dll"));
+        let mut m = More::default();
+        m.process_started(500, 77, "taskhostw.exe".into());
+        m.task(500, 77, "\\Microsoft\\Windows\\PI\\Secure-Boot-Update".into());
+        assert!(m.mark_near(400, 600, 0, |k| *k == Mark::SecureBoot).is_some());
     }
 
     #[test]

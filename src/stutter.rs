@@ -240,6 +240,15 @@ impl Sched {
         (all > 0).then(|| (all, slow as f32 / all as f32))
     }
 
+    /// Ile razy główny wątek gry przeszedł w oknie między procesorami bloku
+    /// `block` a pozostałymi (np. między blokami rdzeni CCD w Ryzenie).
+    pub fn block_switches(&self, pid: u32, start: i64, end: i64, block: &[u16]) -> usize {
+        let Some(tid) = self.main_thread(pid) else { return 0 };
+        let from = self.core_runs.partition_point(|r| r.1 < start);
+        let inside: Vec<bool> = self.core_runs[from..].iter().filter(|r| r.2 == tid && r.0 <= end).map(|r| block.contains(&r.3)).collect();
+        inside.windows(2).filter(|w| w[0] != w[1]).count()
+    }
+
     /// Czekania głównego wątku gry w oknie: (czas w oknie w tikach, czy
     /// obudziło go przerwanie, powód, długość czekania w ms), najdłuższe pierwsze.
     pub fn main_blocks(&self, pid: u32, start: i64, end: i64, ticks_per_ms: f64) -> Vec<(i64, bool, u8, f32)> {
@@ -677,6 +686,8 @@ mod tests {
         s.presented(7, 71);
         // 1 tik = 1 ms: 3 s na rdzeniach gry (0, 1), 1 s na innym; drugi wątek się nie liczy.
         s.placed(&[(70, 0, 2000, 2000), (70, 1, 1000, 3000), (70, 20, 1000, 4000), (71, 20, 9000, 9000), (70, 99, 5, 4005)]);
+        // Przejścia między blokiem rdzeni 0-1 a resztą: 0 -> 1 -> 20 -> 99 = jedno (1 -> 20).
+        assert_eq!(s.block_switches(7, 0, 5000, &[0, 1]), 1);
         // Rdzenie 0-1 to P, 20 to E: w oknie 2500-4000 wątek pracował 1500 tików, w tym 1000 na E.
         let mut classes = vec![1u8; 21];
         classes[20] = 0;

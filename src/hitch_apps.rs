@@ -34,6 +34,9 @@ pub enum Group {
     Web,
     /// Kompilacja shaderów w tle (Steam).
     Shaders,
+    /// Narzędzia producentów, "optymalizatory" pamięci, efekty dźwięku i
+    /// zabezpieczenia działające w tle.
+    Tools,
 }
 
 impl Group {
@@ -46,6 +49,7 @@ impl Group {
             Self::Launcher => tr("launcher", "launcher"),
             Self::Web => tr("ukryta aplikacja WWW", "hidden web app"),
             Self::Shaders => tr("kompilacja shaderów w tle", "background shader compilation"),
+            Self::Tools => tr("narzędzia i zabezpieczenia w tle", "background tools and protection"),
         }
     }
 
@@ -71,6 +75,10 @@ impl Group {
             Self::Web => tr(
                 "Ukryte aplikacje WWW (Microsoft Edge WebView2 - Widżety, wyszukiwanie, Copilot, aplikacja Xbox) mają własny proces karty graficznej i pracują obok gry. Wyłącz Widżety i aplikacje, które je uruchamiają.",
                 "Hidden web apps (Microsoft Edge WebView2 - Widgets, Search, Copilot, the Xbox app) have their own graphics card process and keep working next to the game. Turn off Widgets and the apps that start them.",
+            ),
+            Self::Tools => tr(
+                "Narzędzia producentów (Dell SupportAssist), efekty dźwięku (Nahimic), anti-cheaty działające stale (Tencent ACE) i \"przyspieszacze\" pamięci (Microsoft PC Manager) pracują w tle co kilka minut; użytkownicy potwierdzili testami, że po ich wyłączeniu zacięcia znikają. Wyłącz ich usługi na czas gry albo odinstaluj, jeśli ich nie potrzebujesz.",
+                "Vendor tools (Dell SupportAssist), audio effects (Nahimic), always-on anti-cheats (Tencent ACE) and memory \"boosters\" (Microsoft PC Manager) work in the background every few minutes; users confirmed with tests that the hitches stop once they are off. Turn their services off while playing or uninstall them if you don't need them.",
             ),
             Self::Shaders => tr(
                 "Steam kompiluje w tle shadery pobrane dla gier (fossilize_replay). W trakcie gry zabiera rdzenie procesora - poczekaj, aż skończy, albo wyłącz w Steam „Zezwól na przetwarzanie shaderów Vulkan w tle” (Ustawienia > Pobieranie).",
@@ -141,6 +149,16 @@ const BACKGROUND: &[(&str, &str, Group)] = &[
     // Xbox Game Bar: nagrywanie w tle (Microsoft: może obniżać wydajność gry).
     ("bcastdvr.exe", "Xbox Game Bar - nagrywanie w tle", Group::Capture),
     ("nvcontainer.exe", "NVIDIA Container", Group::Capture),
+    // Potwierdzone testami A/B na forach: Dell SupportAssist, Nahimic, Tencent ACE,
+    // Microsoft PC Manager ("przyspieszanie" pamięci = zabieranie jej programom).
+    ("supportassistagent.exe", "Dell SupportAssist", Group::Tools),
+    ("dell.techhub.exe", "Dell SupportAssist", Group::Tools),
+    ("nahimicsvc64.exe", "Nahimic", Group::Tools),
+    ("nahimicsvc32.exe", "Nahimic", Group::Tools),
+    ("sguard64.exe", "Tencent ACE (anti-cheat)", Group::Tools),
+    ("sguardsvc64.exe", "Tencent ACE (anti-cheat)", Group::Tools),
+    ("mspcmanager.exe", "Microsoft PC Manager", Group::Tools),
+    ("mspcmanagerservice.exe", "Microsoft PC Manager", Group::Tools),
     ("obs32.exe", "OBS Studio", Group::Capture),
     ("streamlabs obs.exe", "Streamlabs", Group::Capture),
     ("tiktok live studio.exe", "TikTok LIVE Studio", Group::Capture),
