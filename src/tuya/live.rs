@@ -213,12 +213,17 @@ fn apply(p: &Paired, m: &protocol::Message, reading: &Mutex<Reading>) -> bool {
         changed |= r.current_a.replace(a as f32) != Some(a as f32);
     }
     if let Some(kwh) = get(p.dps.energy) {
-        // Przyrost zauważony na żywo (nie pierwsza wartość po połączeniu).
-        if r.meter_kwh.is_some_and(|old| kwh > old) {
-            r.meter_steps.push((Instant::now(), kwh));
-            r.meter_steps.retain(|(t, _)| t.elapsed() <= WINDOW);
+        // Stary, zapamiętany stan z bramki po nowszym zgłoszeniu (mały spadek)
+        // nie cofa licznika - inaczej ten sam przyrost liczyłby się drugi raz.
+        let stale = r.meter_kwh.is_some_and(|old| kwh < old && old - kwh < 1.0);
+        if !stale {
+            // Przyrost zauważony na żywo (nie pierwsza wartość po połączeniu).
+            if r.meter_kwh.is_some_and(|old| kwh > old) {
+                r.meter_steps.push((Instant::now(), kwh));
+                r.meter_steps.retain(|(t, _)| t.elapsed() <= WINDOW);
+            }
+            changed |= r.meter_kwh.replace(kwh) != Some(kwh);
         }
-        changed |= r.meter_kwh.replace(kwh) != Some(kwh);
         crate::energy_log::plug_meter(&p.plug_id, kwh);
     }
     changed
@@ -265,6 +270,11 @@ mod tests {
         assert!(rr.lock().unwrap().meter_steps.is_empty());
         apply(&p, &m(1848610), &rr);
         assert_eq!(rr.lock().unwrap().meter_steps.len(), 1);
+        // Stary stan z bramki, potem znów nowy: bez drugiego przyrostu.
+        apply(&p, &m(1848600), &rr);
+        apply(&p, &m(1848610), &rr);
+        assert_eq!(rr.lock().unwrap().meter_steps.len(), 1);
+        assert_eq!(rr.lock().unwrap().meter_kwh, Some(1848.61));
     }
 }
 

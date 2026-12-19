@@ -211,8 +211,17 @@ pub fn add(wh: f64) {
 pub fn plug_meter(plug_id: &str, kwh: f64) {
     let (delta, rebase) = with(true, |ledger, _| {
         let r = match &ledger.meter {
-            Some((id, last)) if id == plug_id && kwh >= *last && kwh - last < 50.0 => (kwh - last, false),
-            Some((id, last)) if id == plug_id && kwh == *last => (0.0, false),
+            Some((id, last)) if id == plug_id => match kwh - last {
+                // Przyrost (nieprawdopodobny skok - nowy punkt odniesienia).
+                d if d >= 0.0 && d < 50.0 => (d, false),
+                // Mały spadek: stary, zapamiętany stan licznika z bramki
+                // (zapytanie) po nowszym zgłoszeniu - pomijamy, bez zmiany
+                // punktu odniesienia, inaczej ten sam przyrost liczyłby się
+                // wiele razy.
+                d if d < 0.0 && d > -1.0 => return (0.0, false),
+                // Duży spadek (wyzerowany licznik) albo duży skok.
+                _ => (0.0, true),
+            },
             _ => (0.0, true),
         };
         ledger.meter = Some((plug_id.to_owned(), kwh));
@@ -312,6 +321,16 @@ mod plug_tests {
         plug_meter("p1", 1848.590);
         let after = summary_plug().total_wh;
         assert!((after - before - 10.0).abs() < 1e-6, "{before} {after}");
+        // Przeplatane stare (z bramki) i nowe (zgłoszenie) stany licznika
+        // liczą przyrost tylko raz.
+        for _ in 0..5 {
+            plug_meter("p1", 1848.580);
+            plug_meter("p1", 1848.590);
+        }
+        assert!((summary_plug().total_wh - after).abs() < 1e-6, "{}", summary_plug().total_wh);
+        plug_meter("p1", 1848.600);
+        assert!((summary_plug().total_wh - after - 10.0).abs() < 1e-6);
+        let after = summary_plug().total_wh;
         // Cofnięty licznik i inne gniazdko nie są energią.
         plug_meter("p1", 1000.0);
         plug_meter("p2", 1200.0);
