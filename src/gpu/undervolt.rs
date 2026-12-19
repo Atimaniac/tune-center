@@ -32,10 +32,14 @@
 //!    dwa przebiegi, po każdym 15 s skoków obciążenia (`pulse`); niestabilny
 //!    przebieg obniża zegar o 15 MHz.
 //!
-//! Krok jest niestabilny, gdy test się wysypał, zawiesił albo sterownik
-//! zgłosił błąd w dzienniku Windows. Po pomiarach karta wraca do ustawień
-//! sprzed nich; wynik albo dowolny wiersz tabeli stosuje się przyciskiem
-//! (zwykła krzywa - profil 1-5 zapamiętuje ją na stałe). Pamięć karty nie
+//! Krok jest niestabilny, gdy test się wysypał, zawiesił, sterownik zgłosił
+//! błąd w dzienniku Windows albo 15 s kontroli obliczeń po przebiegu
+//! (`pulse::sustained`, na tej samej krzywej) dało zły wynik. Gdy karta
+//! pracowała na napięciu wyższym o ponad 25 mV od testowanego punktu (sama je
+//! podniosła), przebieg jest powtarzany po ochłodzeniu; drugi raz - krok
+//! odpada. Po pomiarach karta wraca do ustawień sprzed nich; wynik albo
+//! dowolny wiersz tabeli stosuje się przyciskiem (zwykła krzywa - profil 1-5
+//! zapamiętuje ją na stałe). Pamięć karty nie
 //! jest zmieniana. Stan jest zapisywany przed każdym krokiem
 //! (`gpu-undervolt.json`); krok zapisany jako „w trakcie” po ponownym
 //! uruchomieniu oznacza zawieszenie i liczy się jako niestabilny.
@@ -398,6 +402,14 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 const RECOVERY: Duration = Duration::from_secs(10);
 /// Skoki obciążenia po każdym przebiegu potwierdzenia.
 const PULSES: Duration = Duration::from_secs(15);
+/// Ciągła kontrola obliczeń co do bitu po każdym przebiegu testu.
+const COMPUTE_CHECK: Duration = Duration::from_secs(15);
+/// Napięcie pod obciążeniem wyższe od testowanego punktu o więcej niż tyle
+/// (mV) znaczy, że karta sama podniosła napięcie - przebieg nie sprawdził
+/// testowanego ustawienia.
+const VOLT_TOLERANCE_MV: f32 = 25.0;
+/// Chłodzenie przed powtórką przebiegu z za wysokim napięciem.
+const VOLT_RETRY_COOL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default)]
 pub struct Shared {
@@ -490,19 +502,67 @@ fn run_test(b: &mut dyn Backend, gpu: usize, stop: &AtomicBool) -> Result<Run, S
         }
     })?;
     let error = driver_error(started.elapsed() + Duration::from_secs(2));
-    Ok(match ran {
-        Ran::Stopped | Ran::Closed => Run::Cancelled,
-        Ran::Crashed => Run::Fail(tr("test zakończył się awarią", "the benchmark crashed").to_owned()),
-        Ran::TimedOut => Run::Fail(tr("test się zawiesił", "the benchmark hung").to_owned()),
-        Ran::Result(_) if error => Run::Fail(tr("sterownik karty zgłosił błąd", "the graphics driver reported an error").to_owned()),
-        Ran::Result(r) => {
-            if mhz.is_empty() || mv.is_empty() {
-                return Err(tr("brak odczytów zegara i napięcia karty pod obciążeniem", "no clock and voltage readings from the card under load").to_owned());
-            }
-            let avg = if watts.is_empty() { 0.0 } else { watts.iter().sum::<f32>() / watts.len() as f32 };
-            Run::Ok(Measure { score: r.score, watts: avg, temp, mhz: median(&mut mhz), mv: median(&mut mv) })
+    let r = match ran {
+        Ran::Stopped | Ran::Closed => return Ok(Run::Cancelled),
+        Ran::Crashed => return Ok(Run::Fail(tr("test zakończył się awarią", "the benchmark crashed").to_owned())),
+        Ran::TimedOut => return Ok(Run::Fail(tr("test się zawiesił", "the benchmark hung").to_owned())),
+        Ran::Result(_) if error => return Ok(Run::Fail(tr("sterownik karty zgłosił błąd", "the graphics driver reported an error").to_owned())),
+        Ran::Result(r) => r,
+    };
+    if mhz.is_empty() || mv.is_empty() {
+        return Err(tr("brak odczytów zegara i napięcia karty pod obciążeniem", "no clock and voltage readings from the card under load").to_owned());
+    }
+    // Kontrola obliczeń co do bitu zaraz po teście, na tej samej krzywej
+    // (osobno, żeby nie zaniżać wyniku testu).
+    let checked = Instant::now();
+    match super::pulse::sustained(COMPUTE_CHECK, stop) {
+        Err(e) => return Ok(Run::Fail(e)),
+        Ok(o) if o.wrong > 0 => {
+            return Ok(Run::Fail(crate::trf!("karta źle policzyła {} z {} porcji kontroli obliczeń", "the card miscalculated {} of {} compute-check batches", o.wrong, o.pulses)));
         }
-    })
+        Ok(_) if driver_error(checked.elapsed() + Duration::from_secs(2)) => {
+            return Ok(Run::Fail(tr("sterownik karty zgłosił błąd przy kontroli obliczeń", "the graphics driver reported an error during the compute check").to_owned()));
+        }
+        Ok(_) if stop.load(Relaxed) => return Ok(Run::Cancelled),
+        Ok(_) => {}
+    }
+    let avg = if watts.is_empty() { 0.0 } else { watts.iter().sum::<f32>() / watts.len() as f32 };
+    Ok(Run::Ok(Measure { score: r.score, watts: avg, temp, mhz: median(&mut mhz), mv: median(&mut mv) }))
+}
+
+/// Czy karta pracowała pod obciążeniem na wyraźnie wyższym napięciu niż
+/// testowany punkt krzywej (sama je podniosła).
+fn voltage_too_high(load_mv: f32, tested_mv: f32) -> bool {
+    load_mv > tested_mv + VOLT_TOLERANCE_MV
+}
+
+/// Przebieg testu ustawienia `mv`: gdy karta pracowała na wyższym napięciu,
+/// przebieg jest powtarzany po ochłodzeniu; drugi raz to samo - ustawienie
+/// odpada (karta nie utrzymuje tego zegara przy tym napięciu).
+fn run_at(b: &mut dyn Backend, gpu: usize, stop: &AtomicBool, tested_mv: f32) -> Result<Run, String> {
+    for attempt in 0..2 {
+        match run_test(b, gpu, stop)? {
+            Run::Ok(m) if voltage_too_high(m.mv, tested_mv) => {
+                if attempt == 1 {
+                    return Ok(Run::Fail(crate::trf!(
+                        "karta pracowała na {:.0} mV zamiast {:.0} mV (sama podniosła napięcie)",
+                        "the card ran at {:.0} mV instead of {:.0} mV (it raised the voltage itself)",
+                        m.mv,
+                        tested_mv
+                    )));
+                }
+                let until = Instant::now() + VOLT_RETRY_COOL;
+                while Instant::now() < until {
+                    if stop.load(Relaxed) {
+                        return Ok(Run::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            other => return Ok(other),
+        }
+    }
+    unreachable!()
 }
 
 /// Skoki obciążenia po udanym przebiegu: `Some` - ustawienie odpada.
@@ -674,7 +734,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, gpu: usize, wake: &impl 
                     Err(e) => Outcome::Fail(e),
                     Ok(()) => {
                         std::thread::sleep(Duration::from_secs(2));
-                        match run_test(&mut *backend, gpu, stop) {
+                        match run_at(&mut *backend, gpu, stop, mv) {
                             Ok(Run::Ok(m)) => match (phase == Phase::Confirm).then(|| jumps(stop)).flatten() {
                                 Some(e) => Outcome::Fail(e),
                                 None => Outcome::Pass(m),
@@ -764,8 +824,8 @@ pub fn ui(search: &Search, ui: &mut egui::Ui, gpu: usize, gpu_name: &str, step_c
         .show(ui, |ui| {
             ui.label(
                 RichText::new(tr(
-                    "Najpierw test Tune Mark na ustawieniach fabrycznych: zegar, który karta trzyma pod obciążeniem, staje się celem (w krokach po 15 MHz, jak w sterowniku). Faza „napięcie”: krzywa płaska od coraz niższego napięcia (co 25 mV) na tym samym zegarze, aż do pierwszej niestabilności, granicy sterownika albo gdy napięcie pracy przestaje spadać. Faza „zegar”: przy najniższym stabilnym napięciu zegar w górę co 30 MHz do pierwszej niestabilności. Wynik to najwyższy stabilny zegar minus 30 MHz zapasu, potwierdzony dwoma przebiegami; po każdym z nich 15 s skoków obciążenia (praca włączana i wyłączana do kilkuset razy na sekundę), bo część niestabilnych ustawień zawiesza się dopiero wtedy. Karta zbija zegar o kilka kroków, gdy się grzeje - to normalne i nie zmienia celu. Pamięci karty program nie dotyka. Każdy krok to około minuty testu na pełnym ekranie, razem zwykle 10-15 kroków. Po szukaniu karta wraca do ustawień sprzed niego, a wynik albo dowolny wiersz stosujesz przyciskiem i zapisujesz w profilu 1-5.",
-                    "First a Tune Mark run on stock settings: the clock the card holds under load becomes the target (in 15 MHz steps, like the driver). Voltage phase: the curve is flat from a lower and lower voltage (25 mV steps) at the same clock, until the first instability, the driver limit or until the working voltage stops dropping. Clock phase: at the lowest stable voltage the clock goes up in 30 MHz steps until the first instability. The result is the highest stable clock minus a 30 MHz margin, confirmed by two runs, each followed by 15 s of load jumps (work switched on and off up to a few hundred times a second), because some unstable settings only fail then. The card lowers its clock by a few steps as it warms up - that is normal and does not change the target. The card's memory is not touched. Each step is about a minute of full-screen benchmark, usually 10-15 steps in total. Afterwards the card returns to its settings from before; apply the result or any row with its button and save it to profiles 1-5.",
+                    "Najpierw test Tune Mark na ustawieniach fabrycznych: zegar, który karta trzyma pod obciążeniem, staje się celem (w krokach po 15 MHz, jak w sterowniku). Faza „napięcie”: krzywa płaska od coraz niższego napięcia (co 25 mV) na tym samym zegarze, aż do pierwszej niestabilności, granicy sterownika albo gdy napięcie pracy przestaje spadać. Faza „zegar”: przy najniższym stabilnym napięciu zegar w górę co 30 MHz do pierwszej niestabilności. Wynik to najwyższy stabilny zegar minus 30 MHz zapasu, potwierdzony dwoma przebiegami; po każdym z nich 15 s skoków obciążenia (praca włączana i wyłączana do kilkuset razy na sekundę), bo część niestabilnych ustawień zawiesza się dopiero wtedy. Po każdym przebiegu 15 s kontroli obliczeń na tej samej krzywej: karta bez przerwy liczy zadanie ze znanym wynikiem, a jeden zły bit oznacza niestabilność (osobno, więc nie zaniża wyniku testu). Jeśli karta pracowała na napięciu wyższym o ponad 25 mV od testowanego, przebieg jest powtarzany po ochłodzeniu, a za drugim razem krok odpada. Karta zbija zegar o kilka kroków, gdy się grzeje - to normalne i nie zmienia celu. Pamięci karty program nie dotyka. Każdy krok to około półtorej minuty testu na pełnym ekranie, razem zwykle 10-15 kroków. Po szukaniu karta wraca do ustawień sprzed niego, a wynik albo dowolny wiersz stosujesz przyciskiem i zapisujesz w profilu 1-5.",
+                    "First a Tune Mark run on stock settings: the clock the card holds under load becomes the target (in 15 MHz steps, like the driver). Voltage phase: the curve is flat from a lower and lower voltage (25 mV steps) at the same clock, until the first instability, the driver limit or until the working voltage stops dropping. Clock phase: at the lowest stable voltage the clock goes up in 30 MHz steps until the first instability. The result is the highest stable clock minus a 30 MHz margin, confirmed by two runs, each followed by 15 s of load jumps (work switched on and off up to a few hundred times a second), because some unstable settings only fail then. After every run, 15 s of compute check on the same curve: the card keeps solving a task with a known result, and a single wrong bit means instability (run separately, so it does not lower the benchmark score). If the card ran more than 25 mV above the tested voltage, the run is repeated after a cool-down, and a second time the step fails. The card lowers its clock by a few steps as it warms up - that is normal and does not change the target. The card's memory is not touched. Each step is about a minute and a half of full-screen benchmark, usually 10-15 steps in total. Afterwards the card returns to its settings from before; apply the result or any row with its button and save it to profiles 1-5.",
                 ))
                 .small()
                 .color(muted()),
@@ -1046,6 +1106,16 @@ mod tests {
                 assert_eq!(khz, 2_700_000, "{i}");
             }
         }
+    }
+
+    #[test]
+    fn voltage_forced_up_is_detected() {
+        // Punkt 820 mV: karta zwykle pokazuje 815, czasem sama skacze na 885.
+        assert!(!voltage_too_high(815.0, 820.0));
+        assert!(!voltage_too_high(845.0, 820.0));
+        assert!(voltage_too_high(885.0, 820.0));
+        assert!(voltage_too_high(885.0, 800.0));
+        assert!(!voltage_too_high(855.0, 860.0));
     }
 
     #[test]

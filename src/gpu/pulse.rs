@@ -1,10 +1,18 @@
-//! Skoki obciążenia karty po znalezieniu undervoltu.
+//! Kontrola obliczeń karty co do bitu.
 //!
-//! Stałe obciążenie nie pokazuje wszystkich niestabilnych ustawień: karta
-//! zawiesza się też wtedy, gdy praca nagle się zaczyna albo kończy, bo
-//! napięcie na chwilę spada. Ten test wysyła impulsy pracy po ok. 2 ms z
-//! przerwami od 0,5 do 20 ms i porównuje każdy wynik z wzorcem co do bitu -
-//! wykrywa więc także ciche błędy obliczeń, a nie tylko awarie sterownika.
+//! Skoki obciążenia (po znalezieniu undervoltu): stałe obciążenie nie pokazuje
+//! wszystkich niestabilnych ustawień - karta zawiesza się też wtedy, gdy praca
+//! nagle się zaczyna albo kończy, bo napięcie na chwilę spada. `run` wysyła
+//! impulsy pracy po ok. 2 ms z przerwami od 0,5 do 20 ms.
+//!
+//! Ciągła kontrola (`sustained`, po każdym przebiegu testu wydajności): kilkanaście
+//! sekund obliczeń bez przerw, karta na pełnym zegarze testowanego punktu.
+//! Niestabilny undervolt często najpierw liczy źle, a dopiero później
+//! zawiesza sterownik - zły bit wychodzi tu od razu. Działa osobno, żeby nie
+//! zabierać czasu karty testowi wydajności i nie zaniżać jego wyniku.
+//!
+//! Oba porównują każdy wynik z wzorcem co do bitu, więc wykrywają ciche błędy
+//! obliczeń, a nie tylko awarie sterownika.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -14,8 +22,10 @@ const PULSE_MS: f64 = 2.0;
 const GAPS_MS: [f64; 6] = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0];
 /// Liczba wątków shadera (i słów wyniku).
 const WORDS: usize = 65_536;
+/// Ciągła kontrola: długość jednej porcji obliczeń (ms).
+const SUSTAINED_MS: f64 = 15.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Outcome {
     pub pulses: u32,
     /// Impulsy z innym wynikiem niż wzorzec.
@@ -33,15 +43,20 @@ fn gap(ms: f64) {
     }
 }
 
-/// Impulsy przez `time` na karcie wybranej przez program. Błąd: karta
-/// przestała odpowiadać albo nie da się uruchomić testu.
+/// Wzorzec: wynik powtórzony w co najmniej dwóch z trzech przebiegów.
+fn majority(runs: &[Vec<u32>; 3]) -> Option<Vec<u32>> {
+    runs.iter().find(|r| runs.iter().filter(|o| o == r).count() >= 2).cloned()
+}
+
 #[cfg(windows)]
-pub fn run(time: Duration, stop: &AtomicBool) -> Result<Outcome, String> {
+mod kernel {
     use windows::core::PCSTR;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::*;
+
+    use super::WORDS;
 
     const HLSL: &str = r"
 RWStructuredBuffer<uint> o : register(u0);
@@ -57,104 +72,178 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     o[id.x] = h ^ asuint(f.x) ^ asuint(f.y) ^ asuint(f.z) ^ asuint(f.w);
 }";
-    let fail = |what: &str, e: windows::core::Error| format!("{what}: {e}");
-    let lost = |e: windows::core::Error| {
-        crate::trf!("karta przestała odpowiadać przy skokach obciążenia ({e})", "the card stopped responding during load jumps ({e})")
-    };
-    let (adapter, ..) = crate::shaders::pick_adapter()?;
-    // SAFETY: zwykłe wywołania D3D11 na obiektach żyjących do końca funkcji.
-    unsafe {
-        let mut code = None;
-        D3DCompile(HLSL.as_ptr().cast(), HLSL.len(), PCSTR::null(), None, None, PCSTR(c"main".as_ptr().cast()), PCSTR(c"cs_5_0".as_ptr().cast()), 0, 0, &mut code, None)
-            .map_err(|e| fail("D3DCompile", e))?;
-        let code = code.ok_or("D3DCompile")?;
-        let code = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let (mut dev, mut ctx) = (None, None);
-        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))
-            .map_err(|e| fail("D3D11CreateDevice", e))?;
-        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.ok_or("D3D11")?, ctx.ok_or("D3D11")?);
-        let mut shader = None;
-        dev.CreateComputeShader(code, None, Some(&mut shader)).map_err(|e| fail("shader", e))?;
-        let buffer = |desc: &D3D11_BUFFER_DESC, data: Option<*const D3D11_SUBRESOURCE_DATA>| -> Result<ID3D11Buffer, String> {
+
+    /// Shader kontrolny na karcie wybranej przez program.
+    pub struct Kernel {
+        dev: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+        out: ID3D11Buffer,
+        back: ID3D11Buffer,
+    }
+
+    fn fail(what: &str, e: windows::core::Error) -> String {
+        format!("{what}: {e}")
+    }
+
+    fn lost(e: windows::core::Error) -> String {
+        crate::trf!("karta przestała odpowiadać przy kontroli obliczeń ({e})", "the card stopped responding during the compute check ({e})")
+    }
+
+    impl Kernel {
+        pub fn new() -> Result<Self, String> {
+            let (adapter, ..) = crate::shaders::pick_adapter()?;
+            // SAFETY: zwykłe wywołania D3D11; obiekty żyją w strukturze.
+            unsafe {
+                let mut code = None;
+                D3DCompile(HLSL.as_ptr().cast(), HLSL.len(), PCSTR::null(), None, None, PCSTR(c"main".as_ptr().cast()), PCSTR(c"cs_5_0".as_ptr().cast()), 0, 0, &mut code, None)
+                    .map_err(|e| fail("D3DCompile", e))?;
+                let code = code.ok_or("D3DCompile")?;
+                let code = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let (mut dev, mut ctx) = (None, None);
+                D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))
+                    .map_err(|e| fail("D3D11CreateDevice", e))?;
+                let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.ok_or("D3D11")?, ctx.ok_or("D3D11")?);
+                let mut shader = None;
+                dev.CreateComputeShader(code, None, Some(&mut shader)).map_err(|e| fail("shader", e))?;
+                let size = (WORDS * 4) as u32;
+                let out = Self::buffer(
+                    &dev,
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: size,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+                        StructureByteStride: 4,
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+                let back = Self::buffer(&dev, &D3D11_BUFFER_DESC { ByteWidth: size, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() }, None)?;
+                let mut view = None;
+                dev.CreateUnorderedAccessView(&out, None, Some(&mut view)).map_err(|e| fail("widok", e))?;
+                ctx.CSSetShader(shader.as_ref(), None);
+                ctx.CSSetUnorderedAccessViews(0, 1, Some(&view), None);
+                Ok(Self { dev, ctx, out, back })
+            }
+        }
+
+        fn buffer(dev: &ID3D11Device, desc: &D3D11_BUFFER_DESC, data: Option<*const D3D11_SUBRESOURCE_DATA>) -> Result<ID3D11Buffer, String> {
             let mut b = None;
-            dev.CreateBuffer(desc, data, Some(&mut b)).map_err(|e| fail("bufor", e))?;
+            // SAFETY: opis i dane żyją na czas wywołania.
+            unsafe { dev.CreateBuffer(desc, data, Some(&mut b)) }.map_err(|e| fail("bufor", e))?;
             b.ok_or_else(|| "bufor".to_owned())
-        };
-        let size = (WORDS * 4) as u32;
-        let out = buffer(
-            &D3D11_BUFFER_DESC {
-                ByteWidth: size,
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-                StructureByteStride: 4,
-                ..Default::default()
-            },
-            None,
-        )?;
-        let back = buffer(&D3D11_BUFFER_DESC { ByteWidth: size, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() }, None)?;
-        let mut view = None;
-        dev.CreateUnorderedAccessView(&out, None, Some(&mut view)).map_err(|e| fail("widok", e))?;
-        ctx.CSSetShader(shader.as_ref(), None);
-        ctx.CSSetUnorderedAccessViews(0, 1, Some(&view), None);
-        let rounds = |n: u32| -> Result<(), String> {
+        }
+
+        /// Liczba obrotów pętli shadera (długość jednej porcji pracy).
+        pub fn rounds(&self, n: u32) -> Result<(), String> {
             let values = [n, 0, 0, 0];
             let data = D3D11_SUBRESOURCE_DATA { pSysMem: values.as_ptr().cast(), ..Default::default() };
-            let b = buffer(&D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, Some(&data))?;
-            ctx.CSSetConstantBuffers(0, Some(&[Some(b)]));
+            let b = Self::buffer(&self.dev, &D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, Some(&data))?;
+            // SAFETY: bufor stały żyje w kontekście po ustawieniu.
+            unsafe { self.ctx.CSSetConstantBuffers(0, Some(&[Some(b)])) };
             Ok(())
-        };
-        // Jeden impuls z odczytem wyniku (odczyt czeka na koniec pracy karty).
-        let pulse = || -> Result<Vec<u32>, String> {
-            ctx.Dispatch((WORDS / 256) as u32, 1, 1);
-            ctx.CopyResource(&back, &out);
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(lost)?;
-            let words = std::slice::from_raw_parts(map.pData.cast::<u32>(), WORDS).to_vec();
-            ctx.Unmap(&back, 0);
-            dev.GetDeviceRemovedReason().map_err(lost)?;
-            Ok(words)
-        };
-        // Długość impulsu dobrana po rozgrzaniu zegarów.
-        let mut n = 4096u32;
-        for _ in 0..12 {
-            rounds(n)?;
-            for _ in 0..8 {
-                pulse()?;
-            }
-            let t = Instant::now();
-            pulse()?;
-            let ms = t.elapsed().as_secs_f64() * 1000.0;
-            n = ((n as f64 * (PULSE_MS / ms.max(0.05)).clamp(0.25, 4.0)) as u32).clamp(256, 1 << 22);
         }
-        rounds(n)?;
-        let wanted = {
-            let runs = [pulse()?, pulse()?, pulse()?];
-            runs.iter().find(|r| runs.iter().filter(|o| o == r).count() >= 2).cloned()
-        };
-        let Some(wanted) = wanted else {
-            return Ok(Outcome { pulses: 3, wrong: 3 });
-        };
-        let mut o = Outcome { pulses: 0, wrong: 0 };
-        let each = time.div_f64(GAPS_MS.len() as f64 * 2.0);
-        // Dwa przejścia przez wszystkie przerwy.
-        for ms in GAPS_MS.iter().chain(GAPS_MS.iter().rev()) {
-            let t = Instant::now();
-            while t.elapsed() < each && !stop.load(Relaxed) {
-                o.pulses += 1;
-                if pulse()? != wanted {
-                    o.wrong += 1;
+
+        /// Jedna porcja pracy z odczytem wyniku (odczyt czeka na koniec pracy karty).
+        pub fn pulse(&self) -> Result<Vec<u32>, String> {
+            // SAFETY: bufory należą do tego urządzenia; mapa jest zwalniana przed powrotem.
+            unsafe {
+                self.ctx.Dispatch((WORDS / 256) as u32, 1, 1);
+                self.ctx.CopyResource(&self.back, &self.out);
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx.Map(&self.back, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(lost)?;
+                let words = std::slice::from_raw_parts(map.pData.cast::<u32>(), WORDS).to_vec();
+                self.ctx.Unmap(&self.back, 0);
+                self.dev.GetDeviceRemovedReason().map_err(lost)?;
+                Ok(words)
+            }
+        }
+
+        /// Dobiera długość porcji pracy do `ms` (po rozgrzaniu zegarów) i ją ustawia.
+        pub fn calibrate(&self, ms: f64) -> Result<u32, String> {
+            let mut n = 4096u32;
+            for _ in 0..12 {
+                self.rounds(n)?;
+                for _ in 0..8 {
+                    self.pulse()?;
                 }
-                gap(*ms);
+                let t = std::time::Instant::now();
+                self.pulse()?;
+                let took = t.elapsed().as_secs_f64() * 1000.0;
+                n = ((n as f64 * (ms / took.max(0.05)).clamp(0.25, 4.0)) as u32).clamp(256, 1 << 22);
             }
+            self.rounds(n)?;
+            Ok(n)
         }
-        Ok(o)
     }
+}
+
+/// Impulsy przez `time` na karcie wybranej przez program. Błąd: karta
+/// przestała odpowiadać albo nie da się uruchomić testu.
+#[cfg(windows)]
+pub fn run(time: Duration, stop: &AtomicBool) -> Result<Outcome, String> {
+    let k = kernel::Kernel::new()?;
+    k.calibrate(PULSE_MS)?;
+    let Some(wanted) = majority(&[k.pulse()?, k.pulse()?, k.pulse()?]) else {
+        return Ok(Outcome { pulses: 3, wrong: 3 });
+    };
+    let mut o = Outcome::default();
+    let each = time.div_f64(GAPS_MS.len() as f64 * 2.0);
+    // Dwa przejścia przez wszystkie przerwy.
+    for ms in GAPS_MS.iter().chain(GAPS_MS.iter().rev()) {
+        let t = Instant::now();
+        while t.elapsed() < each && !stop.load(Relaxed) {
+            o.pulses += 1;
+            if k.pulse()? != wanted {
+                o.wrong += 1;
+            }
+            gap(*ms);
+        }
+    }
+    Ok(o)
 }
 
 #[cfg(not(windows))]
 pub fn run(_: Duration, _: &AtomicBool) -> Result<Outcome, String> {
     Err("Windows".into())
+}
+
+/// Ciągła kontrola obliczeń przez `time` (karta na pełnym zegarze testowanego
+/// ustawienia, bez innego obciążenia). Błąd: karta przestała odpowiadać.
+#[cfg(windows)]
+pub fn sustained(time: Duration, stop: &AtomicBool) -> Result<Outcome, String> {
+    let k = kernel::Kernel::new()?;
+    k.calibrate(SUSTAINED_MS)?;
+    let Some(wanted) = majority(&[k.pulse()?, k.pulse()?, k.pulse()?]) else {
+        return Ok(Outcome { pulses: 3, wrong: 3 });
+    };
+    let mut o = Outcome::default();
+    let t = Instant::now();
+    while t.elapsed() < time && !stop.load(Relaxed) {
+        o.pulses += 1;
+        if k.pulse()? != wanted {
+            o.wrong += 1;
+        }
+    }
+    Ok(o)
+}
+
+#[cfg(not(windows))]
+pub fn sustained(_: Duration, _: &AtomicBool) -> Result<Outcome, String> {
+    Err("Windows".into())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn reference_needs_two_matching_runs() {
+        let (a, b) = (vec![1, 2, 3], vec![1, 2, 4]);
+        assert_eq!(majority(&[a.clone(), b.clone(), a.clone()]), Some(a.clone()));
+        assert_eq!(majority(&[b.clone(), a.clone(), a.clone()]), Some(a.clone()));
+        assert_eq!(majority(&[a.clone(), b.clone(), vec![9]]), None);
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -168,6 +257,17 @@ mod tests {
     fn pulse_live() {
         let t = Instant::now();
         let o = run(Duration::from_secs(15), &AtomicBool::new(false)).unwrap();
+        println!("{o:?} w {:.1} s", t.elapsed().as_secs_f32());
+        assert!(o.pulses > 500 && o.wrong == 0);
+    }
+
+    /// Ciągła kontrola obliczeń przez 15 s przy obecnych ustawieniach:
+    /// `cargo test compute_check_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn compute_check_live() {
+        let t = Instant::now();
+        let o = sustained(Duration::from_secs(15), &AtomicBool::new(false)).unwrap();
         println!("{o:?} w {:.1} s", t.elapsed().as_secs_f32());
         assert!(o.pulses > 500 && o.wrong == 0);
     }
