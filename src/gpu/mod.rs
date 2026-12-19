@@ -135,6 +135,7 @@ pub struct GpuTab {
     rom_new: i32,
     rom_msg: Option<(bool, String)>,
     rom_confirm: bool,
+    rom_read: Option<std::time::Instant>,
 }
 
 /// Okno pamięci większe niż 256 MB oznacza włączony Resizable BAR.
@@ -315,6 +316,7 @@ impl GpuTab {
             rom_new: rom_override::STOCK_MHZ,
             rom_msg: None,
             rom_confirm: false,
+            rom_read: None,
         };
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
@@ -1266,13 +1268,19 @@ impl GpuTab {
             "RTX 50 series only. Raises the maximum core offset (normally +1000 MHz), also for V/F curve points. The driver reads it from the registry when the card starts; the card's BIOS is not changed.",
         ));
         ui.add_space(4.0);
-        let status = self.rom.get_or_insert_with(|| {
+        // Stan rejestru odczytywany co 3 s (zmiana z innego narzędzia też jest widoczna).
+        if self.rom_read.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(3)) {
+            let before = match &self.rom { Some(Status::Ready { saved, .. }) => Some(*saved), _ => None };
             let s = rom_override::status();
             if let Status::Ready { saved, .. } = &s {
-                self.rom_new = *saved;
+                if before != Some(*saved) {
+                    self.rom_new = *saved;
+                }
             }
-            s
-        });
+            self.rom = Some(s);
+            self.rom_read = Some(std::time::Instant::now());
+        }
+        let Some(status) = self.rom.as_ref() else { return };
         match status.clone() {
             Status::Unsupported(why) => {
                 ui.weak(why);
@@ -1294,6 +1302,7 @@ impl GpuTab {
                     ));
                 }
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 260.0;
                     ui.add(egui::Slider::new(&mut self.rom_new, STOCK_MHZ..=MAX_MHZ).step_by(25.0).prefix("+").suffix(" MHz"));
                     let changed = self.rom_new != saved;
                     if ui.add_enabled(changed, egui::Button::new(crate::i18n::tr("Zapisz w rejestrze", "Save to registry"))).clicked() {
@@ -1304,7 +1313,7 @@ impl GpuTab {
                             ).to_string()),
                             Err(e) => (false, e),
                         });
-                        self.rom = None;
+                        self.rom_read = None;
                     }
                     if ui.add_enabled(saved != STOCK_MHZ, egui::Button::new(crate::i18n::tr("Przywróć +1000", "Restore +1000"))).clicked() {
                         self.rom_new = STOCK_MHZ;
@@ -1315,7 +1324,7 @@ impl GpuTab {
                             ).to_string()),
                             Err(e) => (false, e),
                         });
-                        self.rom = None;
+                        self.rom_read = None;
                     }
                 });
                 if active.is_some_and(|a| a != saved) {

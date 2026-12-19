@@ -823,6 +823,40 @@ fn install(state: &Arc<Mutex<State>>, stop: &AtomicBool, wake: &(impl Fn() + Sen
     Ok(manifest.version)
 }
 
+/// Argumenty pełnego ekranu w natywnej rozdzielczości głównego ekranu.
+/// Unreal zapamiętuje tryb okna z ostatniego uruchomienia (np. małe okno
+/// 640×360 z testów ustawień), więc zwykły przebieg podaje go jawnie.
+fn fullscreen_args() -> Vec<String> {
+    native_resolution()
+        .map(|(w, h)| vec![format!("-ResX={w}"), format!("-ResY={h}"), "-fullscreen".to_owned()])
+        .unwrap_or_else(|| vec!["-fullscreen".to_owned()])
+}
+
+/// Zwykły przebieg (bez własnego trybu okna w `args`) dostaje pełny ekran.
+fn with_display_mode(args: &[String]) -> Vec<String> {
+    let own = args.iter().any(|a| {
+        let a = a.to_ascii_lowercase();
+        a.starts_with("-resx") || a.starts_with("-resy") || a == "-windowed" || a == "-fullscreen"
+    });
+    let mut out = if own { Vec::new() } else { fullscreen_args() };
+    out.extend(args.iter().cloned());
+    out
+}
+
+#[cfg(windows)]
+fn native_resolution() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: odczyt bieżącego trybu głównego ekranu do własnej struktury.
+    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
+    (ok && mode.dmPelsWidth >= 640 && mode.dmPelsHeight >= 360).then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+#[cfg(not(windows))]
+fn native_resolution() -> Option<(u32, u32)> {
+    None
+}
+
 fn launch(exe: &Path, stop: &AtomicBool, wake: &(impl Fn() + Send + Sync)) -> Result<Option<RunResult>, String> {
     let result = dir().ok_or_else(|| tr("brak folderu danych programu", "no program data folder").to_owned())?.join("result.json");
     let _ = std::fs::remove_file(&result);
@@ -830,6 +864,7 @@ fn launch(exe: &Path, stop: &AtomicBool, wake: &(impl Fn() + Send + Sync)) -> Re
     arg.push(&result);
     let mut child = std::process::Command::new(exe)
         .arg(arg)
+        .args(fullscreen_args())
         .current_dir(exe.parent().unwrap_or(Path::new(".")))
         .spawn()
         .map_err(|e| crate::trf!("nie udało się uruchomić testu ({e})", "could not start the benchmark ({e})"))?;
@@ -893,15 +928,16 @@ pub fn run_blocking_with(stop: &AtomicBool, timeout: Duration, args: &[String], 
     command.arg(arg).current_dir(exe.parent().unwrap_or(Path::new(".")));
     // Argumenty silnika (np. -ResX=640) w postaci
     // dosłownej - Unreal czyta cudzysłowy wewnątrz argumentu.
+    let args = with_display_mode(args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        for a in args {
+        for a in &args {
             command.raw_arg(a);
         }
     }
     #[cfg(not(windows))]
-    command.args(args);
+    command.args(&args);
     let mut child = command
         .spawn()
         .map_err(|e| crate::trf!("nie udało się uruchomić testu ({e})", "could not start the benchmark ({e})"))?;
@@ -1067,5 +1103,23 @@ mod tests {
         s.watts_sum = 300.0;
         s.watts_count = 2;
         assert_eq!(s.watts_avg(), Some(150.0));
+    }
+}
+
+#[cfg(test)]
+mod display_mode_tests {
+    use super::*;
+
+    #[test]
+    fn plain_run_gets_fullscreen() {
+        let out = with_display_mode(&["-TCBenchReflex=1".to_owned()]);
+        assert!(out.iter().any(|a| a == "-fullscreen"));
+        assert_eq!(out.last().map(String::as_str), Some("-TCBenchReflex=1"));
+    }
+
+    #[test]
+    fn small_window_is_kept() {
+        let small = ["-ResX=640".to_owned(), "-ResY=360".to_owned(), "-windowed".to_owned()];
+        assert_eq!(with_display_mode(&small), small.to_vec());
     }
 }
