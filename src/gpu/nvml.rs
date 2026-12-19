@@ -422,24 +422,11 @@ impl Nvml {
     /// albo sterownika; wymaga administratora.
     pub fn clock_limit(&self, index: usize, name: &str, max_mhz: Option<u32>) -> Result<(), String> {
         let dev = self.device(index, name).ok_or_else(|| crate::i18n::tr("NVML nie widzi tej karty", "NVML doesn't see this card").to_string())?;
-        let first = self.devices.first().is_some_and(|d| d.0 == dev);
         // Działa plan Eco: limit zapamiętany, trafi do karty po jego zdjęciu.
         if !super::eco::user_limit(self.devices.first().is_some_and(|d| d.0 == dev), max_mhz) {
             return Ok(());
         }
-        // Pierwsza karta: limit razem z cichym trybem (dolne granice zegarów).
-        if first {
-            return super::eco::reapply(self);
-        }
         self.lock_core_on(dev, max_mhz)
-    }
-
-    /// Zakres zegara rdzenia pierwszej karty (najniższy i najwyższy, MHz).
-    pub fn lock_core_range(&self, min_mhz: u32, max_mhz: u32) -> Result<(), String> {
-        let dev = self.devices.first().ok_or("NVML")?.0;
-        let f = self.lock_clocks.ok_or("NVML: brak funkcji / missing function")?;
-        // SAFETY: uchwyt z NVML, sygnatura z nvml.h.
-        lock_result(unsafe { f(dev, min_mhz, max_mhz) })
     }
 
     /// Najwyższy zegar rdzenia pierwszej karty albo zdjęcie blokady.

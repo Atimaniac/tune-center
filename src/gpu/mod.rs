@@ -143,10 +143,6 @@ struct GpuSettings {
     /// Ostatnio zapisany lub wczytany profil (numer slotu od 0).
     #[serde(default)]
     last_slot: Option<usize>,
-    /// Cichy tryb karty: dolne granice zegarów rdzenia i pamięci poza
-    /// grą i w grze (bez piszczenia cewek przy niskich zegarach).
-    #[serde(default)]
-    quiet: bool,
 }
 
 fn load_settings() -> GpuSettings {
@@ -313,11 +309,6 @@ impl GpuTab {
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
         tab.auto_apply_on_start();
-        if !demo && tab.settings.quiet {
-            if let Err(e) = eco::set_quiet(true) {
-                tab.status = e;
-            }
-        }
         tab
     }
 
@@ -1446,24 +1437,6 @@ impl GpuTab {
                             .changed()
                         {
                             self.set_auto_apply(auto);
-                        }
-                        ui.separator();
-                        let mut quiet = self.settings.quiet;
-                        if ui
-                            .checkbox(&mut quiet, crate::i18n::tr("Cichy tryb (bez piszczenia cewek)", "Quiet mode (no coil whine)"))
-                            .on_hover_text(crate::i18n::tr(
-                                "Przy bardzo niskich zegarach w spoczynku cewki karty piszczą przy każdym przerysowaniu ekranu (ruch myszy, podgląd filmu). Cichy tryb nie pozwala zejść niżej niż 1000 MHz rdzenia i średni tryb pamięci. Koszt: ok. 8 W więcej w spoczynku; w grze nic się nie zmienia (profil i podkręcenie zostają). Ustępuje planowi Eco i pomiarom karty, działa dla wszystkich profili.",
-                                "At very low idle clocks the card's coils whine on every screen redraw (mouse movement, a video preview). Quiet mode keeps the core at 1000 MHz or more and the memory in its middle mode. Cost: about 8 W more at idle; nothing changes in games (the profile and overclock stay). It gives way to the Eco plan and to card measurements, and works for every profile.",
-                            ))
-                            .changed()
-                        {
-                            self.settings.quiet = quiet;
-                            save_settings(&self.settings);
-                            self.status = match eco::set_quiet(quiet) {
-                                Ok(()) if quiet => crate::i18n::tr("Cichy tryb włączony.", "Quiet mode on.").to_owned(),
-                                Ok(()) => crate::i18n::tr("Cichy tryb wyłączony.", "Quiet mode off.").to_owned(),
-                                Err(e) => e,
-                            };
                         }
                         ui.separator();
                     }
