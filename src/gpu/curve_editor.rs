@@ -1,10 +1,59 @@
 //! Edytor krzywej zegar rdzenia / napięcie, w stylu MSI Afterburner.
 
 use super::backend::CurvePoint;
+use std::sync::atomic::{AtomicI32, Ordering};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
-/// Maksymalny offset pojedynczego punktu (sterownik i tak ma własne limity).
+/// Zwykły limit offsetu pojedynczego punktu krzywej (±1000 MHz).
 pub const MAX_DELTA_KHZ: i32 = 1_000_000;
+/// Najszerszy zakres, jaki przyjmiemy od sterownika.
+const HARD_DELTA_KHZ: i32 = 2_000_000;
+
+static MIN_KHZ: AtomicI32 = AtomicI32::new(-MAX_DELTA_KHZ);
+static MAX_KHZ: AtomicI32 = AtomicI32::new(MAX_DELTA_KHZ);
+
+/// Zakres offsetu punktu krzywej (kHz). Domyślnie ±1000 MHz; szerszy, gdy
+/// sterownik zgłasza większy zakres offsetu rdzenia (np. po nadpisaniu
+/// limitów BIOS-u karty innym narzędziem).
+pub fn delta_range() -> (i32, i32) {
+    (MIN_KHZ.load(Ordering::Relaxed), MAX_KHZ.load(Ordering::Relaxed))
+}
+
+/// Ustawia zakres z offsetu rdzenia zgłoszonego przez sterownik. Nigdy nie
+/// zawęża poniżej ±1000 MHz ani nie poszerza ponad ±2000 MHz.
+pub fn set_delta_range(core: Option<super::backend::OffsetInfo>) {
+    let (min, max) = range_from(core);
+    MIN_KHZ.store(min, Ordering::Relaxed);
+    MAX_KHZ.store(max, Ordering::Relaxed);
+}
+
+fn range_from(core: Option<super::backend::OffsetInfo>) -> (i32, i32) {
+    core.map_or((-MAX_DELTA_KHZ, MAX_DELTA_KHZ), |c| {
+        (c.min_khz.clamp(-HARD_DELTA_KHZ, -MAX_DELTA_KHZ), c.max_khz.clamp(MAX_DELTA_KHZ, HARD_DELTA_KHZ))
+    })
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    use crate::gpu::backend::OffsetInfo;
+
+    fn info(min: i32, max: i32) -> Option<OffsetInfo> {
+        Some(OffsetInfo { value_khz: 0, min_khz: min, max_khz: max, default_khz: 0 })
+    }
+
+    #[test]
+    fn point_range_follows_driver() {
+        // Bez danych i przy zwykłym BIOS-ie: ±1000 MHz.
+        assert_eq!(range_from(None), (-1_000_000, 1_000_000));
+        assert_eq!(range_from(info(-1_000_000, 1_000_000)), (-1_000_000, 1_000_000));
+        // Po podniesieniu limitu (np. nadpisaniem BIOS-u): +1200.
+        assert_eq!(range_from(info(-1_000_000, 1_200_000)), (-1_000_000, 1_200_000));
+        // Węższy zakres sterownika nie zawęża starego ±1000, a absurdalny jest ucinany.
+        assert_eq!(range_from(info(-500_000, 500_000)), (-1_000_000, 1_000_000));
+        assert_eq!(range_from(info(-9_000_000, 9_000_000)), (-2_000_000, 2_000_000));
+    }
+}
 
 const ACCENT: Color32 = Color32::from_rgb(118, 185, 0);
 
@@ -44,7 +93,8 @@ pub struct CurveEditor {
 }
 
 fn clamp_delta(d: i32) -> i32 {
-    d.clamp(-MAX_DELTA_KHZ, MAX_DELTA_KHZ)
+    let (min, max) = delta_range();
+    d.clamp(min, max)
 }
 
 impl CurveEditor {
@@ -388,9 +438,9 @@ impl CurveEditor {
                     p.base_mhz()
                 ));
                 let mut mhz = p.delta_khz / 1000;
-                let limit = MAX_DELTA_KHZ / 1000;
+                let (lo, hi) = delta_range();
                 if ui
-                    .add(egui::DragValue::new(&mut mhz).range(-limit..=limit).suffix(" MHz"))
+                    .add(egui::DragValue::new(&mut mhz).range(lo / 1000..=hi / 1000).suffix(" MHz"))
                     .changed()
                 {
                     self.points[i].delta_khz = mhz * 1000;

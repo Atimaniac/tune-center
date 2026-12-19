@@ -6,6 +6,7 @@ pub mod backend;
 mod curve_editor;
 pub mod eco;
 mod nvapi;
+mod rom_override;
 mod nv_thermal;
 pub(crate) mod nvml;
 mod sampler;
@@ -129,6 +130,11 @@ pub struct GpuTab {
     /// Limit zegara rdzenia: ustawiony w edycji i ostatnio zapisany do karty.
     clock_limit: Option<u32>,
     clock_limit_applied: Option<u32>,
+    /// Limit offsetu rdzenia w rejestrze (RTX 50): stan, wartość w edycji, komunikat.
+    rom: Option<rom_override::Status>,
+    rom_new: i32,
+    rom_msg: Option<(bool, String)>,
+    rom_confirm: bool,
 }
 
 /// Okno pamięci większe niż 256 MB oznacza włączony Resizable BAR.
@@ -305,6 +311,10 @@ impl GpuTab {
             efficiency_step: undervolt::STEPS_MV[0],
             clock_limit: None,
             clock_limit_applied: None,
+            rom: None,
+            rom_new: rom_override::STOCK_MHZ,
+            rom_msg: None,
+            rom_confirm: false,
         };
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
@@ -431,6 +441,9 @@ impl GpuTab {
             Ok(o) => {
                 self.core_new_mhz = o.core.map(|c| c.value_khz / 1000).unwrap_or(0);
                 self.mem_new_mhz = o.mem.map(|c| c.value_khz / 1000).unwrap_or(0);
+                if self.vendor() == Vendor::Nvidia {
+                    curve_editor::set_delta_range(o.core);
+                }
                 self.offsets = o;
                 self.offsets_err = None;
             }
@@ -1235,6 +1248,118 @@ impl GpuTab {
         } else {
             crate::i18n::tr("Zakresy suwaków podaje sterownik. Ustawienia nie są zapisywane w karcie: znikają po restarcie systemu lub sterownika.", "Slider ranges come from the driver. Settings are not stored in the card: they are lost when the system or driver restarts.")
         });
+        if !amd && !self.demo {
+            self.core_limit_section(ui);
+        }
+    }
+
+    /// „Limit rdzenia”: maksymalny offset rdzenia zapisany w rejestrze
+    /// sterownika jako łatka BIOS-u (tylko RTX 50 ze sprawdzonym BIOS-em).
+    fn core_limit_section(&mut self, ui: &mut egui::Ui) {
+        use rom_override::{Status, MAX_MHZ, STOCK_MHZ};
+        ui.add_space(20.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(crate::i18n::tr("Limit rdzenia (rejestr)", "Core limit (registry)")).strong());
+        ui.weak(crate::i18n::tr(
+            "Tylko karty serii RTX 50. Podnosi maksymalny offset rdzenia (zwykle +1000 MHz), także dla punktów krzywej V/F. Sterownik wczytuje go z rejestru przy starcie karty; BIOS w karcie się nie zmienia.",
+            "RTX 50 series only. Raises the maximum core offset (normally +1000 MHz), also for V/F curve points. The driver reads it from the registry when the card starts; the card's BIOS is not changed.",
+        ));
+        ui.add_space(4.0);
+        let status = self.rom.get_or_insert_with(|| {
+            let s = rom_override::status();
+            if let Status::Ready { saved, .. } = &s {
+                self.rom_new = *saved;
+            }
+            s
+        });
+        match status.clone() {
+            Status::Unsupported(why) => {
+                ui.weak(why);
+            }
+            Status::Ready { bios, saved, other_patches, .. } => {
+                let active = self.offsets.core.map(|c| c.max_khz / 1000);
+                ui.label(crate::trf!(
+                    "BIOS: {} · aktywny limit: +{} MHz · w rejestrze: +{} MHz",
+                    "BIOS: {} · active limit: +{} MHz · in registry: +{} MHz",
+                    bios.name,
+                    active.map_or("?".to_string(), |a| a.to_string()),
+                    saved
+                ));
+                if other_patches > 0 {
+                    ui.weak(crate::trf!(
+                        "W tej samej wartości są też inne zmiany BIOS-u ({}) - zostaną nietknięte.",
+                        "The same value also holds other BIOS changes ({}) - they stay untouched.",
+                        other_patches
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut self.rom_new, STOCK_MHZ..=MAX_MHZ).step_by(25.0).prefix("+").suffix(" MHz"));
+                    let changed = self.rom_new != saved;
+                    if ui.add_enabled(changed, egui::Button::new(crate::i18n::tr("Zapisz w rejestrze", "Save to registry"))).clicked() {
+                        self.rom_msg = Some(match rom_override::apply(self.rom_new) {
+                            Ok(()) => (true, crate::i18n::tr(
+                                "Zapisano. Zmiana zadziała po resecie sterownika karty albo ponownym uruchomieniu Windows.",
+                                "Saved. The change takes effect after a graphics driver reset or a Windows restart.",
+                            ).to_string()),
+                            Err(e) => (false, e),
+                        });
+                        self.rom = None;
+                    }
+                    if ui.add_enabled(saved != STOCK_MHZ, egui::Button::new(crate::i18n::tr("Przywróć +1000", "Restore +1000"))).clicked() {
+                        self.rom_new = STOCK_MHZ;
+                        self.rom_msg = Some(match rom_override::apply(STOCK_MHZ) {
+                            Ok(()) => (true, crate::i18n::tr(
+                                "Przywrócono zwykły limit. Zmiana zadziała po resecie sterownika karty albo ponownym uruchomieniu Windows.",
+                                "Normal limit restored. The change takes effect after a graphics driver reset or a Windows restart.",
+                            ).to_string()),
+                            Err(e) => (false, e),
+                        });
+                        self.rom = None;
+                    }
+                });
+                if active.is_some_and(|a| a != saved) {
+                    ui.colored_label(theme::warn(), crate::i18n::tr(
+                        "Wartość w rejestrze różni się od aktywnej. Zadziała po resecie sterownika karty albo po ponownym uruchomieniu Windows.",
+                        "The registry value differs from the active one. It takes effect after a graphics driver reset or a Windows restart.",
+                    ));
+                    ui.horizontal(|ui| {
+                        let label = if self.rom_confirm {
+                            crate::i18n::tr("Potwierdź reset sterownika", "Confirm driver reset")
+                        } else {
+                            crate::i18n::tr("Zresetuj sterownik karty", "Reset graphics driver")
+                        };
+                        if ui.button(label).clicked() {
+                            if self.rom_confirm {
+                                self.rom_confirm = false;
+                                match rom_override::reset_driver_and_restart() {
+                                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                                    Err(e) => self.rom_msg = Some((false, e)),
+                                }
+                            } else {
+                                self.rom_confirm = true;
+                            }
+                        }
+                        if self.rom_confirm && ui.button(crate::i18n::tr("Anuluj", "Cancel")).clicked() {
+                            self.rom_confirm = false;
+                        }
+                    });
+                    if self.rom_confirm {
+                        ui.colored_label(theme::warn(), crate::i18n::tr(
+                            "Ekran zgaśnie na kilka sekund, a gry i programy używające karty mogą się zamknąć. Tune Center zamknie się i uruchomi ponownie sam.",
+                            "The screen goes blank for a few seconds and games or programs using the card may close. Tune Center closes and starts again by itself.",
+                        ));
+                    }
+                }
+                ui.weak(crate::i18n::tr(
+                    "Wyższy limit nie oznacza wyższego zegara: powyżej ok. 2500 MHz karta sama podnosi napięcie. Przy problemie ze startem karty (błąd 43) usuń wartość romOverride00 z klucza karty w rejestrze albo przywróć +1000 i uruchom Windows ponownie.",
+                    "A higher limit does not mean a higher clock: above about 2500 MHz the card raises its voltage by itself. If the card fails to start (code 43), remove the romOverride00 value from the card's registry key or restore +1000 and restart Windows.",
+                ));
+            }
+        }
+        if let Some((ok, msg)) = &self.rom_msg {
+            ui.colored_label(if *ok { theme::ok() } else { theme::hot() }, msg);
+        }
     }
 
     fn tab_curve(&mut self, ui: &mut egui::Ui) {

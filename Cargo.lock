@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "tunecenter"
-version = "0.75.37"
+version = "0.75.38"
 dependencies = [
  "eframe",
  "image",

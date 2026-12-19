@@ -42,7 +42,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::curve_editor::MAX_DELTA_KHZ;
+use super::curve_editor::delta_range;
 
 /// Domyślny krok napięcia i dozwolone kroki.
 pub const STEPS_MV: [f32; 3] = [25.0, 12.5, 50.0];
@@ -178,15 +178,15 @@ impl State {
 
     /// Offsety krzywej: punkty poniżej limitu `mv` fabryczne, od limitu
     /// w prawo płasko na `mhz`. `None`, gdy sterownik nie pozwoli tego
-    /// ustawić (offset punktu ponad ±1000 MHz) albo nie ma takiego punktu.
+    /// ustawić (offset punktu poza zakresem sterownika) albo nie ma takiego punktu.
     pub fn deltas(&self, mv: f32, mhz: u32) -> Option<Vec<(usize, i32)>> {
         let pos = self.at_or_below(mv)?;
         let target = mhz as i64 * 1000;
-        let limit = MAX_DELTA_KHZ as i64;
+        let (lo, hi) = delta_range();
         let mut out = Vec::with_capacity(self.points.len());
         for (i, p) in self.points.iter().enumerate() {
             let d = if i < pos { 0 } else { target - p.base_khz };
-            if d.abs() > limit {
+            if d < lo as i64 || d > hi as i64 {
                 return None;
             }
             out.push((p.index, d as i32));
@@ -431,7 +431,7 @@ fn apply_curve(b: &mut dyn Backend, gpu: usize, state: &State, limit: Option<(f3
         let mut lowered = false;
         for p in read.iter().filter(|p| p.index > anchor_index && p.freq_khz as i64 > anchor) {
             if let Some(d) = deltas.iter_mut().find(|d| d.0 == p.index) {
-                d.1 = (d.1 - (p.freq_khz as i64 - anchor) as i32 - round * 7_500).clamp(-MAX_DELTA_KHZ, MAX_DELTA_KHZ);
+                d.1 = (d.1 - (p.freq_khz as i64 - anchor) as i32 - round * 7_500).clamp(delta_range().0, delta_range().1);
                 lowered = true;
             }
         }
@@ -625,6 +625,7 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, gpu: usize, wake: &impl 
     let mut backend = super::load_drivers().ok_or_else(no_driver)?;
     let mut state = shared.lock().map(|s| s.state.clone()).map_err(|_| no_driver())?;
 
+    super::curve_editor::set_delta_range(backend.offsets(gpu)?.core);
     // Nowe szukanie: zapamiętujemy ustawienia karty i krzywą fabryczną.
     if state.points.is_empty() {
         let curve = backend.curve(gpu)?;

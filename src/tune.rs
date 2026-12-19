@@ -254,6 +254,26 @@ pub(crate) mod reg {
         (r == 0).then_some(data)
     }
 
+    /// Zapisuje REG_BINARY (`Some`) albo usuwa wartość (`None`) w istniejącym kluczu.
+    pub fn set_binary(root: Hkey, path: &str, name: &str, value: Option<&[u8]>) -> Result<(), String> {
+        let Some(key) = open(root, path, true) else {
+            return Err(crate::trf!("rejestr {path}: brak dostępu", "registry {path}: no access"));
+        };
+        let n = wide(name);
+        let r = match value {
+            // SAFETY: wskaźnik i długość z tego samego wycinka; REG_BINARY = 3.
+            Some(v) => unsafe { RegSetValueExW(key.0, n.as_ptr(), 0, 3, v.as_ptr(), v.len() as u32) },
+            None => match unsafe { RegDeleteValueW(key.0, n.as_ptr()) } {
+                2 => 0,
+                r => r,
+            },
+        };
+        if r != 0 {
+            return Err(crate::trf!("rejestr {path}\\{name}: błąd {r}", "registry {path}\\{name}: error {r}"));
+        }
+        Ok(())
+    }
+
     pub fn exists(root: Hkey, path: &str) -> bool {
         open(root, path, false).is_some()
     }
