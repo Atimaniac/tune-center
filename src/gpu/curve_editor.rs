@@ -129,6 +129,11 @@ impl CurveEditor {
         self.flat_position().map(|i| self.points[i].volt_mv())
     }
 
+    /// Najwyższy zegar krzywej po edycji (MHz) - sufit na czas jej zapisu.
+    pub fn target_max_mhz(&self) -> Option<f32> {
+        self.points.iter().map(|p| p.freq_mhz()).reduce(f32::max)
+    }
+
     /// Zegar punktu, od którego krzywa jest wyrównana (MHz).
     pub fn flat_mhz(&self) -> Option<f32> {
         self.flat_position().map(|i| self.points[i].freq_mhz())

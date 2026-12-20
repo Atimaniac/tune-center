@@ -7,6 +7,7 @@ mod curve_editor;
 pub mod eco;
 mod nvapi;
 mod rom_override;
+pub mod client_locks;
 mod nv_thermal;
 pub(crate) mod nvml;
 mod sampler;
@@ -61,6 +62,9 @@ struct ExportFile {
 
 /// Liczba slotów profili karty graficznej (przyciski 1-5).
 const SLOTS: usize = 5;
+
+/// Zapas sufitu zegara na czas zapisu krzywej (MHz, krok sterownika).
+const CEILING_MARGIN_MHZ: u32 = 15;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Profile {
@@ -136,6 +140,9 @@ pub struct GpuTab {
     rom_msg: Option<(bool, String)>,
     rom_confirm: bool,
     rom_read: Option<std::time::Instant>,
+    /// Blokady zegara i napięcia w sterowniku (wszystkie programy) i chwila odczytu.
+    locks: Option<Result<Option<client_locks::Locks>, String>>,
+    locks_read: Option<std::time::Instant>,
 }
 
 /// Okno pamięci większe niż 256 MB oznacza włączony Resizable BAR.
@@ -317,6 +324,8 @@ impl GpuTab {
             rom_msg: None,
             rom_confirm: false,
             rom_read: None,
+            locks: None,
+            locks_read: None,
         };
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
@@ -492,8 +501,32 @@ impl GpuTab {
     }
 
     /// Wysyła zmiany do karty. Zwraca false, jeśli karta odrzuciła zapis.
+    /// Sufit zegara na czas zapisu krzywej: najwyższy zegar nowej krzywej
+    /// (z nowym offsetem rdzenia) z zapasem, nie wyżej niż limit użytkownika.
+    fn transition_ceiling(&self) -> Option<u32> {
+        let current_core = self.offsets.core.map(|c| c.value_khz / 1000).unwrap_or(0);
+        let top = self.curve.target_max_mhz()? + (self.core_new_mhz - current_core) as f32;
+        if top <= 0.0 {
+            return None;
+        }
+        let ceiling = top.ceil() as u32 + CEILING_MARGIN_MHZ;
+        Some(self.clock_limit.map_or(ceiling, |l| l.min(ceiling)))
+    }
+
     fn apply(&mut self) -> bool {
         let mut errors = Vec::new();
+        // Zapis krzywej idzie punkt po punkcie, a sterownik wygładza ją po
+        // drodze: przez chwilę karta może mieć krzywą wyższą niż docelowa (pod
+        // obciążeniem kończy się to resetem sterownika). Na czas zapisu zegar
+        // ma sufit równy najwyższemu zegarowi nowej krzywej.
+        let guarded = !self.demo
+            && self.vendor() == Vendor::Nvidia
+            && (self.curve.dirty() || self.core_dirty())
+            && self.transition_ceiling().is_some_and(|c| self.backend.set_clock_limit(self.gpu, Some(c)).is_ok());
+        if guarded {
+            // Limit z karty i tak trzeba będzie na końcu ustawić od nowa.
+            self.clock_limit_applied = Some(0);
+        }
         if self.core_dirty() {
             if let Err(e) =
                 self.backend
@@ -515,7 +548,7 @@ impl GpuTab {
                 errors.push(e);
             }
         }
-        if self.clock_limit != self.clock_limit_applied {
+        if !guarded && self.clock_limit != self.clock_limit_applied {
             match self.backend.set_clock_limit(self.gpu, self.clock_limit) {
                 Ok(()) => self.clock_limit_applied = self.clock_limit,
                 Err(e) => errors.push(e),
@@ -546,6 +579,14 @@ impl GpuTab {
                     break;
                 }
                 self.reload();
+            }
+        }
+        // Krzywa sprawdzona odczytem: sufit na czas zapisu zastępuje limit
+        // wybrany przez użytkownika (albo brak limitu).
+        if guarded {
+            match self.backend.set_clock_limit(self.gpu, self.clock_limit) {
+                Ok(()) => self.clock_limit_applied = self.clock_limit,
+                Err(e) => errors.push(e),
             }
         }
 
@@ -1289,8 +1330,48 @@ impl GpuTab {
             crate::i18n::tr("Zakresy suwaków podaje sterownik. Ustawienia nie są zapisywane w karcie: znikają po restarcie systemu lub sterownika.", "Slider ranges come from the driver. Settings are not stored in the card: they are lost when the system or driver restarts.")
         });
         if !amd && !self.demo {
+            self.locks_section(ui);
             self.core_limit_section(ui);
         }
+    }
+
+    /// Blokady zegara i napięcia założone w sterowniku przez dowolny program
+    /// (Tune Center, plan Eco, Afterburner, nvidia-smi...). Odczyt co 3 s.
+    fn locks_section(&mut self, ui: &mut egui::Ui) {
+        if self.locks_read.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(3)) {
+            self.locks_read = Some(std::time::Instant::now());
+            self.locks = self.backend.client_locks(self.gpu);
+        }
+        let Some(locks) = &self.locks else { return };
+        ui.add_space(20.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let hover = crate::i18n::tr(
+            "Tabela blokad sterownika NVIDIA: sufit i podłoga zegara rdzenia oraz blokada napięcia punktu krzywej, założone przez dowolny program - Tune Center (limit zegara, plan Eco), MSI Afterburner, nvidia-smi i inne. Blokada, której nie zakładałeś, oznacza, że inny program steruje kartą i może zmieniać wyniki testów. Tylko odczyt.",
+            "The NVIDIA driver's lock table: the core clock ceiling and floor and a V/F point voltage lock, held by any program - Tune Center (clock limit, Eco plan), MSI Afterburner, nvidia-smi and others. A lock you did not set means another program controls the card and may change test results. Read only.",
+        );
+        let (text, color) = match locks {
+            Err(e) => (crate::trf!("nie udało się odczytać ({e})", "could not read ({e})"), theme::warn()),
+            Ok(None) => (crate::i18n::tr("tabela w nieznanym układzie (inny sterownik) - pominięto", "table in an unknown layout (different driver) - skipped").to_owned(), theme::muted()),
+            Ok(Some(l)) if !l.any() => (crate::i18n::tr("brak - zegar i napięcie są wolne", "none - clock and voltage are free").to_owned(), theme::ok()),
+            Ok(Some(l)) => {
+                let mut parts = Vec::new();
+                if let Some(m) = l.max_mhz {
+                    parts.push(crate::trf!("sufit zegara {m} MHz", "clock ceiling {m} MHz"));
+                }
+                if let Some(m) = l.min_mhz {
+                    parts.push(crate::trf!("podłoga zegara {m} MHz", "clock floor {m} MHz"));
+                }
+                if let Some(v) = l.voltage_mv {
+                    parts.push(crate::trf!("blokada napięcia {v} mV", "voltage lock {v} mV"));
+                }
+                (parts.join(", "), theme::warn())
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Blokady w sterowniku:", "Driver locks:")).strong()).on_hover_text(hover);
+            ui.label(egui::RichText::new(text).color(color)).on_hover_text(hover);
+        });
     }
 
     /// „Limit rdzenia”: maksymalny offset rdzenia zapisany w rejestrze

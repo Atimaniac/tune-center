@@ -429,7 +429,21 @@ pub struct Shared {
 /// Zapisuje krzywą (`None`: fabryczna) i sprawdza odczytem, że żaden punkt
 /// powyżej limitu nie ma wyższego zegara (sterownik zaokrągla zegary).
 fn apply_curve(b: &mut dyn Backend, gpu: usize, state: &State, limit: Option<(f32, u32)>) -> Result<(), String> {
-    let _ = b.set_clock_limit(gpu, None);
+    // Na czas zapisu sufit zegara równy celowi (z zapasem kroku sterownika):
+    // w trakcie zapisu punkt po punkcie krzywa nie może chwilowo sięgnąć
+    // wyżej niż testowany zegar. Zdejmowany po sprawdzeniu krzywej.
+    let guarded = limit.is_some_and(|(_, mhz)| b.set_clock_limit(gpu, Some(mhz + GRID_MHZ)).is_ok());
+    if !guarded {
+        let _ = b.set_clock_limit(gpu, None);
+    }
+    let result = write_curve(b, gpu, state, limit);
+    if guarded {
+        let _ = b.set_clock_limit(gpu, None);
+    }
+    result
+}
+
+fn write_curve(b: &mut dyn Backend, gpu: usize, state: &State, limit: Option<(f32, u32)>) -> Result<(), String> {
     let Some((mv, mhz)) = limit else {
         let stock: Vec<(usize, i32)> = state.points.iter().map(|p| (p.index, 0)).collect();
         return b.set_curve(gpu, &stock);

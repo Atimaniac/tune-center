@@ -227,6 +227,7 @@ pub struct NvApi {
     get_table: Option<FnStruct<ClockTable>>,
     set_table: Option<FnStruct<ClockTable>>,
     get_vfp: Option<FnStruct<VfpCurve>>,
+    get_locks: Option<FnStruct<super::client_locks::Raw>>,
     /// Adres PCI karty (szyna, urządzenie) - dla odczytu hotspotu i pamięci.
     pci: Vec<Option<(u32, u32)>>,
     /// Hotspot i pamięć przez PawnIO; `None` po nieudanym otwarciu (brak
@@ -383,6 +384,7 @@ impl NvApi {
                 get_table: q(query, ID_GET_CLOCK_BOOST_TABLE),
                 set_table: q(query, ID_SET_CLOCK_BOOST_TABLE),
                 get_vfp: q(query, ID_GET_VFP_CURVE),
+                get_locks: q(query, super::client_locks::ID_GET_CLIENT_LOCKS),
                 _lib: lib,
             })
         }
@@ -568,6 +570,16 @@ impl Backend for NvApi {
     fn fan_controllable(&mut self, gpu: usize) -> bool {
         let name = self.names.get(gpu).map(String::as_str).unwrap_or("");
         self.nvml.as_ref().is_some_and(|n| n.fan_controllable(gpu, name))
+    }
+
+    fn client_locks(&mut self, gpu: usize) -> Option<Result<Option<super::client_locks::Locks>>> {
+        self.get_locks?;
+        let h = match self.handle(gpu) {
+            Ok(h) => h,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut raw = super::client_locks::Raw::new();
+        Some(call("NvAPI_GPU_GetClientLockTable", self.get_locks, h, &mut raw).map(|()| super::client_locks::decode(&raw.bytes)))
     }
 
     fn set_clock_limit(&mut self, gpu: usize, max_mhz: Option<u32>) -> Result<()> {

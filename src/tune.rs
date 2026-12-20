@@ -3091,6 +3091,57 @@ enum Cmd {
     Refresh,
     Set(String, bool),
     RestoreAll,
+    RestorePoint,
+}
+
+/// Co „Przywróć ustawienia Windows” robi z pozycją z kopii.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restore {
+    /// W systemie nadal jest wartość ustawiona przez program - cofnąć.
+    Revert,
+    /// Wartość jest już inna niż ustawiona przez program: zmieniona od tamtej
+    /// pory poza programem albo już przywrócona. Nie nadpisujemy jej, a wpis
+    /// kopii przestaje być potrzebny.
+    Drop,
+    /// Pozycji nie da się teraz odczytać - zostaje na później.
+    Keep,
+}
+
+/// `state` - stan pozycji odczytany przed cofaniem; `None` - wpis kopii bez
+/// pozycji na liście (plany zasilania, ustawienia sterownika), cofany jak dotąd.
+fn restore_action(state: Option<&State>) -> Restore {
+    match state {
+        None | Some(State::Optimized(_)) => Restore::Revert,
+        Some(State::Default(_)) => Restore::Drop,
+        Some(State::Unsupported(_) | State::Unknown(_)) => Restore::Keep,
+    }
+}
+
+/// Punkt przywracania systemu. Windows pozwala na jeden na dobę, więc na czas
+/// tworzenia limit jest zdejmowany (`SystemRestorePointCreationFrequency` = 0)
+/// i potem przywracany. Ochrony systemu program nie włącza sam.
+#[cfg(windows)]
+fn create_restore_point() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const PATH: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore";
+    const NAME: &str = "SystemRestorePointCreationFrequency";
+    let before = reg::get_dword(reg::HKLM, PATH, NAME);
+    reg::set_dword(reg::HKLM, PATH, NAME, Some(0))?;
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Checkpoint-Computer -Description 'Tune Center' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"])
+        .creation_flags(0x0800_0000)
+        .output();
+    let _ = reg::set_dword(reg::HKLM, PATH, NAME, before);
+    let out = out.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Checkpoint-Computer").to_owned();
+    Err(crate::trf!(
+        "Nie udało się utworzyć punktu przywracania ({first}). Sprawdź, czy ochrona systemu jest włączona dla dysku C: (Właściwości systemu > Ochrona systemu).",
+        "Could not create a restore point ({first}). Check that system protection is on for drive C: (System Properties > System Protection)."
+    ))
 }
 
 /// Wątek zakładki: odczyt i zmiany (DISM i PowerShell trwają kilka sekund).
@@ -3145,6 +3196,10 @@ impl Tune {
         let _ = self.tx.send(Cmd::RestoreAll);
     }
 
+    pub fn restore_point(&self) {
+        let _ = self.tx.send(Cmd::RestorePoint);
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.shared.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -3193,15 +3248,33 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, cpu_x3d: bool, repain
                     .filter(|k| !internal(k))
                     .cloned()
                     .collect();
+                // Stan sprzed cofania: cofamy tylko to, co nadal ustawił program.
+                #[cfg(windows)]
+                let before = read_all(cpu_x3d);
+                #[cfg(not(windows))]
+                let before: Vec<Item> = Vec::new();
                 let mut errors = Vec::new();
+                let mut skipped = Vec::new();
                 for key in keys {
-                    update(&|s| s.busy = Some(key.clone()));
-                    #[cfg(windows)]
-                    if let Err(e) = set(&key, false) {
-                        errors.push(format!("{key}: {e}"));
+                    let item = before.iter().find(|i| i.key == key);
+                    match restore_action(item.map(|i| &i.state)) {
+                        Restore::Revert => {
+                            update(&|s| s.busy = Some(key.clone()));
+                            #[cfg(windows)]
+                            if let Err(e) = set(&key, false) {
+                                errors.push(format!("{key}: {e}"));
+                            }
+                        }
+                        Restore::Drop => {
+                            forget(&key);
+                            skipped.push(item.map_or(key.clone(), |i| i.name.clone()));
+                        }
+                        Restore::Keep => {}
                     }
                 }
-                let msg = if errors.is_empty() {
+                let msg = if !errors.is_empty() {
+                    (errors.join("; "), true)
+                } else if skipped.is_empty() {
                     (
                         text(
                             "Przywrócono ustawienia Windows sprzed zmian.",
@@ -3210,7 +3283,26 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, cpu_x3d: bool, repain
                         false,
                     )
                 } else {
-                    (errors.join("; "), true)
+                    (
+                        crate::trf!(
+                            "Przywrócono ustawienia Windows sprzed zmian. Pominięto (zmienione od tamtej pory poza programem albo już przywrócone): {}.",
+                            "Windows settings restored to their state before the changes. Skipped (changed outside the program since, or already restored): {}.",
+                            skipped.join(", ")
+                        ),
+                        false,
+                    )
+                };
+                update(&|s| s.message = Some(msg.clone()));
+            }
+            Cmd::RestorePoint => {
+                update(&|s| s.busy = Some("restore_point".into()));
+                #[cfg(windows)]
+                let result = create_restore_point();
+                #[cfg(not(windows))]
+                let result: Result<(), String> = Err("Windows".into());
+                let msg = match result {
+                    Ok(()) => (text("Utworzono punkt przywracania systemu „Tune Center”.", "System restore point “Tune Center” created."), false),
+                    Err(e) => (e, true),
                 };
                 update(&|s| s.message = Some(msg.clone()));
             }
@@ -3401,12 +3493,21 @@ impl Tune {
                 idle && snap.has_backup,
             )
             .on_hover_text(crate::i18n::tr(
-                "Cofa wszystkie zmiany zrobione w tej zakładce do wartości sprzed pierwszej zmiany.",
-                "Reverts all changes made in this tab to the values before the first change.",
+                "Cofa zmiany zrobione w tej zakładce do wartości sprzed pierwszej zmiany. Pozycje, które od tamtej pory zmieniłeś poza programem (albo zmieniła je aktualizacja), zostają bez zmian - program ich nie nadpisuje.",
+                "Reverts the changes made in this tab to the values before the first change. Items you changed outside the program since (or that an update changed) are left alone - the program does not overwrite them.",
             ))
             .clicked()
             {
                 self.restore_all();
+            }
+            if theme::primary_button(ui, Some(Icon::Check), crate::i18n::tr("Utwórz punkt przywracania", "Create a restore point"), idle)
+                .on_hover_text(crate::i18n::tr(
+                    "Punkt przywracania systemu Windows przed zmianami - pełne cofnięcie przez Ochronę systemu, gdyby coś poszło źle. Trwa do minuty. Wymaga włączonej ochrony systemu dla dysku C:.",
+                    "A Windows system restore point before making changes - a full rollback through System Protection if something goes wrong. Takes up to a minute. Needs system protection turned on for drive C:.",
+                ))
+                .clicked()
+            {
+                self.restore_point();
             }
             if snap.loading {
                 ui.spinner();
@@ -3782,5 +3883,20 @@ mod nic_power_tests {
         let off = nic_power().unwrap();
         println!("wyłączone: {:?}", off.pm);
         assert!(on.pm.iter().all(|p| p.allow == "Enabled") && off.pm.iter().all(|p| p.allow == "Disabled"));
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_reverts_only_what_the_program_set() {
+        assert_eq!(restore_action(Some(&State::Optimized("x".into()))), Restore::Revert);
+        assert_eq!(restore_action(Some(&State::Default("zmienione".into()))), Restore::Drop);
+        assert_eq!(restore_action(Some(&State::Unknown("?".into()))), Restore::Keep);
+        assert_eq!(restore_action(Some(&State::Unsupported("-".into()))), Restore::Keep);
+        // Wpisy kopii bez pozycji na liście - jak dotąd.
+        assert_eq!(restore_action(None), Restore::Revert);
     }
 }
