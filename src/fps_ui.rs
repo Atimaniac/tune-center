@@ -183,11 +183,13 @@ pub(crate) fn vrr_text(v: &crate::latency::Vrr) -> Option<(String, bool, &'stati
 }
 
 /// Generowanie klatek: gra liczy mniej klatek, niż trafia na ekran.
-pub(crate) fn generated_text(rendered: f32, shown: f32) -> Option<(String, &'static str)> {
+pub(crate) fn generated_text(rendered: f32, shown: f32, low1: Option<f32>) -> Option<(String, &'static str)> {
     let ratio = shown / rendered.max(1.0);
     (rendered > 0.0 && ratio >= 1.5).then(|| {
+        // 1% low z samych klatek gry: to ono mówi o płynności sterowania.
+        let low = low1.map(|l| crate::trf!(", 1% low gry {l:.0}", ", game 1% low {l:.0}", l = l)).unwrap_or_default();
         (
-            crate::trf!("Generowanie klatek: gra liczy {rendered:.0} FPS, na ekran trafia {shown:.0} (×{ratio:.1})", "Frame generation: the game computes {rendered:.0} FPS, {shown:.0} reach the screen (×{ratio:.1})", rendered = rendered, shown = shown, ratio = ratio),
+            crate::trf!("Generowanie klatek: gra liczy {rendered:.0} FPS{low}, na ekran trafia {shown:.0} (×{ratio:.1})", "Frame generation: the game computes {rendered:.0} FPS{low}, {shown:.0} reach the screen (×{ratio:.1})", rendered = rendered, shown = shown, ratio = ratio, low = low),
             tr(
                 "Z odstępów między znacznikami NVIDIA Reflex: tyle klatek liczy sama gra. Resztę dokłada DLSS Frame Generation albo sterownik (Smooth Motion). Opóźnienie i reakcja na mysz zależą od klatek gry, nie od tych na ekranie, więc średni FPS i 1% low wyglądają lepiej niż sterowanie. Przy zbyt niskim FPS gry (poniżej ok. 50-60) generowanie dokłada wyczuwalne opóźnienie.",
                 "From the intervals between NVIDIA Reflex markers: this is how many frames the game itself computes. The rest is added by DLSS Frame Generation or the driver (Smooth Motion). Latency and mouse response depend on the game's frames, not the ones on screen, so average FPS and 1% low look better than the controls feel. With too low a game frame rate (below about 50-60) generation adds noticeable latency.",
@@ -914,6 +916,25 @@ fn log_hint(log: &[LogNote]) -> String {
     text.join("\n\n")
 }
 
+/// Kompilacje shaderów w pomiarze; `before` - z poprzedniego pomiaru tej gry
+/// (po rozgrzaniu pamięci shaderów kompilacji powinno być mniej).
+pub(crate) fn compiles_text(c: &crate::fps::Compiles, before: Option<&crate::fps::Compiles>) -> String {
+    let mut t = crate::trf!(
+        "kompilacje shaderów: {} (łącznie {:.0} ms, najdłuższa {:.0} ms)",
+        "shader compiles: {} ({:.0} ms total, longest {:.0} ms)",
+        c.count,
+        c.total_ms,
+        c.longest_ms
+    );
+    if c.cache_misses > 0 {
+        t += &crate::trf!(", spoza pamięci podręcznej: {}", ", cache misses: {}", c.cache_misses);
+    }
+    if let Some(b) = before {
+        t += &crate::trf!(" - poprzednio {}", " - previously {}", b.count);
+    }
+    t
+}
+
 /// Pamięć w trakcie pomiaru: "wolny RAM min. 3,2 GB, pamięć wirtualna do 81 %".
 fn memory_text(m: &MemoryPeak) -> String {
     let gb = m.min_free_mb as f32 / 1024.0;
@@ -1202,6 +1223,7 @@ impl Meter {
                 facts.push(crate::trf!("silnik: {}", "engine: {}", live.engine));
             }
             facts.extend(live.memory.as_ref().map(memory_text));
+            facts.extend(live.compiles.as_ref().map(|c| compiles_text(c, None)));
             if !facts.is_empty() {
                 ui.label(RichText::new(facts.join("  ·  ")).size(12.0).color(theme::muted())).on_hover_text(tr(
                     "Silnik gry rozpoznany po plikach w jej folderze. Pamięć: najmniej wolnego RAM i największe zajęcie pamięci wirtualnej (RAM + plik stronicowania) od startu pomiaru.",
@@ -1269,7 +1291,7 @@ impl Meter {
             }
             if let Some(l) = live.latency.as_ref() {
                 let frame_ms = l.rendered_fps.filter(|r| *r > 0.0).map(|r| 1000.0 / r).unwrap_or(if s.avg > 0.0 { 1000.0 / s.avg } else { 0.0 });
-                if let Some((text, hint)) = l.rendered_fps.and_then(|r| generated_text(r, s.avg)) {
+                if let Some((text, hint)) = l.rendered_fps.and_then(|r| generated_text(r, s.avg, l.rendered_low1)) {
                     ui.label(RichText::new(text).size(12.5).color(theme::muted())).on_hover_text(hint);
                 }
                 if let Some((text, hint)) = queue_advice(l, frame_ms, live.limits.as_ref().map(|x| x.gpu)) {
@@ -1401,6 +1423,7 @@ impl Meter {
                         about.push(crate::trf!("silnik: {}", "engine: {}", r.engine));
                     }
                     about.extend(r.memory.as_ref().map(memory_text));
+                    about.extend(r.compiles.as_ref().map(|c| compiles_text(c, previous(runs, i).and_then(|p| p.compiles.as_ref()))));
                     ui.label(RichText::new(&r.game).strong()).on_hover_text(about.join("\n"));
                     ui.label(duration(r.secs));
                     ui.label(fps(r.stats.avg));
@@ -1568,8 +1591,8 @@ mod advice_tests {
 
     #[test]
     fn generation_and_vrr_lines() {
-        assert!(generated_text(60.0, 180.0).is_some());
-        assert!(generated_text(100.0, 110.0).is_none());
+        assert!(generated_text(60.0, 180.0, Some(41.0)).is_some_and(|t| t.0.contains("41")));
+        assert!(generated_text(100.0, 110.0, None).is_none());
         assert!(vrr_text(&Vrr { active: Some(0.9), above: 0.0, frames: 500 }).is_some_and(|v| !v.1));
         assert!(vrr_text(&Vrr { active: Some(0.1), above: 0.0, frames: 500 }).is_some_and(|v| v.1));
         assert!(vrr_text(&Vrr { active: None, above: 0.95, frames: 500 }).is_some());

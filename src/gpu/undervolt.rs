@@ -29,7 +29,8 @@
 //! 3. Faza „zegar”: przy najniższym stabilnym napięciu zegar w górę co
 //!    30 MHz do pierwszego niestabilnego kroku albo granicy sterownika.
 //! 4. Faza „potwierdzenie”: najwyższy stabilny zegar minus 30 MHz zapasu,
-//!    dwa przebiegi, po każdym 15 s skoków obciążenia (`pulse`); niestabilny
+//!    dwa przebiegi, po każdym 15 s skoków obciążenia (`pulse`) i 30 s
+//!    obciążenia zmiennego (`pulse::ramp`); niestabilny
 //!    przebieg obniża zegar o 15 MHz.
 //!
 //! Krok jest niestabilny, gdy test się wysypał, zawiesił, sterownik zgłosił
@@ -402,6 +403,8 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 const RECOVERY: Duration = Duration::from_secs(10);
 /// Skoki obciążenia po każdym przebiegu potwierdzenia.
 const PULSES: Duration = Duration::from_secs(15);
+/// Obciążenie zmienne po skokach obciążenia w fazie potwierdzenia.
+const RAMP: Duration = Duration::from_secs(30);
 /// Ciągła kontrola obliczeń co do bitu po każdym przebiegu testu.
 const COMPUTE_CHECK: Duration = Duration::from_secs(15);
 /// Napięcie pod obciążeniem wyższe od testowanego punktu o więcej niż tyle
@@ -588,10 +591,39 @@ fn jumps(stop: &AtomicBool) -> Option<String> {
         Ok(o) if o.wrong > 0 => Some(crate::trf!("karta źle policzyła {} z {} skoków obciążenia", "the card miscalculated {} of {} load jumps", o.wrong, o.pulses)),
         Ok(_) => {
             let whea = crate::whea::since(since_unix);
-            (!whea.is_empty()).then(|| {
-                crate::trf!(
+            if !whea.is_empty() {
+                return Some(crate::trf!(
                     "Windows zapisał błąd sprzętowy przy skokach obciążenia: {}",
                     "Windows logged a hardware error during load jumps: {}",
+                    crate::whea::describe(&whea)
+                ));
+            }
+            varying_load(stop)
+        }
+        Err(e) => Some(e),
+    }
+}
+
+/// Obciążenie zmienne (20-100 % i z powrotem) po skokach obciążenia: przy
+/// częściowym obciążeniu karta sięga po najwyższe zegary. `Some` - ustawienie odpada.
+fn varying_load(stop: &AtomicBool) -> Option<String> {
+    if stop.load(Relaxed) {
+        return None;
+    }
+    let since_unix = crate::whea::now();
+    let started = Instant::now();
+    let result = super::pulse::ramp(RAMP, stop);
+    if driver_error(started.elapsed() + Duration::from_secs(2)) {
+        return Some(tr("sterownik karty zgłosił błąd przy zmiennym obciążeniu", "the graphics driver reported an error during varying load").to_owned());
+    }
+    match result {
+        Ok(o) if o.wrong > 0 => Some(crate::trf!("karta źle policzyła {} z {} porcji przy zmiennym obciążeniu", "the card miscalculated {} of {} batches during varying load", o.wrong, o.pulses)),
+        Ok(_) => {
+            let whea = crate::whea::since(since_unix);
+            (!whea.is_empty()).then(|| {
+                crate::trf!(
+                    "Windows zapisał błąd sprzętowy przy zmiennym obciążeniu: {}",
+                    "Windows logged a hardware error during varying load: {}",
                     crate::whea::describe(&whea)
                 )
             })
@@ -852,8 +884,8 @@ pub fn ui(search: &Search, ui: &mut egui::Ui, gpu: usize, gpu_name: &str, step_c
         .show(ui, |ui| {
             ui.label(
                 RichText::new(tr(
-                    "Najpierw test Tune Mark na ustawieniach fabrycznych: zegar, który karta trzyma pod obciążeniem, staje się celem (w krokach po 15 MHz, jak w sterowniku). Faza „napięcie”: krzywa płaska od coraz niższego napięcia (co 25 mV) na tym samym zegarze, aż do pierwszej niestabilności, granicy sterownika albo gdy napięcie pracy przestaje spadać. Faza „zegar”: przy najniższym stabilnym napięciu zegar w górę co 30 MHz do pierwszej niestabilności. Wynik to najwyższy stabilny zegar minus 30 MHz zapasu, potwierdzony dwoma przebiegami; po każdym z nich 15 s skoków obciążenia (praca włączana i wyłączana do kilkuset razy na sekundę), bo część niestabilnych ustawień zawiesza się dopiero wtedy. Po każdym przebiegu 15 s kontroli obliczeń na tej samej krzywej: karta bez przerwy liczy zadanie ze znanym wynikiem, a jeden zły bit oznacza niestabilność (osobno, więc nie zaniża wyniku testu). Jeśli karta pracowała na napięciu wyższym o ponad 25 mV od testowanego, przebieg jest powtarzany po ochłodzeniu, a za drugim razem krok odpada. Karta zbija zegar o kilka kroków, gdy się grzeje - to normalne i nie zmienia celu. Pamięci karty program nie dotyka. Każdy krok to około półtorej minuty testu na pełnym ekranie, razem zwykle 10-15 kroków. Po szukaniu karta wraca do ustawień sprzed niego, a wynik albo dowolny wiersz stosujesz przyciskiem i zapisujesz w profilu 1-5.",
-                    "First a Tune Mark run on stock settings: the clock the card holds under load becomes the target (in 15 MHz steps, like the driver). Voltage phase: the curve is flat from a lower and lower voltage (25 mV steps) at the same clock, until the first instability, the driver limit or until the working voltage stops dropping. Clock phase: at the lowest stable voltage the clock goes up in 30 MHz steps until the first instability. The result is the highest stable clock minus a 30 MHz margin, confirmed by two runs, each followed by 15 s of load jumps (work switched on and off up to a few hundred times a second), because some unstable settings only fail then. After every run, 15 s of compute check on the same curve: the card keeps solving a task with a known result, and a single wrong bit means instability (run separately, so it does not lower the benchmark score). If the card ran more than 25 mV above the tested voltage, the run is repeated after a cool-down, and a second time the step fails. The card lowers its clock by a few steps as it warms up - that is normal and does not change the target. The card's memory is not touched. Each step is about a minute and a half of full-screen benchmark, usually 10-15 steps in total. Afterwards the card returns to its settings from before; apply the result or any row with its button and save it to profiles 1-5.",
+                    "Najpierw test Tune Mark na ustawieniach fabrycznych: zegar, który karta trzyma pod obciążeniem, staje się celem (w krokach po 15 MHz, jak w sterowniku). Faza „napięcie”: krzywa płaska od coraz niższego napięcia (co 25 mV) na tym samym zegarze, aż do pierwszej niestabilności, granicy sterownika albo gdy napięcie pracy przestaje spadać. Faza „zegar”: przy najniższym stabilnym napięciu zegar w górę co 30 MHz do pierwszej niestabilności. Wynik to najwyższy stabilny zegar minus 30 MHz zapasu, potwierdzony dwoma przebiegami; po każdym z nich 15 s skoków obciążenia (praca włączana i wyłączana do kilkuset razy na sekundę), bo część niestabilnych ustawień zawiesza się dopiero wtedy, a potem 30 s zmiennego obciążenia (od 20 do 100 % i z powrotem - przy częściowym obciążeniu karta sięga po najwyższe zegary). Po każdym przebiegu 15 s kontroli obliczeń na tej samej krzywej: karta bez przerwy liczy zadanie ze znanym wynikiem, a jeden zły bit oznacza niestabilność (osobno, więc nie zaniża wyniku testu). Jeśli karta pracowała na napięciu wyższym o ponad 25 mV od testowanego, przebieg jest powtarzany po ochłodzeniu, a za drugim razem krok odpada. Karta zbija zegar o kilka kroków, gdy się grzeje - to normalne i nie zmienia celu. Pamięci karty program nie dotyka. Każdy krok to około półtorej minuty testu na pełnym ekranie, razem zwykle 10-15 kroków. Po szukaniu karta wraca do ustawień sprzed niego, a wynik albo dowolny wiersz stosujesz przyciskiem i zapisujesz w profilu 1-5.",
+                    "First a Tune Mark run on stock settings: the clock the card holds under load becomes the target (in 15 MHz steps, like the driver). Voltage phase: the curve is flat from a lower and lower voltage (25 mV steps) at the same clock, until the first instability, the driver limit or until the working voltage stops dropping. Clock phase: at the lowest stable voltage the clock goes up in 30 MHz steps until the first instability. The result is the highest stable clock minus a 30 MHz margin, confirmed by two runs, each followed by 15 s of load jumps (work switched on and off up to a few hundred times a second), because some unstable settings only fail then, followed by 30 s of varying load (20 to 100 % and back - at partial load the card reaches its highest clocks). After every run, 15 s of compute check on the same curve: the card keeps solving a task with a known result, and a single wrong bit means instability (run separately, so it does not lower the benchmark score). If the card ran more than 25 mV above the tested voltage, the run is repeated after a cool-down, and a second time the step fails. The card lowers its clock by a few steps as it warms up - that is normal and does not change the target. The card's memory is not touched. Each step is about a minute and a half of full-screen benchmark, usually 10-15 steps in total. Afterwards the card returns to its settings from before; apply the result or any row with its button and save it to profiles 1-5.",
                 ))
                 .small()
                 .color(muted()),

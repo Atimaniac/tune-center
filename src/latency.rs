@@ -112,6 +112,8 @@ struct Proc {
     last_start: Option<i64>,
     interval_sum: i64,
     interval_count: u32,
+    /// Czasy klatek liczonych przez grę (odstępy między początkami symulacji, ms).
+    game_frames_ms: Vec<f32>,
     /// Proces wysłał choć jeden znacznik PCL.
     reflex: bool,
     /// Liczba wszystkich znaczników i znaczników Frame Warp (dla OSD).
@@ -166,10 +168,15 @@ impl Tracker {
         match kind {
             SIMULATION_START => {
                 if let Some(prev) = p.last_start.filter(|prev| at > *prev) {
+                    let ms = ((at - prev) as f64 * ms_per_tick) as f32;
                     // Przerwy (wczytywanie, menu) nie są odstępem między klatkami.
-                    if ((at - prev) as f64) < 100.0 / ms_per_tick.max(1e-9) {
+                    if ms < 100.0 {
                         p.interval_sum += at - prev;
                         p.interval_count += 1;
+                    }
+                    // Do 1% low gry liczą się też zacięcia (do sekundy).
+                    if ms < 1000.0 {
+                        crate::stutter::push_recent(&mut p.game_frames_ms, ms, SAMPLES_MAX * 50);
                     }
                 }
                 p.last_start = Some(at);
@@ -356,6 +363,10 @@ impl Tracker {
         if p.interval_count >= 100 && p.interval_sum > 0 {
             s.rendered_fps = Some((1000.0 / (p.interval_sum as f64 / p.interval_count as f64 * self.ms_per_tick)) as f32);
         }
+        // 1% low z samych klatek gry (bez generowanych) - wraz z zacięciami.
+        if p.game_frames_ms.len() >= 100 {
+            s.rendered_low1 = Some(crate::fps::stats(&p.game_frames_ms).low1).filter(|v| *v > 0.0);
+        }
         let intervals: Vec<f32> = p.shown.windows(2).map(|w| ((w[1] - w[0]) as f64 * self.ms_per_tick) as f32).collect();
         s.vrr = vrr(&intervals, self.period_ms);
         Some(s)
@@ -418,6 +429,9 @@ pub struct Summary {
     /// generowanych przez DLSS Frame Generation albo sterownik).
     #[serde(default)]
     pub rendered_fps: Option<f32>,
+    /// 1% low z samych klatek gry (bez generowanych).
+    #[serde(default)]
+    pub rendered_low1: Option<f32>,
 }
 
 /// Odstępy między pokazaniami klatek wobec okresu odświeżania ekranu.

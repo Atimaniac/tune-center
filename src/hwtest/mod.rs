@@ -1,10 +1,12 @@
 //! Strona TUNE > Testy sprzętu: mysz, internet pod obciążeniem, pamięć karty
-//! i procesor rdzeń po rdzeniu. Same pomiary - niczego nie ustawiają.
+//! i procesor rdzeń po rdzeniu. Same pomiary - niczego na stałe nie ustawiają
+//! (szukanie offsetu pamięci zmienia go na czas testu i potem przywraca).
 
 pub mod cores;
 pub mod mouse;
 pub mod net;
 pub mod vram;
+pub mod mem_scan;
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -77,6 +79,7 @@ pub struct HwTest {
     mouse: Job<(f32, usize), Option<mouse::Outcome>>,
     net: Job<u8, net::Outcome>,
     vram: Job<vram::Progress, vram::Progress>,
+    mem_scan: Job<mem_scan::Progress, mem_scan::Progress>,
     cores: Job<Vec<cores::Core>, Vec<cores::Core>>,
     /// Droga myszy przez USB i karta sieciowa - odczyt raz, przy otwarciu strony.
     usb: Job<(), Vec<mouse::UsbPath>>,
@@ -94,6 +97,7 @@ impl Default for HwTest {
             mouse: Job::new(),
             net: Job::new(),
             vram: Job::new(),
+            mem_scan: Job::new(),
             cores: Job::new(),
             usb: Job::new(),
             link: Job::new(),
@@ -131,7 +135,7 @@ impl HwTest {
             self.link.start(ui.ctx(), |_, _| net::link());
         }
         egui::ScrollArea::vertical().id_salt("hwtest").auto_shrink([false, false]).show(ui, |ui| {
-            for part in [Self::mouse_ui, Self::link_ui, Self::net_ui, Self::vram_ui, Self::cores_ui] {
+            for part in [Self::mouse_ui, Self::link_ui, Self::net_ui, Self::vram_ui, Self::mem_scan_ui, Self::cores_ui] {
                 theme::card(8, 14).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     part(self, ui);
@@ -393,6 +397,79 @@ impl HwTest {
                 "GDDR6X and GDDR7 memory repeats failed reads by itself, so no errors is not enough: compare the average read speed before and after the overclock. If it does not rise, or falls, at a higher clock, the clock is too high.",
             ),
         );
+    }
+
+    /// Szukanie offsetu pamięci karty NVIDIA po przepustowości.
+    fn mem_scan_ui(&mut self, ui: &mut egui::Ui) {
+        if crate::shaders::vendor() != Some(crate::shaders::Vendor::Nvidia) {
+            return;
+        }
+        theme::subheading(ui, Icon::Gpu, tr("Pamięć karty graficznej: najlepszy offset", "Graphics card memory: best offset"));
+        note(
+            ui,
+            tr(
+                "Sprawdza kolejne offsety pamięci (0, +500 ... +2000, dalej co 250 MHz do granicy sterownika). Przy każdym mierzy przepustowość kopiowania na karcie i przez 20 s szuka błędów. Pamięć GDDR7 przy zbyt wysokim zegarze nie psuje danych, tylko powtarza transfery i zwalnia - dlatego zaleca najniższy offset, przy którym przepustowość przestaje rosnąć, a nie najwyższy bez błędów. Trwa kilka minut; na końcu karta wraca do offsetu sprzed testu, a wynik ustawiasz w Overclock > Zegary i zapisujesz w profilu.",
+                "Tries memory offsets one by one (0, +500 ... +2000, then every 250 MHz up to the driver limit). At each it measures the copy bandwidth on the card and searches for errors for 20 s. GDDR7 memory clocked too high does not corrupt data, it repeats transfers and slows down - so it recommends the lowest offset where the bandwidth stops rising, not the highest one without errors. Takes a few minutes; at the end the card returns to the offset from before the test, and you set the result in Overclock > Clocks and save it to a profile.",
+            ),
+        );
+        let (progress, result) = self.mem_scan.read();
+        ui.horizontal(|ui| {
+            if self.mem_scan.buttons(ui, tr("Szukaj offsetu", "Find the offset"), !self.vram.running) {
+                self.mem_scan.start(ui.ctx(), |stop, progress| mem_scan::run(Duration::from_secs(20), stop, |p| progress(p.clone())));
+            }
+        });
+        let p = match result {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => return error(ui, &e),
+            None => progress,
+        };
+        if p.steps.is_empty() && p.testing.is_none() {
+            return;
+        }
+        let best = p.steps.iter().map(|s| s.bandwidth).fold(0.0f32, f32::max);
+        egui::Grid::new("mem_scan_steps").striped(true).num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
+            for h in [tr("Offset", "Offset"), tr("Przepustowość", "Bandwidth"), tr("Błędy", "Errors")] {
+                ui.label(RichText::new(h).color(theme::muted()));
+            }
+            ui.end_row();
+            for s in &p.steps {
+                let mark = if p.recommended == Some(s.offset_mhz) { " ✓" } else { "" };
+                ui.label(RichText::new(format!("{:+} MHz{mark}", s.offset_mhz)).strong());
+                match &s.failed {
+                    Some(e) => {
+                        ui.label(RichText::new(tr("awaria", "failed")).color(theme::hot())).on_hover_text(e);
+                        ui.label("-");
+                    }
+                    None => {
+                        let color = if s.bandwidth >= best * 0.995 { theme::ok() } else { theme::text() };
+                        ui.label(RichText::new(format!("{:.0} GB/s", s.bandwidth)).color(color));
+                        let errors = if s.errors == 0 { RichText::new("0").color(theme::ok()) } else { RichText::new(s.errors.to_string()).color(theme::hot()) };
+                        ui.label(errors);
+                    }
+                }
+                ui.end_row();
+            }
+            if let Some(o) = p.testing {
+                ui.label(format!("{o:+} MHz"));
+                ui.label(RichText::new(tr("sprawdzanie...", "testing...")).color(theme::muted()));
+                ui.label("");
+                ui.end_row();
+            }
+        });
+        if !self.mem_scan.running {
+            match p.recommended {
+                Some(r) => ui.label(
+                    RichText::new(crate::trf!(
+                        "Zalecany offset pamięci: {r:+} MHz (najniższy z przepustowością w granicach 0,5 % najlepszej, bez błędów). Przywrócono offset sprzed testu: {:+} MHz.",
+                        "Recommended memory offset: {r:+} MHz (the lowest with bandwidth within 0.5 % of the best, no errors). The offset from before the test was restored: {:+} MHz.",
+                        p.original
+                    ))
+                    .strong()
+                    .color(theme::ok()),
+                ),
+                None => ui.label(RichText::new(tr("Brak zalecenia - żaden krok nie przeszedł bez błędów.", "No recommendation - no step passed without errors.")).color(theme::warn())),
+            };
+        }
     }
 
     fn cores_ui(&mut self, ui: &mut egui::Ui) {

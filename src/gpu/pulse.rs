@@ -233,6 +233,52 @@ pub fn sustained(_: Duration, _: &AtomicBool) -> Result<Outcome, String> {
     Err("Windows".into())
 }
 
+/// Poziomy obciążenia zmiennego (część czasu karty): w górę i z powrotem.
+/// Przy częściowym obciążeniu karta sięga po najwyższe zegary, więc
+/// ustawienie stabilne przy pełnym obciążeniu potrafi zawieść właśnie tu.
+const RAMP: [f64; 15] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2];
+/// Długość porcji pracy przy obciążeniu zmiennym (ms).
+const RAMP_MS: f64 = 5.0;
+
+/// Przerwa po porcji pracy trwającej `took`, tak by karta liczyła przez
+/// `level` czasu.
+fn ramp_gap(took: Duration, level: f64) -> Duration {
+    if level >= 1.0 {
+        return Duration::ZERO;
+    }
+    took.mul_f64((1.0 - level) / level.max(0.05))
+}
+
+/// Obciążenie zmienne przez `time`: kolejne poziomy z `RAMP`, każdy wynik
+/// porównany z wzorcem co do bitu. Błąd: karta przestała odpowiadać.
+#[cfg(windows)]
+pub fn ramp(time: Duration, stop: &AtomicBool) -> Result<Outcome, String> {
+    let k = kernel::Kernel::new()?;
+    k.calibrate(RAMP_MS)?;
+    let Some(wanted) = majority(&[k.pulse()?, k.pulse()?, k.pulse()?]) else {
+        return Ok(Outcome { pulses: 3, wrong: 3 });
+    };
+    let mut o = Outcome::default();
+    let each = time.div_f64(RAMP.len() as f64);
+    for level in RAMP {
+        let t = Instant::now();
+        while t.elapsed() < each && !stop.load(Relaxed) {
+            let started = Instant::now();
+            o.pulses += 1;
+            if k.pulse()? != wanted {
+                o.wrong += 1;
+            }
+            gap(ramp_gap(started.elapsed(), level).as_secs_f64() * 1000.0);
+        }
+    }
+    Ok(o)
+}
+
+#[cfg(not(windows))]
+pub fn ramp(_: Duration, _: &AtomicBool) -> Result<Outcome, String> {
+    Err("Windows".into())
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -243,6 +289,17 @@ mod unit_tests {
         assert_eq!(majority(&[a.clone(), b.clone(), a.clone()]), Some(a.clone()));
         assert_eq!(majority(&[b.clone(), a.clone(), a.clone()]), Some(a.clone()));
         assert_eq!(majority(&[a.clone(), b.clone(), vec![9]]), None);
+    }
+
+    #[test]
+    fn ramp_keeps_the_load_level() {
+        let ms = Duration::from_millis(5);
+        assert_eq!(ramp_gap(ms, 1.0), Duration::ZERO);
+        assert_eq!(ramp_gap(ms, 0.5), ms);
+        assert_eq!(ramp_gap(ms, 0.2), Duration::from_millis(20));
+        // Poziomy rosną do pełnego obciążenia i wracają.
+        assert_eq!(RAMP.iter().cloned().fold(0.0, f64::max), 1.0);
+        assert_eq!(RAMP.first(), RAMP.last());
     }
 }
 
@@ -268,6 +325,17 @@ mod tests {
     fn compute_check_live() {
         let t = Instant::now();
         let o = sustained(Duration::from_secs(15), &AtomicBool::new(false)).unwrap();
+        println!("{o:?} w {:.1} s", t.elapsed().as_secs_f32());
+        assert!(o.pulses > 500 && o.wrong == 0);
+    }
+
+    /// Obciążenie zmienne przez 15 s przy obecnych ustawieniach:
+    /// `cargo test ramp_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn ramp_live() {
+        let t = Instant::now();
+        let o = ramp(Duration::from_secs(15), &AtomicBool::new(false)).unwrap();
         println!("{o:?} w {:.1} s", t.elapsed().as_secs_f32());
         assert!(o.pulses > 500 && o.wrong == 0);
     }

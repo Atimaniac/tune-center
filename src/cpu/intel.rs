@@ -92,6 +92,29 @@ pub struct Voltage {
     pub override_mode: bool,
 }
 
+/// Ochrona przed obniżaniem napięcia (Intel Undervolt Protection). Rejestr
+/// stanu (IA32_OVERCLOCKING_STATUS, MSR 0x195) nie jest dostępny przez
+/// sterownik PawnIO, więc stan wynika z zachowania procesora.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uvp {
+    /// Ujemny offset jest aktywny - ochrona wyłączona.
+    Off,
+    /// Procesor odrzucił ujemny offset, choć skrzynka OC działa.
+    On,
+    /// Brak ujemnego offsetu i brak próby jego zapisu.
+    Unknown,
+}
+
+pub fn uvp_state(voltages: &[Result<Voltage, String>], negative_rejected: bool) -> Uvp {
+    if voltages.iter().any(|v| v.as_ref().is_ok_and(|v| v.offset_mv < 0)) {
+        Uvp::Off
+    } else if negative_rejected && voltages.iter().any(|v| v.is_ok()) {
+        Uvp::On
+    } else {
+        Uvp::Unknown
+    }
+}
+
 /// Wszystko, co zakładka "Procesor" pokazuje. Każda część może się nie udać
 /// osobno (np. BIOS blokuje skrzynkę OC, ale limity mocy są dostępne).
 #[derive(Clone, Debug)]
@@ -431,6 +454,18 @@ pub fn set_iccmax(msr: &mut impl Msr, amps: f32) -> Result<f32, String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn undervolt_protection_from_behaviour() {
+        let v = |mv| Ok(Voltage { offset_mv: mv, max_ratio: 0, override_mode: false });
+        let locked: Result<Voltage, String> = Err("zablokowane".into());
+        assert_eq!(uvp_state(&[v(-230), v(0)], false), Uvp::Off);
+        assert_eq!(uvp_state(&[v(-230)], true), Uvp::Off);
+        assert_eq!(uvp_state(&[v(0), v(0)], true), Uvp::On);
+        assert_eq!(uvp_state(&[v(0)], false), Uvp::Unknown);
+        // Skrzynka OC zablokowana w całości to inna sytuacja (blokada strojenia).
+        assert_eq!(uvp_state(&[locked], true), Uvp::Unknown);
+    }
 
     /// Symulowany procesor: zwykłe rejestry plus skrzynka OC.
     struct Fake {

@@ -577,6 +577,24 @@ impl Context {
         crate::stutter::push_recent(&mut self.moves, at, 1_000_000);
     }
 
+    /// Kompilacje shaderów (tworzenie potoków Direct3D 12) procesu w całym
+    /// pomiarze; `None`, gdy żadnej nie było i gra nie szukała shaderów w
+    /// pamięci podręcznej (np. inne API niż Direct3D 12).
+    pub fn compiles(&self, pid: u32) -> Option<Compiles> {
+        let mut c = Compiles::default();
+        for p in self.psos.iter().filter(|p| p.2 == pid) {
+            c.count += 1;
+            c.total_ms += p.1;
+            c.longest_ms = c.longest_ms.max(p.1);
+        }
+        let mut looked = false;
+        for l in self.lookups.iter().filter(|l| l.1 == pid) {
+            looked = true;
+            c.cache_misses += l.3;
+        }
+        (c.count > 0 || looked).then_some(c)
+    }
+
     /// Wynik szukania shaderów potoku w pamięci podręcznej.
     pub fn looked_up(&mut self, at: i64, pid: u32, wanted: u32, missed: u32) {
         if wanted > 0 {
@@ -1813,6 +1831,9 @@ pub struct Run {
     /// Czekanie gry na procesor, pominięte odświeżenia ekranu, DPC/ISR przed zacięciami.
     #[serde(default)]
     pub diag: Option<crate::stutter::Report>,
+    /// Kompilacje shaderów gry w trakcie pomiaru (Direct3D 12).
+    #[serde(default)]
+    pub compiles: Option<Compiles>,
 }
 
 /// Historia pomiarów (najnowsze na początku).
@@ -3555,6 +3576,8 @@ pub struct Live {
     pub display: Option<crate::present_mode::Modes>,
     /// Opóźnienie: PC Latency (gry z NVIDIA Reflex) i Present → ekran.
     pub latency: Option<crate::latency::Summary>,
+    /// Kompilacje shaderów gry od startu pomiaru (Direct3D 12).
+    pub compiles: Option<Compiles>,
     /// Co ograniczało grę: karta, procesor albo limit FPS.
     pub limits: Option<crate::frame_flow::Limits>,
     /// Część czasu głównego wątku gry na rdzeniach dla gry (P albo blok L3).
@@ -3595,6 +3618,19 @@ pub fn brief_of(c: &Collector, pids: &[u32]) -> Option<Brief> {
 /// Znaczniki NVIDIA Reflex procesów `pids` od startu pomiaru: (wszystkie, Frame Warp).
 pub fn reflex_of(c: &Collector, pids: &[u32]) -> (u64, u64) {
     pids.iter().map(|pid| c.context.latency.marker_counts(*pid)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// Kompilacje shaderów gry w pomiarze (Direct3D 12): przed i po rozgrzaniu
+/// pamięci shaderów widać, czy rozgrzanie zadziałało.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Compiles {
+    /// Utworzone potoki graficzne (kompilacje) i ich łączny oraz najdłuższy czas (ms).
+    pub count: u32,
+    pub total_ms: f32,
+    pub longest_ms: f32,
+    /// Shadery nieznalezione w pamięci podręcznej sterownika.
+    #[serde(default)]
+    pub cache_misses: u32,
 }
 
 /// Odczyt dla OSD.
@@ -3860,6 +3896,7 @@ impl Meter {
             live.on_cores = live.pid.and_then(|pid| c.context.sched.on_cores(pid, crate::irq::game_cpus()?, 1.0 / c.ms_per_tick));
             live.limits = live.pid.and_then(|pid| c.limits(pid));
             live.latency = live.pid.and_then(|pid| c.context.latency.summary(pid));
+            live.compiles = live.pid.and_then(|pid| c.context.compiles(pid));
             live.hybrid = live.pid.and_then(|pid| c.context.more.hybrid_of(pid));
             live.bypass = c.context.more.bypass_for(crate::hitch_more::file_name(&live.exe).as_str());
             {
@@ -4023,6 +4060,7 @@ impl Meter {
             gpu_load: (self.gpu_load.1 >= 5).then(|| (self.gpu_load.0 / self.gpu_load.1 as f64) as f32),
             background: live.background,
             diag: live.diag,
+            compiles: live.compiles,
         };
         self.history.push(run.clone());
         self.disks = None;
@@ -5426,5 +5464,30 @@ mod flow_live {
             println!("   rdzenie gry: {:?}", crate::irq::game_cpus().and_then(|cpus| c.context.sched.on_cores(pid, cpus, 1.0 / c.ms_per_tick)));
             println!("   {:?}", c.context.latency.summary(pid));
         }
+    }
+}
+
+#[cfg(test)]
+mod compiles_tests {
+    use super::*;
+
+    #[test]
+    fn shader_compiles_per_game() {
+        let mut c = Context::default();
+        assert_eq!(c.compiles(7), None);
+        c.pso(1000, 7, 1, true, 1.0);
+        c.pso(1030, 7, 1, false, 1.0);
+        c.pso(2000, 7, 2, true, 1.0);
+        c.pso(2010, 7, 2, false, 1.0);
+        c.pso(3000, 9, 1, true, 1.0);
+        c.pso(3050, 9, 1, false, 1.0);
+        c.looked_up(4000, 7, 10, 3);
+        let got = c.compiles(7).unwrap();
+        assert_eq!((got.count, got.cache_misses), (2, 3));
+        assert!((got.total_ms - 40.0).abs() < 0.01 && (got.longest_ms - 30.0).abs() < 0.01);
+        // Sama pamięć podręczna bez kompilacji też jest wynikiem (0 kompilacji).
+        let mut d = Context::default();
+        d.looked_up(10, 5, 4, 0);
+        assert_eq!(d.compiles(5).map(|x| x.count), Some(0));
     }
 }

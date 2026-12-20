@@ -89,6 +89,8 @@ pub struct IntelTab {
     pl4_w: f64,
     /// Offsety w mV, w kolejności `state.voltages`.
     offsets_mv: Vec<i32>,
+    /// Procesor odrzucił zapis ujemnego offsetu (Undervolt Protection).
+    negative_rejected: bool,
     iccmax_a: f32,
     /// Mnożniki turbo w edycji (rdzenie P i E, 8 grup).
     p_ratios: [u8; 8],
@@ -149,6 +151,7 @@ impl IntelTab {
             tau_s: 0.0,
             pl4_w: 0.0,
             offsets_mv: Vec::new(),
+            negative_rejected: false,
             iccmax_a: 0.0,
             p_ratios: [0; 8],
             e_ratios: [0; 8],
@@ -283,6 +286,9 @@ impl IntelTab {
             match intel::set_voltage_offset(driver, *domain, *new) {
                 Ok(mv) => done.push(format!("{} {mv} mV", domain.label_for(self.info.hybrid))),
                 Err(e) => {
+                    if *new < 0 {
+                        self.negative_rejected = true;
+                    }
                     // Po pierwszym błędzie nie próbujemy kolejnych domen.
                     error = Some(e);
                     break;
@@ -571,6 +577,32 @@ impl IntelTab {
                     }
                 });
 
+                ui.add_space(4.0);
+                let voltages: Vec<_> = state.voltages.iter().map(|(_, v)| v.clone()).collect();
+                let (text, color) = match intel::uvp_state(&voltages, self.negative_rejected) {
+                    intel::Uvp::Off => (
+                        crate::i18n::tr("Undervolt Protection: wyłączona - ujemny offset jest aktywny.", "Undervolt Protection: off - a negative offset is active."),
+                        theme::ok(),
+                    ),
+                    intel::Uvp::On => (
+                        crate::i18n::tr(
+                            "Undervolt Protection: prawdopodobnie włączona - procesor odrzucił ujemny offset, choć odczyt napięć działa. Wyłącz ją w BIOS-ie (zwykle Overclocking > Undervolt Protection), inaczej obniżenie napięcia nie zadziała.",
+                            "Undervolt Protection: probably on - the CPU rejected a negative offset although reading voltages works. Turn it off in the BIOS (usually Overclocking > Undervolt Protection), otherwise undervolting will not work.",
+                        ),
+                        warn(),
+                    ),
+                    intel::Uvp::Unknown => (
+                        crate::i18n::tr(
+                            "Undervolt Protection: nieznana - rejestru stanu nie da się odczytać przez sterownik; wyjdzie przy pierwszym zapisie ujemnego offsetu.",
+                            "Undervolt Protection: unknown - the status register cannot be read through the driver; it shows up on the first write of a negative offset.",
+                        ),
+                        theme::muted(),
+                    ),
+                };
+                ui.label(RichText::new(text).size(12.0).color(color)).on_hover_text(crate::i18n::tr(
+                    "Intel Undervolt Protection (ochrona po podatności Plundervolt) blokuje obniżanie napięcia z poziomu systemu. Gdy jest włączona w BIOS-ie, procesor odrzuca ujemne offsety (ThrottleStop i Intel XTU też wtedy nie obniżą napięcia).",
+                    "Intel Undervolt Protection (added after the Plundervolt vulnerability) blocks lowering the voltage from the operating system. When it is on in the BIOS, the CPU rejects negative offsets (ThrottleStop and Intel XTU cannot undervolt either).",
+                ));
                 ui.add_space(6.0);
                 let can = self.armed && self.voltages_changed();
                 if theme::primary_button(ui, Some(Icon::Check), crate::i18n::tr("Zastosuj napięcia", "Apply voltages"), can).clicked() {
