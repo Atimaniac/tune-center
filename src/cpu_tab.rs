@@ -172,6 +172,10 @@ impl IntelTab {
         }
         tab.reload();
         tab.auto_apply_on_start();
+        if tab.driver.is_ok() {
+            // Bez profilu przy starcie procesor pracuje na ustawieniach z BIOS-u.
+            crate::profile_log::started_without_profile(crate::profile_log::Kind::Cpu);
+        }
         tab
     }
 
@@ -394,10 +398,22 @@ impl IntelTab {
                 )
                 .to_string();
             }
-            Some(Action::Limits) => self.apply_limits(),
-            Some(Action::Voltages) => self.apply_voltages(),
-            Some(Action::IccMax) => self.apply_iccmax(),
-            Some(Action::Ratios) => self.apply_ratios(),
+            Some(Action::Limits) => {
+                self.apply_limits();
+                self.log_manual();
+            }
+            Some(Action::Voltages) => {
+                self.apply_voltages();
+                self.log_manual();
+            }
+            Some(Action::IccMax) => {
+                self.apply_iccmax();
+                self.log_manual();
+            }
+            Some(Action::Ratios) => {
+                self.apply_ratios();
+                self.log_manual();
+            }
             Some(Action::Profile(name)) => {
                 self.apply_named_profile(&name);
             }
@@ -1170,7 +1186,19 @@ impl IntelTab {
         } else {
             crate::trf!("Profil „{name}”: {}", "Profile “{name}”: {}", messages.join(" "))
         };
+        crate::profile_log::record(crate::profile_log::Kind::Cpu, name);
         true
+    }
+
+    /// Ręczna zmiana ustawień procesora trafia do dziennika profili (awarie a profile).
+    fn log_manual(&self) {
+        let name = crate::trf!(
+            "własne ustawienia (PL1 {:.0} W, PL2 {:.0} W)",
+            "custom settings (PL1 {:.0} W, PL2 {:.0} W)",
+            self.pl1_w,
+            self.pl2_w
+        );
+        crate::profile_log::record(crate::profile_log::Kind::Cpu, &name);
     }
 
     /// Przy starcie programu stosuje profil startowy. Jeśli poprzednie takie

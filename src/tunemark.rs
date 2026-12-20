@@ -268,6 +268,9 @@ pub struct Record {
     pub temp_max: Option<f32>,
     #[serde(default)]
     pub watts_avg: Option<f32>,
+    /// Błędy sprzętowe (WHEA) w trakcie testu - wynik niewiarygodny.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whea: Option<String>,
 }
 
 impl Record {
@@ -319,6 +322,8 @@ pub struct State {
     pub temp_max: Option<f32>,
     watts_sum: f32,
     watts_count: u32,
+    /// Błędy sprzętowe (WHEA) zapisane przez Windows w trakcie testu.
+    pub whea: Option<String>,
 }
 
 impl State {
@@ -616,8 +621,11 @@ impl TuneMark {
             *s = State { phase: Phase::Running, version: Some(info.version), ..Default::default() };
         }
         std::thread::spawn(move || {
+            let since = crate::whea::now();
             let result = launch(&exe, &stop, &wake);
+            let whea = crate::whea::since(since);
             if let Ok(mut s) = state.lock() {
+                s.whea = (!whea.is_empty()).then(|| crate::whea::describe(&whea));
                 match result {
                     Ok(Some(r)) => {
                         s.result = Some(r);

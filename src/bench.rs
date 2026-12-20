@@ -116,6 +116,8 @@ pub struct State {
     /// Najwyższa temperatura i moc procesora w trakcie testu.
     pub max_temp: Option<f32>,
     pub max_watts: Option<f32>,
+    /// Błędy sprzętowe (WHEA) zapisane przez Windows w trakcie testu.
+    pub whea: Option<String>,
 }
 
 impl State {
@@ -163,6 +165,7 @@ impl Bench {
         }
         std::thread::spawn(move || {
             let _game = Running::start();
+            let since = crate::whea::now();
             let wake = Arc::new(wake);
             let single = measure(1, performance_mask(), &state, &stop, false, &wake);
             if let Ok(mut s) = state.lock() {
@@ -173,8 +176,10 @@ impl Bench {
             } else {
                 None
             };
+            let whea = crate::whea::since(since);
             if let Ok(mut s) = state.lock() {
                 s.scores.multi = multi;
+                s.whea = (!whea.is_empty()).then(|| crate::whea::describe(&whea));
                 s.phase = if stop.load(Relaxed) {
                     Phase::Idle
                 } else {
@@ -322,6 +327,9 @@ pub struct Record {
     /// Najwyższa temperatura procesora w trakcie testu (wyniki sprzed 0.52 jej nie mają).
     #[serde(default)]
     pub temp_max: Option<f32>,
+    /// Błędy sprzętowe (WHEA) w trakcie testu - wynik niewiarygodny.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whea: Option<String>,
 }
 
 /// Bieżąca data i godzina (czas lokalny), np. "2026-11-22 18:05".

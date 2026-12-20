@@ -135,6 +135,33 @@ pub fn parse(xml: &str) -> Option<Event> {
     Some(Event { unix, id, fatal: level <= 2 || id == 29, part, detail, apic })
 }
 
+/// Teraz w sekundach od 1970 (UTC).
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Błędy sprzętowe zapisane od `since` (sekundy od 1970, z sekundą zapasu);
+/// pusto, gdy dziennika nie da się odczytać.
+pub fn since(since: u64) -> Vec<Event> {
+    read(50).unwrap_or_default().into_iter().filter(|e| e.unix + 1 >= since).collect()
+}
+
+/// Krótki opis błędów, np. "2× procesor, 1× PCI Express (krytyczny)".
+pub fn describe(events: &[Event]) -> String {
+    let mut groups: Vec<(Part, bool, usize)> = Vec::new();
+    for e in events {
+        match groups.iter_mut().find(|g| g.0 == e.part && g.1 == e.fatal) {
+            Some(g) => g.2 += 1,
+            None => groups.push((e.part, e.fatal, 1)),
+        }
+    }
+    groups
+        .iter()
+        .map(|(part, fatal, n)| format!("{n}× {}{}", part_name(*part), if *fatal { tr(" (krytyczny)", " (fatal)") } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Liczba błędów skorygowanych i krytycznych nie starszych niż `days` dni.
 pub fn count(events: &[Event], now: u64, days: u64) -> (usize, usize) {
     let recent = events.iter().filter(|e| e.unix + days * 86_400 >= now);
@@ -295,7 +322,7 @@ pub struct Panel {
     state: Arc<Mutex<State>>,
 }
 
-fn part_name(part: Part) -> &'static str {
+pub fn part_name(part: Part) -> &'static str {
     match part {
         Part::Cpu => tr("procesor", "processor"),
         Part::Memory => tr("pamięć", "memory"),
@@ -418,6 +445,16 @@ mod tests {
     use super::*;
 
     const CPU: &str = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-WHEA-Logger' Guid='{c26c4f3c-3f66-4e99-8f8a-39405cfed220}'/><EventID>19</EventID><Version>0</Version><Level>3</Level><Task>0</Task><TimeCreated SystemTime='2026-11-09T20:32:28.8002032Z'/><Channel>System</Channel></System><EventData><Data Name='ErrorSource'>1</Data><Data Name='ApicId'>4</Data><Data Name='MCABank'>0</Data><Data Name='ErrorType'>10</Data><Data Name='Length'>928</Data></EventData></Event>";
+
+    #[test]
+    fn errors_are_grouped_in_the_description() {
+        let e = |part, fatal| Event { unix: 0, id: 19, fatal, part, detail: String::new(), apic: None };
+        assert_eq!(describe(&[]), "");
+        let list = [e(Part::Cpu, false), e(Part::PciExpress, true), e(Part::Cpu, false)];
+        let text = describe(&list);
+        assert!(text.starts_with("2× "), "{text}");
+        assert!(text.contains("1× PCI Express"), "{text}");
+    }
 
     #[test]
     fn time_parsing() {

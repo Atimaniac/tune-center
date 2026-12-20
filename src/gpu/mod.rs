@@ -321,6 +321,10 @@ impl GpuTab {
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
         tab.auto_apply_on_start();
+        if !tab.demo && !tab.gpus.is_empty() {
+            // Bez profilu przy starcie karta pracuje na ustawieniach fabrycznych.
+            crate::profile_log::started_without_profile(crate::profile_log::Kind::Gpu);
+        }
         tab
     }
 
@@ -568,7 +572,41 @@ impl GpuTab {
             )
             .to_string()
         };
+        if ok && !self.demo {
+            crate::profile_log::record(crate::profile_log::Kind::Gpu, &self.profile_label());
+        }
         ok
+    }
+
+    /// Opis ustawień karty po zapisie, do dziennika profili (awarie a profile).
+    fn profile_label(&self) -> String {
+        let stock_core = self.offsets.core.map(|c| c.default_khz / 1000).unwrap_or(0);
+        let stock_mem = self.offsets.mem.map(|c| c.default_khz / 1000).unwrap_or(0);
+        let curve_zero = self.curve.deltas().iter().all(|(_, d)| *d == 0);
+        if self.core_new_mhz == stock_core && self.mem_new_mhz == stock_mem && curve_zero && self.clock_limit.is_none() {
+            return crate::profile_log::stock_name(crate::profile_log::Kind::Gpu).to_owned();
+        }
+        let mut parts = Vec::new();
+        if let (Some(mv), Some(mhz)) = (self.curve.flat_voltage_mv(), self.curve.flat_mhz()) {
+            parts.push(format!("{mv:.0} mV / {mhz:.0} MHz"));
+        } else if self.core_new_mhz != stock_core {
+            parts.push(crate::trf!("rdzeń {:+} MHz", "core {:+} MHz", self.core_new_mhz - stock_core));
+        } else if !curve_zero {
+            parts.push(crate::i18n::tr("własna krzywa", "custom curve").to_owned());
+        }
+        if self.mem_new_mhz != stock_mem {
+            parts.push(crate::trf!("pamięć {:+}", "memory {:+}", self.mem_new_mhz - stock_mem));
+        }
+        if let Some(l) = self.clock_limit {
+            parts.push(crate::trf!("limit {l} MHz", "limit {l} MHz"));
+        }
+        let what = parts.join(", ");
+        // Slot tylko wtedy, gdy ustawienia nadal są z niego (bez ręcznych zmian).
+        let from_slot = |p: &Profile| p.core_offset_mhz == self.core_new_mhz && p.mem_offset_mhz == self.mem_new_mhz && p.flat_from == self.curve.flat_from && p.clock_limit_mhz == self.clock_limit;
+        match self.active_slot.filter(|s| self.slots.get(*s).and_then(|p| p.as_ref()).is_some_and(from_slot)) {
+            Some(s) => crate::trf!("Profil {} ({what})", "Profile {} ({what})", s + 1),
+            None => crate::trf!("własne ({what})", "custom ({what})"),
+        }
     }
 
     fn reset_defaults(&mut self) {

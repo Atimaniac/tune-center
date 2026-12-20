@@ -129,6 +129,11 @@ impl CurveEditor {
         self.flat_position().map(|i| self.points[i].volt_mv())
     }
 
+    /// Zegar punktu, od którego krzywa jest wyrównana (MHz).
+    pub fn flat_mhz(&self) -> Option<f32> {
+        self.flat_position().map(|i| self.points[i].freq_mhz())
+    }
+
     /// Wywoływane po zapisie i ponownym odczycie krzywej z karty. Sterownik
     /// zaokrągla zegar każdego punktu do własnego kroku, więc po "Wyrównaj
     /// w prawo" część punktów o wyższym napięciu może wylądować odrobinę

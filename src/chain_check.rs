@@ -216,6 +216,21 @@ pub fn is_gpu_dump(head: &[u8]) -> bool {
     head.starts_with(b"PAGEDU64") && matches!(code, Some(0x117 | 0x141 | 0x1B0))
 }
 
+/// Osobne resety karty (chwila pierwszego wpisu każdego): wpisy bliżej niż
+/// minutę od poprzedniego to ten sam reset.
+pub fn group_resets(mut times: Vec<u64>) -> Vec<u64> {
+    times.sort_unstable();
+    let mut out: Vec<u64> = Vec::new();
+    let mut prev: Option<u64> = None;
+    for t in times {
+        if prev.is_none_or(|p| t - p > 60) {
+            out.push(t);
+        }
+        prev = Some(t);
+    }
+    out
+}
+
 /// Liczba osobnych resetów karty: wpisy bliżej niż minutę to jeden reset.
 pub fn reset_count(mut times: Vec<u64>) -> Option<(u32, u64)> {
     times.sort_unstable();
@@ -345,9 +360,16 @@ mod sys {
     /// nadzoru sterownika obrazu.
     fn gpu_resets() -> Option<Note> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        let since = crate::fps_watch::utc_text(now - 30 * 86_400);
-        let mut times = gpu_dumps(now - 30 * 86_400);
-        let query = format!("*[System[(Provider[@Name='Display'] or Provider[@Name='nvlddmkm']) and TimeCreated[@SystemTime>='{since}']]]");
+        reset_count(gpu_reset_times(now - 30 * 86_400)).map(|(count, last)| Note::GpuResets { count, last: crate::whea::local(last) })
+    }
+
+    /// Chwile resetów karty od `since` (sekundy od 1970): wpisy sterownika w
+    /// dzienniku System i zrzuty nadzoru sterownika obrazu. Jeden reset
+    /// zostawia zwykle kilka wpisów - grupuje je `reset_count`/`group_resets`.
+    pub fn gpu_reset_times(since: u64) -> Vec<u64> {
+        let from = crate::fps_watch::utc_text(since);
+        let mut times = gpu_dumps(since);
+        let query = format!("*[System[(Provider[@Name='Display'] or Provider[@Name='nvlddmkm']) and TimeCreated[@SystemTime>='{from}']]]");
         let _ = crate::whea::query_xml("System", &query, 2000, &mut |xml| {
             if let Some(r) = crate::fps_watch::parse_log(xml) {
                 if crate::hitch_events::is_gpu_reset(&r.provider, r.id, &r.detail) {
@@ -356,7 +378,7 @@ mod sys {
             }
             true
         });
-        reset_count(times).map(|(count, last)| Note::GpuResets { count, last: crate::whea::local(last) })
+        times
     }
 
     /// Wersja pakietu AMD Software z klucza sterownika karty.
@@ -428,7 +450,13 @@ mod sys {
     pub fn scan() -> Vec<super::Note> {
         Vec::new()
     }
+
+    pub fn gpu_reset_times(_since: u64) -> Vec<u64> {
+        Vec::new()
+    }
 }
+
+pub use sys::gpu_reset_times;
 
 // ------------------------------ interfejs ------------------------------------
 

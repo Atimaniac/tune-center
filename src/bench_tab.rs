@@ -107,6 +107,7 @@ impl BenchTab {
                     multi: m,
                     threads: state.threads,
                     temp_max: state.max_temp,
+                    whea: state.whea.clone(),
                 },
             );
             h.cpu.truncate(HISTORY);
@@ -128,6 +129,7 @@ impl BenchTab {
                     ray_tracing_supported: r.ray_tracing_supported,
                     temp_max: gstate.temp_max,
                     watts_avg: gstate.watts_avg(),
+                    whea: gstate.whea.clone(),
                 },
             );
             h.gpu.truncate(HISTORY);
@@ -202,6 +204,7 @@ impl BenchTab {
                 Phase::BenchDone => tr("Zakończony.", "Finished."),
             };
             ui.label(RichText::new(status).size(12.0).color(if state.running() { warn() } else { muted() }));
+            whea_warning(ui, state.whea.as_deref());
             ui.add_space(8.0);
 
             let score = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.0}"));
@@ -281,6 +284,9 @@ impl BenchTab {
                 _ => muted(),
             };
             ui.label(RichText::new(status).size(12.0).color(color));
+            if !s.busy() {
+                whea_warning(ui, s.whea.as_deref());
+            }
             ui.add_space(8.0);
 
             let number = |v: Option<f64>, decimals: usize| v.map_or("-".to_owned(), |v| format!("{v:.decimals$}"));
@@ -333,6 +339,35 @@ impl BenchTab {
                 }
             });
         });
+    }
+}
+
+/// Ostrzeżenie o błędach sprzętowych (WHEA) zapisanych w trakcie testu.
+fn whea_warning(ui: &mut egui::Ui, whea: Option<&str>) {
+    if let Some(w) = whea {
+        ui.label(
+            RichText::new(crate::trf!(
+                "⚠ W trakcie testu Windows zapisał błąd sprzętowy (WHEA): {w}. Sprzęt pracował na granicy stabilności - wynik jest niewiarygodny, sprawdź ustawienia podkręcenia i undervoltu.",
+                "⚠ Windows logged a hardware error (WHEA) during the test: {w}. The hardware ran at the edge of stability - the result is unreliable; check the overclock and undervolt settings."
+            ))
+            .size(12.0)
+            .color(theme::hot()),
+        );
+    }
+}
+
+/// Wynik w historii z ostrzeżeniem, gdy w trakcie testu był błąd WHEA.
+fn score_cell(ui: &mut egui::Ui, text: RichText, whea: Option<&str>) {
+    match whea {
+        Some(w) => {
+            ui.label(text.color(theme::hot()).strikethrough()).on_hover_text(crate::trf!(
+                "W trakcie testu Windows zapisał błąd sprzętowy (WHEA): {w}. Wynik niewiarygodny.",
+                "Windows logged a hardware error (WHEA) during the test: {w}. The result is unreliable."
+            ));
+        }
+        None => {
+            ui.label(text);
+        }
     }
 }
 
@@ -430,15 +465,16 @@ fn cpu_history(ui: &mut egui::Ui, list: &mut Vec<Record>, w: f32, min_h: f32) ->
             note(ui, tr("Brak wyników.", "No results yet."));
             return;
         }
-        let best_s = list.iter().map(|r| r.single).fold(0.0, f64::max);
-        let best_m = list.iter().map(|r| r.multi).fold(0.0, f64::max);
+        // Wyniki z błędem sprzętowym (WHEA) nie są brane pod uwagę jako najlepsze.
+        let best_s = list.iter().filter(|r| r.whea.is_none()).map(|r| r.single).fold(0.0, f64::max);
+        let best_m = list.iter().filter(|r| r.whea.is_none()).map(|r| r.multi).fold(0.0, f64::max);
         egui::ScrollArea::vertical().id_salt("bench_cpu_history_scroll").max_height((min_h - 60.0).max(160.0)).show(ui, |ui| {
             egui::Grid::new("bench_cpu_history").num_columns(4).spacing([28.0, 5.0]).striped(true).show(ui, |ui| {
                 column_titles(ui, &[tr("Data", "Date"), tr("Wynik (Single)", "Score (Single)"), tr("Wynik (Multi)", "Score (Multi)"), tr("Maks. temp.", "Max temp.")]);
                 for r in list.iter() {
                     ui.label(RichText::new(&r.when).size(12.5));
-                    ui.label(best_mark(r.single, best_s));
-                    ui.label(best_mark(r.multi, best_m));
+                    score_cell(ui, best_mark(r.single, best_s), r.whea.as_deref());
+                    score_cell(ui, best_mark(r.multi, best_m), r.whea.as_deref());
                     ui.label(RichText::new(r.temp_max.map_or("-".to_owned(), |t| format!("{t:.0} °C"))).size(12.5));
                     ui.end_row();
                 }
@@ -464,7 +500,7 @@ fn gpu_history(ui: &mut egui::Ui, list: &mut Vec<tunemark::Record>, w: f32, min_
         }
         // Najlepszy wynik osobno dla każdego trybu - wyników z ray tracingiem
         // i bez nie wolno porównywać.
-        let best = |mode: tunemark::Mode| list.iter().filter(|o| o.mode().comparable(mode)).map(|o| o.score).fold(0.0, f64::max);
+        let best = |mode: tunemark::Mode| list.iter().filter(|o| o.mode().comparable(mode) && o.whea.is_none()).map(|o| o.score).fold(0.0, f64::max);
         egui::ScrollArea::vertical().id_salt("bench_gpu_history_scroll").max_height((min_h - 60.0).max(160.0)).show(ui, |ui| {
             egui::Grid::new("bench_gpu_history").num_columns(6).spacing([22.0, 5.0]).striped(true).show(ui, |ui| {
                 column_titles(ui, &[tr("Data", "Date"), tr("Wynik (Score)", "Score"), tr("Tryb", "Mode"), tr("Średnie FPS", "Average FPS"), tr("Maks. temp.", "Max temp."), tr("Moc", "Power")]);
@@ -473,7 +509,7 @@ fn gpu_history(ui: &mut egui::Ui, list: &mut Vec<tunemark::Record>, w: f32, min_
                     ui.label(RichText::new(&r.when).size(12.5)).on_hover_text(format!("{} - Tune Mark {}", r.gpu, r.version));
                     // Bez trybu (nie powinno się zdarzyć od Tune Mark 1.1) - bez porównania.
                     let mark = if mode == tunemark::Mode::Unknown { f64::INFINITY } else { best(mode) };
-                    ui.label(best_mark(r.score, mark));
+                    score_cell(ui, best_mark(r.score, mark), r.whea.as_deref());
                     ui.label(RichText::new(mode.short()).size(12.5)).on_hover_text(mode.describe());
                     ui.label(RichText::new(r.avg_fps.map_or("-".to_owned(), |v| format!("{v:.1}"))).size(12.5));
                     ui.label(RichText::new(r.temp_max.map_or("-".to_owned(), |t| format!("{t:.0} °C"))).size(12.5));

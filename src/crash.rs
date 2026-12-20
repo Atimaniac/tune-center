@@ -286,7 +286,7 @@ fn unix_now() -> u64 {
 
 /// Chwila uruchomienia Windows (sekundy od 1970).
 #[cfg(windows)]
-fn boot_unix() -> u64 {
+pub fn boot_unix() -> u64 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetTickCount64() -> u64;
@@ -296,7 +296,7 @@ fn boot_unix() -> u64 {
 }
 
 #[cfg(not(windows))]
-fn boot_unix() -> u64 {
+pub fn boot_unix() -> u64 {
     0
 }
 

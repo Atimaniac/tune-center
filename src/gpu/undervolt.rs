@@ -482,6 +482,7 @@ enum Run {
 
 /// Jeden przebieg testu z odczytami karty co sekundę.
 fn run_test(b: &mut dyn Backend, gpu: usize, stop: &AtomicBool) -> Result<Run, String> {
+    let since_unix = crate::whea::now();
     let started = Instant::now();
     let (mut mhz, mut mv, mut watts, mut temp) = (Vec::new(), Vec::new(), Vec::new(), 0.0f32);
     let mut last = Instant::now() - Duration::from_secs(1);
@@ -526,6 +527,16 @@ fn run_test(b: &mut dyn Backend, gpu: usize, stop: &AtomicBool) -> Result<Run, S
         Ok(_) if stop.load(Relaxed) => return Ok(Run::Cancelled),
         Ok(_) => {}
     }
+    // Błąd sprzętowy zapisany przez Windows (WHEA) w trakcie przebiegu: sprzęt
+    // pracował na granicy, nawet jeśli test przeszedł.
+    let whea = crate::whea::since(since_unix);
+    if !whea.is_empty() {
+        return Ok(Run::Fail(crate::trf!(
+            "Windows zapisał błąd sprzętowy w trakcie testu: {}",
+            "Windows logged a hardware error during the test: {}",
+            crate::whea::describe(&whea)
+        )));
+    }
     let avg = if watts.is_empty() { 0.0 } else { watts.iter().sum::<f32>() / watts.len() as f32 };
     Ok(Run::Ok(Measure { score: r.score, watts: avg, temp, mhz: median(&mut mhz), mv: median(&mut mv) }))
 }
@@ -567,6 +578,7 @@ fn run_at(b: &mut dyn Backend, gpu: usize, stop: &AtomicBool, tested_mv: f32) ->
 
 /// Skoki obciążenia po udanym przebiegu: `Some` - ustawienie odpada.
 fn jumps(stop: &AtomicBool) -> Option<String> {
+    let since_unix = crate::whea::now();
     let started = Instant::now();
     let result = super::pulse::run(PULSES, stop);
     if driver_error(started.elapsed() + Duration::from_secs(2)) {
@@ -574,7 +586,16 @@ fn jumps(stop: &AtomicBool) -> Option<String> {
     }
     match result {
         Ok(o) if o.wrong > 0 => Some(crate::trf!("karta źle policzyła {} z {} skoków obciążenia", "the card miscalculated {} of {} load jumps", o.wrong, o.pulses)),
-        Ok(_) => None,
+        Ok(_) => {
+            let whea = crate::whea::since(since_unix);
+            (!whea.is_empty()).then(|| {
+                crate::trf!(
+                    "Windows zapisał błąd sprzętowy przy skokach obciążenia: {}",
+                    "Windows logged a hardware error during load jumps: {}",
+                    crate::whea::describe(&whea)
+                )
+            })
+        }
         Err(e) => Some(e),
     }
 }
@@ -698,9 +719,16 @@ fn work(shared: &Arc<Mutex<Shared>>, stop: &AtomicBool, gpu: usize, wake: &impl 
     // Offset rdzenia przesuwa całą krzywą - na czas pomiarów zero.
     backend.set_offset(gpu, Domain::Core, 0)?;
 
+    // Dziennik profili (awarie a profile): na czas szukania osobny wpis,
+    // po przywróceniu ustawień znowu profil sprzed szukania.
+    use crate::profile_log::{self, Kind};
+    let before = profile_log::last(Kind::Gpu).unwrap_or_else(|| profile_log::stock_name(Kind::Gpu).to_owned());
+    profile_log::record(Kind::Gpu, tr("szukanie undervoltu (testy)", "undervolt search (tests)"));
+
     let restore = |b: &mut dyn Backend, state: &State| {
         let _ = b.set_curve(gpu, &state.previous.deltas);
         let _ = b.set_offset(gpu, Domain::Core, state.previous.core_khz);
+        profile_log::record(Kind::Gpu, &before);
     };
 
     loop {
