@@ -7,6 +7,17 @@ installed program); the GPL-3.0 text is in `LICENSE`.
 
 ## Bundled unchanged
 
+### NvidiaWatch – driver bug data
+
+- Source: https://github.com/indep-arg/NvidiaWatch (`docs/drivers.json`)
+- Author: indep-arg, collected from NVIDIA driver release notes
+- License: CC BY 4.0 (`licenses/NvidiaWatch-data-CC-BY-4.0.txt`,
+  https://creativecommons.org/licenses/by/4.0/)
+- Bundled unchanged as `assets/nvidiawatch-drivers.json` (snapshot of
+  2026-12-20); the *Update the list* button replaces it with the current file
+  from the same address. Used for the known-issues list of the installed
+  NVIDIA driver. Not affiliated with or endorsed by NVIDIA or the author.
+
 ### PawnIO.Modules – IntelMSR.bin, RyzenSMU.bin, AMDFamily17.bin, SmbusI801.bin, SmbusPIIX4.bin, LpcIO.bin, Nvidia.bin
 
 - Source: https://github.com/namazso/PawnIO.Modules
@@ -163,6 +174,10 @@ structure layouts and command numbers were.
 - PresentMon (https://github.com/GameTechDev/PresentMon, MIT, Copyright (C)
   Intel Corporation): event numbers and the definitions of input-to-screen
   latency, animation error and the display-interrupt match on the FPS page.
+- green-curve (https://github.com/aufkrawall/green-curve, MIT, Copyright (c)
+  2026 aufkrawall): the identifier and layout of the NVAPI client lock table
+  (`src/gpu/client_locks.rs`) and the idea of capping the core clock while a
+  V/F curve is being written.
 - DpcLatencyMon (https://github.com/aufkrawall/DpcLatencyMon, MIT, Copyright
   (c) 2026 aufkrawall): the ideas of a measurement without a time limit, slow
   routine counts per driver and the lost data warning on the Stutter page.

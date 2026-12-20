@@ -247,7 +247,8 @@ enum State {
     #[default]
     Idle,
     Loading,
-    Ready(Vec<Entry>, Vec<Crash>),
+    /// Wpisy dziennika, awarie i podpowiedź o problemach sterownika (przy resetach karty).
+    Ready(Vec<Entry>, Vec<Crash>, Option<String>),
 }
 
 /// Sekcja w TUNE > System.
@@ -279,7 +280,9 @@ impl Panel {
         }
         let state = self.state.clone();
         crate::spawn("profile-crashes", move || {
-            let ready = State::Ready(load(), crashes());
+            let found = crashes();
+            let note = found.iter().any(|c| c.kind == CrashKind::GpuReset).then(crate::driver_issues::installed_report).flatten().and_then(|r| crate::driver_issues::crash_note(&r));
+            let ready = State::Ready(load(), found, note);
             if let Ok(mut s) = state.lock() {
                 *s = ready;
             }
@@ -303,10 +306,10 @@ impl Panel {
                 State::Idle | State::Loading => {
                     ui.spinner();
                 }
-                State::Ready(_, crashes) if crashes.is_empty() => {
+                State::Ready(_, crashes, _) if crashes.is_empty() => {
                     ui.label(RichText::new(tr("brak awarii w ostatnich 30 dniach", "no crashes in the last 30 days")).color(theme::ok())).on_hover_text(hover);
                 }
-                State::Ready(_, crashes) => {
+                State::Ready(_, crashes, _) => {
                     ui.label(RichText::new(crate::trf!("ostatnie 30 dni: {} zdarzeń", "last 30 days: {} events", crashes.len())).color(theme::warn())).on_hover_text(hover);
                 }
             }
@@ -315,9 +318,12 @@ impl Panel {
                 self.load(move || ctx.request_repaint());
             }
         });
-        let State::Ready(log, crashes) = &state else { return };
+        let State::Ready(log, crashes, driver_note) = &state else { return };
         if crashes.is_empty() {
             return;
+        }
+        if let Some(n) = driver_note {
+            ui.label(RichText::new(format!("⚠ {n}")).size(12.0).color(theme::warn()));
         }
         let before = tr("sprzed dziennika", "before the log");
         for (kind, title) in [(Kind::Gpu, tr("Profil karty", "Card profile")), (Kind::Cpu, tr("Profil procesora", "CPU profile"))] {

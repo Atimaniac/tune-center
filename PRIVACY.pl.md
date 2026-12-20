@@ -45,6 +45,7 @@ wyłącznie w pamięci.
 | Sprawdzanie sterownika NVIDIA: około 30 sekund po starcie i co 6 godzin | `www.nvidia.com`, `gfwsl.geforce.com` | Zapytanie o listę produktów NVIDIA, a potem identyfikator modelu Twojej karty graficznej i rodzina wersji Windows |
 | Pobranie sterownika NVIDIA: po kliknięciu instalacji | `download.nvidia.com` | Żądanie paczki sterownika |
 | Test łącza: po kliknięciu *Start* w części *Internet pod obciążeniem* (TUNE → Testy sprzętu) | `speed.cloudflare.com`, `1.1.1.1` (Cloudflare) | Żądania pobrania i wysłanie samych zer (do 360 MB w każdą stronę) z nagłówkiem `User-Agent: TuneCenter` oraz zwykłe pingi |
+| Aktualizacja listy problemów sterownika: po kliknięciu *Aktualizuj listę* przy *Znane problemy sterownika* (TUNE → System) | `raw.githubusercontent.com` (repozytorium `indep-arg/NvidiaWatch`) | Żądanie pliku `docs/drivers.json` z nagłówkiem `User-Agent: TuneCenter` |
 | Instalacja, tylko dla brakujących składników | źródła `winget` firmy Microsoft | Żądania instalacji lub aktualizacji PawnIO, jeśli ją zaznaczysz |
 
 Jak przy każdym połączeniu z internetem, te serwery widzą Twój adres IP.

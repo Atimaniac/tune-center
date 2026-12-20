@@ -80,6 +80,14 @@ mod sys {
             .collect()
     }
 
+    /// Wersja zainstalowanego sterownika NVIDIA (np. 62147 dla 621.47).
+    pub fn nvidia_driver() -> Option<u32> {
+        adapters()
+            .into_iter()
+            .find(|(provider, ..)| provider.to_ascii_lowercase().contains("nvidia"))
+            .and_then(|(_, version, ..)| super::nvidia_version(&version))
+    }
+
     /// Znane błędy zainstalowanych sterowników kart.
     pub fn driver_issues() -> Vec<String> {
         let mut out = Vec::new();
@@ -148,7 +156,7 @@ mod sys {
 }
 
 #[cfg(windows)]
-pub use sys::{driver_issues, ecoqos, hdd_and_coex, indirect_displays};
+pub use sys::{driver_issues, ecoqos, hdd_and_coex, indirect_displays, nvidia_driver};
 
 #[cfg(test)]
 mod tests {

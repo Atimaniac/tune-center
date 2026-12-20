@@ -66,6 +66,32 @@ const SLOTS: usize = 5;
 /// Zapas sufitu zegara na czas zapisu krzywej (MHz, krok sterownika).
 const CEILING_MARGIN_MHZ: u32 = 15;
 
+/// Co ile sekund sprawdzamy, czy sterownik nie wyczyścił ustawień karty.
+const WATCH_SECS: u64 = 15;
+
+/// Sterownik wyczyścił ustawienia karty: krzywa i offsety wróciły do fabrycznych.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Wipe {
+    /// Tuż przed tym karta się zresetowała (awaria, TDR) - profil mógł być niestabilny.
+    after_crash: bool,
+    /// Zmieniła się wersja sterownika: (poprzednia, obecna), np. 62147.
+    new_driver: Option<(u32, u32)>,
+}
+
+/// Czy karta straciła zastosowane ustawienia: profil miał krzywą albo
+/// offsety, a w karcie krzywa jest zerowa i offsety wróciły do zera.
+fn settings_wiped(expected: &Profile, curve_zero: bool, core_mhz: i32, mem_mhz: i32) -> bool {
+    let had_curve = expected.curve.iter().any(|(_, d)| *d != 0);
+    let lost_curve = had_curve && curve_zero;
+    let lost_core = expected.core_offset_mhz != 0 && core_mhz == 0;
+    let lost_mem = expected.mem_offset_mhz != 0 && mem_mhz == 0;
+    // Wszystko, co profil zmieniał, jest znowu fabryczne.
+    (had_curve || expected.core_offset_mhz != 0 || expected.mem_offset_mhz != 0)
+        && (!had_curve || lost_curve)
+        && (expected.core_offset_mhz == 0 || lost_core)
+        && (expected.mem_offset_mhz == 0 || lost_mem)
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Profile {
     /// "nvidia" (offsety) albo "amd" (bezwzględne maksymalne zegary).
@@ -143,6 +169,13 @@ pub struct GpuTab {
     /// Blokady zegara i napięcia w sterowniku (wszystkie programy) i chwila odczytu.
     locks: Option<Result<Option<client_locks::Locks>, String>>,
     locks_read: Option<std::time::Instant>,
+    /// Ostatnio zastosowane ustawienia inne niż fabryczne i wersja sterownika
+    /// w tamtej chwili - do wykrycia resetu albo aktualizacji sterownika.
+    last_applied: Option<Profile>,
+    driver_at_apply: Option<u32>,
+    watch_read: Option<std::time::Instant>,
+    /// Sterownik wyczyścił ustawienia karty (reset, aktualizacja).
+    wiped: Option<Wipe>,
 }
 
 /// Okno pamięci większe niż 256 MB oznacza włączony Resizable BAR.
@@ -326,6 +359,10 @@ impl GpuTab {
             rom_read: None,
             locks: None,
             locks_read: None,
+            last_applied: None,
+            driver_at_apply: None,
+            watch_read: None,
+            wiped: None,
         };
         tab.active_slot = tab.settings.last_slot.filter(|s| *s < SLOTS);
         tab.reload();
@@ -614,7 +651,13 @@ impl GpuTab {
             .to_string()
         };
         if ok && !self.demo {
-            crate::profile_log::record(crate::profile_log::Kind::Gpu, &self.profile_label());
+            let label = self.profile_label();
+            crate::profile_log::record(crate::profile_log::Kind::Gpu, &label);
+            // Do wykrycia resetu albo aktualizacji sterownika w trakcie pracy.
+            let stock = label == crate::profile_log::stock_name(crate::profile_log::Kind::Gpu);
+            self.last_applied = (!stock && self.vendor() == Vendor::Nvidia).then(|| self.current_profile());
+            self.driver_at_apply = crate::sys_checks::nvidia_driver();
+            self.wiped = None;
         }
         ok
     }
@@ -1003,6 +1046,83 @@ impl GpuTab {
         }
         if let Some(m) = self.sampler.latest() {
             self.monitor = m;
+        }
+        self.watch_driver();
+    }
+
+    /// Co `WATCH_SECS` s: czy sterownik nie wyczyścił zastosowanych ustawień
+    /// (aktualizacja sterownika, jego restart albo reset po awarii). Karta
+    /// działa wtedy po cichu na ustawieniach fabrycznych.
+    fn watch_driver(&mut self) {
+        let Some(expected) = self.last_applied.clone() else { return };
+        if self.wiped.is_some() || self.demo || self.watch_read.is_some_and(|t| t.elapsed().as_secs() < WATCH_SECS) {
+            return;
+        }
+        self.watch_read = Some(std::time::Instant::now());
+        // Szukanie undervoltu samo zmienia krzywą.
+        if self.undervolt.shared().running {
+            return;
+        }
+        let Ok(curve) = self.backend.curve(self.gpu) else { return };
+        let Ok(offsets) = self.backend.offsets(self.gpu) else { return };
+        let curve_zero = curve.iter().all(|p| p.delta_khz == 0);
+        let core = offsets.core.map_or(0, |c| c.value_khz / 1000);
+        let mem = offsets.mem.map_or(0, |c| c.value_khz / 1000);
+        if !settings_wiped(&expected, curve_zero, core, mem) {
+            return;
+        }
+        let now = crate::whea::now();
+        let after_crash = !crate::chain_check::gpu_reset_times(now.saturating_sub(180)).is_empty();
+        let driver = crate::sys_checks::nvidia_driver();
+        let new_driver = match (self.driver_at_apply, driver) {
+            (Some(a), Some(b)) if a != b => Some((a, b)),
+            _ => None,
+        };
+        self.wiped = Some(Wipe { after_crash, new_driver });
+        self.reload();
+    }
+
+    /// Pasek: sterownik wyczyścił ustawienia karty - z przyciskiem ponownego zastosowania.
+    fn wiped_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(w) = self.wiped else { return };
+        let version = |v: u32| format!("{}.{:02}", v / 100, v % 100);
+        let cause = match (w.new_driver, w.after_crash) {
+            (Some((a, b)), _) => crate::trf!("zainstalowano nowy sterownik ({} → {})", "a new driver was installed ({} → {})", version(a), version(b)),
+            (None, true) => crate::i18n::tr("karta zresetowała się po awarii (TDR)", "the card reset after a crash (TDR)").to_owned(),
+            (None, false) => crate::i18n::tr("sterownik karty został uruchomiony ponownie", "the graphics driver was restarted").to_owned(),
+        };
+        let advice = if w.after_crash {
+            crate::i18n::tr(
+                "Profil mógł być niestabilny - zanim go zastosujesz, sprawdź Awarie a profile (TUNE > System) albo podnieś napięcie o krok.",
+                "The profile may have been unstable - before applying it again, check Crashes and profiles (TUNE > System) or raise the voltage one step.",
+            )
+        } else {
+            crate::i18n::tr("Karta działa teraz na ustawieniach fabrycznych.", "The card now runs at stock settings.")
+        };
+        let label = self.last_applied.is_some().then(|| self.active_slot.map_or(crate::i18n::tr("Zastosuj ponownie", "Apply again").to_owned(), |s| crate::trf!("Zastosuj ponownie profil {}", "Apply profile {} again", s + 1)));
+        let mut reapply = false;
+        let mut dismiss = false;
+        theme::card(10, 10).show(ui, |ui| {
+            ui.label(RichText::new(crate::trf!("⚠ Ustawienia karty zniknęły: {cause}.", "⚠ The card settings are gone: {cause}.")).strong().color(theme::warn()));
+            ui.label(RichText::new(advice).size(12.5).color(theme::muted()));
+            ui.horizontal(|ui| {
+                if let Some(l) = &label {
+                    reapply = ui.button(l).clicked();
+                }
+                dismiss = ui.button(crate::i18n::tr("Zostaw fabryczne", "Keep stock")).clicked();
+            });
+        });
+        ui.add_space(6.0);
+        if reapply {
+            if let Some(p) = self.last_applied.clone() {
+                if self.use_profile(p).is_ok() {
+                    self.apply();
+                }
+            }
+            self.wiped = None;
+        } else if dismiss {
+            self.wiped = None;
+            self.last_applied = None;
         }
     }
 
@@ -1546,6 +1666,14 @@ impl GpuTab {
             (Some(mv), Some(mhz)) => Some((mv, mhz)),
             _ => None,
         };
+        if let Some((mv, lowest, target)) = self.curve.unreachable_flat() {
+            let (lo, _) = curve_editor::delta_range();
+            ui.label(egui::RichText::new(crate::trf!(
+                "⚠ Punkty od {mv:.0} mV w górę nie zejdą do {target:.0} MHz - najniżej do {lowest:.0} MHz, bo sterownik pozwala obniżyć punkt najwyżej o {} MHz. Krzywa nie będzie płaska i karta sięgnie po wyższe napięcie. Wyrównaj od wyższego punktu albo przy wyższym zegarze.",
+                "⚠ Points from {mv:.0} mV up cannot go down to {target:.0} MHz - only to {lowest:.0} MHz, because the driver lets a point drop by at most {} MHz. The curve will not be flat and the card will reach for a higher voltage. Flatten from a higher point or at a higher clock.",
+                -lo / 1000
+            )).size(12.5).color(theme::warn()));
+        }
         ui.add_enabled_ui(!searching, |ui| self.curve.ui(ui, live));
     }
 }
@@ -1570,6 +1698,9 @@ impl GpuTab {
     /// Rysuje całą zakładkę wewnątrz przekazanego obszaru.
     pub fn ui(&mut self, ui: &mut egui::Ui, snap: Option<&Snapshot>) {
         self.poll();
+        if self.wiped.is_some() {
+            egui::Panel::top("gpu_wiped").frame(egui::Frame::NONE).show(ui, |ui| self.wiped_banner(ui));
+        }
 
         egui::Panel::top("gpu_header")
             .frame(egui::Frame::NONE)
@@ -1778,4 +1909,29 @@ pub fn driver_diagnostics() -> Vec<(bool, String)> {
         Err(e) => out.push((false, format!("ADLX: {e}"))),
     }
     out
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    fn profile(core: i32, mem: i32, curve: &[(usize, i32)]) -> Profile {
+        Profile { vendor: "nvidia".into(), core_offset_mhz: core, mem_offset_mhz: mem, curve: curve.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn detects_settings_cleared_by_the_driver() {
+        let uv = profile(0, 2800, &[(59, 1215), (60, 900)]);
+        // Krzywa i pamięć wróciły do fabrycznych.
+        assert!(settings_wiped(&uv, true, 0, 0));
+        // Krzywa nadal jest - nic się nie stało.
+        assert!(!settings_wiped(&uv, false, 0, 2800));
+        // Zmieniona tylko pamięć (np. ktoś przestawił offset) - to nie reset.
+        assert!(!settings_wiped(&uv, false, 0, 0));
+        // Profil z samym offsetem rdzenia.
+        assert!(settings_wiped(&profile(150, 0, &[]), true, 0, 0));
+        assert!(!settings_wiped(&profile(150, 0, &[]), true, 150, 0));
+        // Profil fabryczny nie ma czego stracić.
+        assert!(!settings_wiped(&profile(0, 0, &[(1, 0)]), true, 0, 0));
+    }
 }

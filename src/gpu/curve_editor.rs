@@ -129,6 +129,18 @@ impl CurveEditor {
         self.flat_position().map(|i| self.points[i].volt_mv())
     }
 
+    /// Krzywa wyrównana od punktu, którego zegaru punkty o wyższym napięciu nie
+    /// osiągną, bo sterownik nie pozwala obniżyć punktu o więcej niż granica
+    /// offsetu: (napięcie pierwszego takiego punktu mV, najniższy zegar, do
+    /// którego zejdzie MHz, zegar płaskiej części MHz). Karta sięgnie wtedy po
+    /// wyższe napięcie.
+    pub fn unreachable_flat(&self) -> Option<(f32, f32, f32)> {
+        let pos = self.flat_position()?;
+        let target = self.points[pos].freq_mhz();
+        let lowest = |p: &EditPoint| (p.base_khz + delta_range().0 as i64) as f32 / 1000.0;
+        self.points[pos + 1..].iter().find(|p| lowest(p) > target + 1.0).map(|p| (p.volt_mv(), lowest(p), target))
+    }
+
     /// Najwyższy zegar krzywej po edycji (MHz) - sufit na czas jej zapisu.
     pub fn target_max_mhz(&self) -> Option<f32> {
         self.points.iter().map(|p| p.freq_mhz()).reduce(f32::max)
@@ -501,5 +513,31 @@ impl CurveEditor {
                     );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod flat_tests {
+    use super::*;
+
+    fn point(index: usize, mv: u32, base_mhz: i64, delta_mhz: i32) -> EditPoint {
+        EditPoint { index, volt_uv: mv * 1000, base_khz: base_mhz * 1000, applied_khz: 0, delta_khz: delta_mhz * 1000 }
+    }
+
+    #[test]
+    fn warns_when_points_above_cannot_reach_the_flat_clock() {
+        let mut c = CurveEditor::default();
+        // Płasko od 700 mV na 900 MHz: punkt 1100 mV ma fabrycznie 3000 MHz i
+        // nawet przy największej dozwolonej obniżce nie zejdzie do 900.
+        c.points = vec![point(0, 700, 800, 100), point(1, 900, 2000, -1000), point(2, 1100, 3000, -1000)];
+        c.flat_from = Some(0);
+        let (mv, lowest, target) = c.unreachable_flat().unwrap();
+        assert_eq!((mv, target), (900.0, 900.0));
+        assert!(lowest > 900.0);
+        // Rozsądna krzywa (płasko od 900 mV na 2600 MHz) - bez ostrzeżenia.
+        c.points = vec![point(0, 900, 2400, 200), point(1, 1000, 2900, -300), point(2, 1100, 3000, -400)];
+        assert_eq!(c.unreachable_flat(), None);
+        c.flat_from = None;
+        assert_eq!(c.unreachable_flat(), None);
     }
 }

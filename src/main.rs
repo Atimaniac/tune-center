@@ -79,6 +79,7 @@ mod repair;
 mod game_overrides;
 mod whea;
 mod profile_log;
+mod driver_issues;
 #[cfg(windows)]
 mod wifi;
 mod hw;
@@ -410,6 +411,7 @@ struct App {
     hwtest: hwtest::HwTest,
     whea: whea::Panel,
     profile_crashes: profile_log::Panel,
+    driver_issues: driver_issues::Panel,
     osd: osd::Osd,
     /// Drugi ekran: serwer odczytów dla tabletu po USB.
     companion: companion::Companion,
@@ -597,6 +599,7 @@ impl App {
             hwtest: hwtest::HwTest::default(),
             whea: whea::Panel::default(),
             profile_crashes: profile_log::Panel::default(),
+            driver_issues: driver_issues::Panel::default(),
             repair: Default::default(),
             chain_check: Default::default(),
             auto_tune: Default::default(),
@@ -1956,6 +1959,7 @@ impl eframe::App for App {
                             let irq_panel = &mut self.dpc.irq;
                             let whea = &mut self.whea;
                             let profile_crashes = &mut self.profile_crashes;
+                            let driver_issues = &mut self.driver_issues;
                             let repair = &mut self.repair;
                             let chain_check = &mut self.chain_check;
                             self.tune.ui(ui, elevated, &mut |ui| {
@@ -2101,6 +2105,8 @@ impl eframe::App for App {
                                 whea.ui(ui);
                                 // Awarie przypisane do profilu karty i procesora.
                                 profile_crashes.ui(ui);
+                                // Znane problemy zainstalowanego sterownika NVIDIA (NvidiaWatch).
+                                driver_issues.ui(ui);
                                 // Ustawienia zmienione przez cudze paczki poprawek.
                                 repair.ui(ui, elevated);
                                 // Sprzęt i połączenia: pad, ekran, dźwięk, tryb zasilania.

@@ -9,6 +9,17 @@ zainstalowanego programu); tekst GPL-3.0 jest w pliku `LICENSE`.
 
 ## Dołączane bez zmian
 
+### NvidiaWatch - dane o błędach sterowników
+
+- Źródło: https://github.com/indep-arg/NvidiaWatch (`docs/drivers.json`)
+- Autor: indep-arg, zebrane z informacji o wydaniu sterowników NVIDIA
+- Licencja: CC BY 4.0 (`licenses/NvidiaWatch-data-CC-BY-4.0.txt`,
+  https://creativecommons.org/licenses/by/4.0/)
+- Dołączone bez zmian jako `assets/nvidiawatch-drivers.json` (stan z
+  2026-12-20); przycisk *Aktualizuj listę* zastępuje je aktualnym plikiem spod
+  tego samego adresu. Służą do listy znanych problemów zainstalowanego
+  sterownika NVIDIA. Bez związku z NVIDIĄ ani autorem i bez ich poparcia.
+
 ### PawnIO.Modules - IntelMSR.bin, RyzenSMU.bin, AMDFamily17.bin, SmbusI801.bin, SmbusPIIX4.bin, LpcIO.bin, Nvidia.bin
 
 - Źródło: https://github.com/namazso/PawnIO.Modules
@@ -162,6 +173,10 @@ parametry. Każdy plik ma notę praw autorskich projektu źródłowego.
 Z projektów w tej części nie skopiowano kodu; wzięto identyfikatory funkcji,
 układy struktur i numery poleceń.
 
+- green-curve (https://github.com/aufkrawall/green-curve, MIT, Copyright (c)
+  2026 aufkrawall): identyfikator i układ tabeli blokad klientów NVAPI
+  (`src/gpu/client_locks.rs`) oraz pomysł sufitu zegara rdzenia na czas
+  zapisu krzywej V/F.
 - ccminer (https://github.com/tpruvot/ccminer, GPL-3.0) i nvapi-rs
   (https://github.com/arcnmx/nvapi-rs, MIT, Copyright (c) 2017 arcnmx,
   `licenses/nvapi-rs-MIT.txt`): identyfikatory i układy struktur funkcji

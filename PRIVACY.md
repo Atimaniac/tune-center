@@ -44,6 +44,7 @@ only in memory.
 | NVIDIA driver check: about 30 seconds after startup and every 6 hours | `www.nvidia.com`, `gfwsl.geforce.com` | A request for the list of NVIDIA products, then the product identifier of your graphics card model and the Windows version family |
 | NVIDIA driver download: when you click install | `download.nvidia.com` | A request for the driver package |
 | Internet test: when you click *Start* under *Internet under load* (TUNE → Hardware tests) | `speed.cloudflare.com`, `1.1.1.1` (Cloudflare) | Download requests and zero-filled data sent up (up to 360 MB each way), with the header `User-Agent: TuneCenter`, plus ordinary pings |
+| Driver issue list update: when you click *Update the list* under *Known issues of driver* (TUNE → System) | `raw.githubusercontent.com` (repository `indep-arg/NvidiaWatch`) | A request for the file `docs/drivers.json`, with the header `User-Agent: TuneCenter` |
 | Installation, only for missing components | Microsoft `winget` sources | Requests to install or update PawnIO, if you select it |
 
 As with any internet connection, these servers see your IP address. The
