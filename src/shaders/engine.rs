@@ -141,13 +141,25 @@ pub fn quick(dir: &Path) -> Option<&'static str> {
     if dir.join("game").join("bin").join("win64").is_dir() && any(&|_, n| n.starts_with("shaders") && n.ends_with("_dir.vpk")) {
         return Some(Engine::Source2.name());
     }
+    // Unreal przed Unity: gra Unreal może mieć w podfolderze UnityPlayer.dll
+    // (dodatek, program uruchamiający) - folder Engine i paczki rozstrzygają.
+    if unreal_layout(dir, &entries) {
+        return Some(Engine::Unreal.name());
+    }
     if any(&|_, n| n == "unityplayer.dll") {
         return Some(Engine::Unity.name());
     }
-    let pak = |p: &Path, n: &str| {
-        n.ends_with(".ushaderbytecode") || (n.ends_with(".utoc") || n.ends_with(".pak")) && p.parent().is_some_and(|parent| name_of(parent) == "paks")
-    };
-    (dir.join("Engine").is_dir() && any(&pak)).then(|| Engine::Unreal.name())
+    None
+}
+
+/// Paczka Unreal: `.ushaderbytecode` albo `.utoc`/`.pak` w folderze `Paks`.
+fn is_unreal_pak(p: &Path, n: &str) -> bool {
+    n.ends_with(".ushaderbytecode") || (n.ends_with(".utoc") || n.ends_with(".pak")) && p.parent().is_some_and(|parent| name_of(parent) == "paks")
+}
+
+/// Układ gry Unreal: folder `Engine` w folderze gry i paczki Unreal.
+fn unreal_layout(dir: &Path, entries: &[(PathBuf, bool, u64)]) -> bool {
+    dir.join("Engine").is_dir() && entries.iter().any(|(p, is_dir, _)| !is_dir && is_unreal_pak(p, &name_of(p)))
 }
 
 /// Silnik gry, której plik .exe to `exe`: folder gry z listy (`game_dir`)
@@ -331,11 +343,13 @@ pub fn inspect(dir: &Path) -> Info {
         }
     }
 
-    // Unity: UnityPlayer.dll i folder *_Data.
+    // Unity: UnityPlayer.dll i folder *_Data. Nie w grze Unreal (folder Engine
+    // i paczki), która ma UnityPlayer.dll tylko w podfolderze dodatku.
     let unity_player = entries
         .iter()
         .find(|(p, d, _)| !d && name_of(p) == "unityplayer.dll")
-        .map(|(p, _, _)| p.parent().unwrap_or(dir).to_path_buf());
+        .map(|(p, _, _)| p.parent().unwrap_or(dir).to_path_buf())
+        .filter(|_| !unreal_layout(dir, &entries));
     if let Some(root) = unity_player {
         info.engine = Engine::Unity;
         if let Some(data) = std::fs::read_dir(&root)
@@ -673,11 +687,19 @@ mod tests {
         file("unreal/Engine/Binaries/Win64/x.dll");
         file("unreal/Game/Content/Paks/pakchunk0.pak");
         file("unreal/Game/Binaries/Win64/Game-Win64-Shipping.exe");
+        // Unreal z dodatkiem Unity w podfolderze (zgłoszenie #18).
+        file("ue5unity/Engine/Binaries/Win64/x.dll");
+        file("ue5unity/Game/Content/Paks/pakchunk0.utoc");
+        file("ue5unity/Game/Binaries/Win64/Game-Win64-Shipping.exe");
+        file("ue5unity/Game/Plugins/Tool/UnityPlayer.dll");
+        file("ue5unity/Game/Plugins/Tool/Tool_Data/globalgamemanagers");
         // Zwykły program.
         file("plain/app/tool.exe");
         assert_eq!(quick(&root.join("unity")), Some("Unity"));
         assert_eq!(quick(&root.join("unreal")), Some("Unreal Engine"));
         assert_eq!(quick(&root.join("plain")), None);
+        assert_eq!(quick(&root.join("ue5unity")), Some("Unreal Engine"));
+        assert!(inspect(&root.join("ue5unity")).engine == Engine::Unreal);
         // Gra spoza listy: szukanie w górę od pliku .exe.
         assert_eq!(quick_for_exe(&root.join("unreal/Game/Binaries/Win64/Game-Win64-Shipping.exe"), None), Some("Unreal Engine"));
         assert_eq!(quick_for_exe(&root.join("unity/Game.exe"), None), Some("Unity"));
