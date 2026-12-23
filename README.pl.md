@@ -1587,7 +1587,12 @@ jest wyłączony.
   nie działają. Temperatury procesora i płyty oraz wentylatory płyty wymagają
   PawnIO i uprawnień administratora.
 
-**Wgranie firmware** (raz, a potem po zmianach w folderze `firmware/panel`):
+**Gotowy firmware i instrukcja krok po kroku:
+[Tune Center ESP32 OSD](https://github.com/Atimaniac/tune-center-esp32-osd)** - wgrywanie
+przez przeglądarkę, bez instalowania narzędzi.
+
+**Wgranie firmware ze źródeł** (raz, a potem po zmianach w folderze
+`firmware/panel`):
 
 1. Zainstaluj sterownik USB CH340 (wch.cn) i
    [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/).

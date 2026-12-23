@@ -281,7 +281,9 @@ Windows and driver settings recommended by Microsoft, NVIDIA and hardware vendor
 - The whole screen turns red and names the component when the processor, graphics card, a drive, memory or the motherboard reaches 90 °C (the limit can be changed or turned off). The normal look returns 5 °C lower.
 - Read-only motherboard chips (e.g. Nuvoton NCT6683D) cannot be controlled, so without another fan the profile and speed buttons do nothing. CPU and motherboard temperatures and motherboard fans need PawnIO and administrator rights.
 
-Flashing the panel firmware (once, and again after changes in `firmware/panel`):
+**Ready-made firmware and a step-by-step guide: [Tune Center ESP32 OSD](https://github.com/Atimaniac/tune-center-esp32-osd)** – flashed from the browser, no tools to install.
+
+Building and flashing the panel firmware from source (once, and again after changes in `firmware/panel`):
 1. Install the CH340 USB driver (wch.cn) and [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/).
 2. Connect the panel and find its COM port in Device Manager (USB-SERIAL CH340K).
 3. Close Tune Center or turn the panel off in it – only one program can use the port.
