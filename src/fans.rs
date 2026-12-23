@@ -42,6 +42,10 @@ pub struct FansTab {
     games_open: bool,
     /// Pokazuj także złącza, na których nic się nie kręci.
     show_idle: bool,
+    /// Obroty z panelu na biurku (procenty): nakładane na profil, bez zapisu.
+    pub panel_manual: HashMap<String, f32>,
+    /// Profil, na który nałożono obroty z panelu.
+    panel_base: String,
 }
 
 /// Złącze wygląda na puste: brak odczytu obrotów albo zero. Wentylatory kart
@@ -65,7 +69,51 @@ impl FansTab {
             games_started: false,
             games_open: false,
             show_idle: false,
+            panel_manual: HashMap::new(),
+            panel_base: String::new(),
         }
+    }
+
+    /// Obroty wentylatora z panelu na biurku.
+    pub fn panel_set(&mut self, id: &str, pct: f32) {
+        self.panel_base = self.config.active.clone();
+        self.panel_manual.insert(id.to_owned(), pct.clamp(MIN_PCT, 100.0));
+        self.dirty = true;
+    }
+
+    /// Wysyła bieżące ustawienia do sterowania jeszcze raz.
+    pub fn reapply(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Koniec obrotów z panelu: wracają ustawienia profilu.
+    pub fn panel_clear(&mut self) {
+        if !self.panel_manual.is_empty() {
+            self.panel_manual.clear();
+            self.dirty = true;
+        }
+    }
+
+    /// Profil wybrany na panelu: globalny i aktywny od razu, także w grze.
+    pub fn panel_profile(&mut self, name: &str) {
+        if !self.config.profiles.contains_key(name) {
+            return;
+        }
+        self.panel_clear();
+        self.config.global_profile = name.to_owned();
+        self.config.active = name.to_owned();
+        self.dirty = true;
+    }
+
+    /// Ustawienia do sterowania: aktywny profil z nałożonymi obrotami z panelu.
+    fn effective(&self) -> crate::config::Fans {
+        let mut fans = self.config.fans().clone();
+        for (id, pct) in &self.panel_manual {
+            let cfg = fans.entry(id.clone()).or_default();
+            cfg.mode = Mode::Manual;
+            cfg.manual = *pct;
+        }
+        fans
     }
 
     /// Reguły dla obserwatora: gry z przypisanym istniejącym profilem.
@@ -135,12 +183,15 @@ impl FansTab {
     /// Wywoływane w każdej klatce, niezależnie od otwartej zakładki.
     pub fn tick(&mut self, backend: Option<&Backend>, gpu_fans: Option<&crate::gpu_fans::GpuFans>) {
         self.apply_game();
+        if self.panel_base != self.config.active {
+            self.panel_clear();
+        }
         if self.dirty {
             if let Some(backend) = backend {
-                backend.set_fans(self.config.fans().clone());
+                backend.set_fans(self.effective());
             }
             if let Some(gpu_fans) = gpu_fans {
-                gpu_fans.set_config(self.config.fans().clone());
+                gpu_fans.set_config(self.effective());
             }
             self.dirty = false;
             self.unsaved = true;
@@ -566,6 +617,8 @@ impl FansTab {
 
                             let cfg = self.config.fans_mut().entry(fan.id.clone()).or_default();
                             if fan_card(ui, fan, cfg, &snap.temps, angle) {
+                                // Zmiana w oknie jest nowsza niż ta z panelu.
+                                self.panel_manual.remove(&fan.id);
                                 self.dirty = true;
                             }
                         }

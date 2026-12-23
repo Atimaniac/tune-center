@@ -25,7 +25,7 @@ pub mod logitech;
 pub mod mystic;
 pub mod nv_illum;
 pub mod polychrome;
-mod serial;
+pub mod serial;
 pub mod skydimo;
 
 use std::collections::BTreeMap;

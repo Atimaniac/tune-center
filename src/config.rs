@@ -135,6 +135,9 @@ pub struct Config {
     /// Drugi ekran: odczyty dla tabletu lub telefonu (USB / przeglądarka).
     #[serde(default)]
     pub companion: crate::companion::Settings,
+    /// Panel na biurku: ekran ESP32 z dotykiem (USB).
+    #[serde(default)]
+    pub panel: crate::panel::Settings,
     /// Kopie przypisań przerwań sprzed przeniesienia dźwięku na inny rdzeń.
     #[serde(default)]
     pub irq_backup: Vec<crate::irq::Backup>,
@@ -246,6 +249,7 @@ impl Default for Config {
             sensors_slow_in_game: true,
             osd: Default::default(),
             companion: Default::default(),
+            panel: Default::default(),
             irq_backup: Vec::new(),
             check_updates: true,
             nv_driver_check: true,

@@ -1,0 +1,3 @@
+Fonty Inter (rsms.me/inter) i Audiowide (Astigmatic) sa na licencji SIL Open Font License 1.1:
+https://openfontlicense.org
+Teksty licencji: licenses/Inter-OFL-1.1.txt i licenses/Audiowide-OFL-1.1.txt

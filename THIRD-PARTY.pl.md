@@ -39,10 +39,21 @@ zainstalowanego programu); tekst GPL-3.0 jest w pliku `LICENSE`.
 
 - Pliki: `assets/Inter-Regular.ttf`, `assets/Inter-SemiBold.ttf` i
   `assets/Inter-BoldItalic.ttf` (Inter 4.1), wbudowane w `tunecenter.exe`.
-  To jedyna czcionka w programie.
+  To jedyna czcionka w programie. Firmware panelu na biurku też zawiera
+  bitmapy utworzone z Inter (`firmware/panel/src/f_text*.c`, `f_bold*.c`,
+  `f_num*.c`).
 - Źródło: https://github.com/rsms/inter
 - Copyright (c) 2016 The Inter Project Authors
 - Licencja: SIL Open Font License 1.1 (`licenses/Inter-OFL-1.1.txt`)
+
+### Audiowide (czcionka zakładek panelu na biurku)
+
+- Plik: `firmware/panel/src/f_tab15.c`, bitmapy utworzone z Audiowide. Używana
+  tylko w firmware panelu, nie w `tunecenter.exe`.
+- Źródło: https://fonts.google.com/specimen/Audiowide
+- Copyright (c) 2012, Brian J. Bonislawsky DBA Astigmatic (AOETI), with
+  Reserved Font Names "Audiowide"
+- Licencja: SIL Open Font License 1.1 (`licenses/Audiowide-OFL-1.1.txt`)
 
 ### Biblioteki Rust
 

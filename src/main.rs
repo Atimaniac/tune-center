@@ -34,6 +34,7 @@ mod bench;
 mod bench_tab;
 mod bridge;
 mod companion;
+mod panel;
 mod config;
 mod cpu;
 mod cpu_profiles;
@@ -415,6 +416,7 @@ struct App {
     osd: osd::Osd,
     /// Drugi ekran: serwer odczytów dla tabletu po USB.
     companion: companion::Companion,
+    panel: panel::Panel,
     repair: repair::Panel,
     /// Sprzęt i połączenia a opóźnienie (pady, ekran, dźwięk, tryb zasilania).
     chain_check: chain_check::Panel,
@@ -609,6 +611,7 @@ impl App {
                 osd::Osd::start(if demo { None } else { Some(osd_settings) }, move || ctx.request_repaint())
             },
             companion: companion::Companion::new(demo, elevated),
+            panel: panel::Panel::new(demo),
             power_plan: {
                 let ctx = cc.egui_ctx.clone();
                 power_plan::PowerPlan::start(plan_settings, demo, move || ctx.request_repaint())
@@ -1297,6 +1300,67 @@ fn about_card(ui: &mut egui::Ui, width: f32, title: &str, lines: &[&str]) {
     ui.add_space(12.0);
 }
 
+impl App {
+    /// Panel na biurku: polecenia z ekranu i nowe odczyty co sekundę.
+    fn panel_logic(&mut self, ctx: &egui::Context) {
+        let wake = ctx.clone();
+        self.panel.sync(&self.fans.config.panel, move || wake.request_repaint());
+        for command in self.panel.commands() {
+            match command {
+                panel::proto::Message::Profile(i) => {
+                    if let Some(name) = panel::profiles(&self.fans.config).get(i).cloned() {
+                        self.fans.panel_profile(&name);
+                    }
+                }
+                panel::proto::Message::Fan(i, pct) => {
+                    let id = self.fans.config.panel.fans.get(i).map(|f| f.id.clone()).unwrap_or_default();
+                    if let Some(min) = self.panel.fan_min(&id) {
+                        self.fans.panel_set(&id, pct.max(min) as f32);
+                    }
+                }
+                panel::proto::Message::Hello => {}
+            }
+        }
+        // Bez panelu nie ma jak zmienić jego obrotów - wraca profil.
+        if !self.panel.connected() {
+            self.fans.panel_clear();
+        }
+        if self.panel.due(&self.fans.config.panel) {
+            let raw = self.bridge.as_ref().ok().and_then(|b| b.state().0);
+            let snap = match &self.gpu_fans {
+                Some(g) => g.merge(raw),
+                None => raw.unwrap_or_default(),
+            };
+            let temps = sensors::tiles(&snap.temps, self.gpu.reading(), &self.disks.list());
+            let (rows, total) = self.meter.lock().map(|m| (m.rows(), Some(m.total().watts))).unwrap_or_default();
+            let input = companion::Input {
+                game: self.osd.live().map(|(name, data)| companion::Game { name, data }),
+                gpu: self.gpu.monitor(),
+                gpu_name: None,
+                cpu_temp: self.cpu_temp,
+                temps: &temps,
+                power: &rows,
+                power_total: total,
+                fans: &snap.fans,
+            };
+            let readings = companion::readings(&input, self.panel.seen());
+            let panel_temps = temps.iter().map(|t| (i18n::tr_dyn(t.title).to_owned(), t.value)).collect();
+            let gpu_usage = self.gpu.monitor().usage_pct.map(|v| v as f32);
+            let mut changed = self.panel.publish(&mut self.fans.config, &self.fans.panel_manual, panel::Input { readings, gpu_usage, fans: &snap.fans, temps: panel_temps });
+            if panel::fill_sources(&mut self.fans.config, &snap.temps) {
+                self.fans.reapply();
+                changed = true;
+            }
+            if changed {
+                self.fans.config.save();
+            }
+        }
+        if self.panel.connected() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+}
+
 impl eframe::App for App {
     /// Praca niezwiązana z rysowaniem. eframe woła to przed każdym `ui`,
     /// a gdy okno jest ukryte w zasobniku - zamiast `ui`, po każdym
@@ -1334,7 +1398,7 @@ impl eframe::App for App {
             if self.companion.sync(&mut self.fans.config.companion) {
                 self.fans.config.save();
             }
-            self.osd.set_remote(self.companion.active());
+            self.osd.set_remote(self.companion.active() || self.panel.wants_fps(&self.fans.config.panel));
             if self.osd.tick(&mut self.fans.config.osd, &mut self.fps, sensors, self.elevated) {
                 self.fans.config.save();
             }
@@ -1369,6 +1433,7 @@ impl eframe::App for App {
         if self.companion.active() && tray::window_hidden() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        self.panel_logic(ctx);
         // Bez procesu czujników licznik energii prowadzi sam interfejs,
         // z samego odczytu karty graficznej.
         if self.bridge.is_err() && now.duration_since(self.meter_tick) >= Duration::from_secs(1) {
@@ -1927,13 +1992,19 @@ impl eframe::App for App {
                         5 => {
                             let nvidia = !matches!(shaders::vendor(), Some(shaders::Vendor::Amd) | Some(shaders::Vendor::Intel));
                             let c = &mut self.fans.config;
-                            if self.osd.ui(ui, &mut c.osd, nvidia, self.elevated) {
-                                c.save();
-                            }
-                            ui.add_space(12.0);
-                            if self.companion.ui(ui, &mut c.companion) {
-                                c.save();
-                            }
+                            egui::ScrollArea::vertical().id_salt("osd_page").auto_shrink([false, false]).show(ui, |ui| {
+                                if self.osd.ui(ui, &mut c.osd, nvidia, self.elevated) {
+                                    c.save();
+                                }
+                                ui.add_space(12.0);
+                                if self.companion.ui(ui, &mut c.companion) {
+                                    c.save();
+                                }
+                                ui.add_space(12.0);
+                                if self.panel.ui(ui, c) {
+                                    c.save();
+                                }
+                            });
                         }
                         3 => {
                             let c = &mut self.fans.config;

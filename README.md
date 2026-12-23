@@ -275,6 +275,21 @@ Windows and driver settings recommended by Microsoft, NVIDIA and hardware vendor
 
 **Second screen – a tablet or phone over USB** (at the bottom of the OSD page, off by default) – the program shares its readings (FPS, 1% low, hitches, DLSS, NVIDIA Reflex, temperatures, power, clocks, fans) with an Android device connected by a cable. The server listens on this computer only (127.0.0.1); the program sets `adb reverse` on connected devices itself, so no Wi-Fi is needed. It needs `adb.exe` (Android SDK Platform Tools – the `platform-tools` folder next to the program or in PATH) and USB debugging on the tablet. On the tablet: the Tune Center Screen app (`android/` folder) or a browser at `http://localhost:47800/`. What to show is chosen on the device. Frames are measured even without the overlay, only while a device is connected.
 
+**Desk panel – a 5" ESP32 touch screen over USB** (at the bottom of the OSD page, off by default) – a separate screen for the desk: Elecrow CrowPanel Advance 5.0 (ESP32-S3, 800×480).
+- Two large readings with a chart and four small ones; the readings, custom labels and warning limits are chosen on the OSD page.
+- Touch changes the fan profile (three buttons) and the speed of three fans. Speeds set on the screen do not change the saved profiles and are meant to last only until the profile changes, the screen is unplugged or the program closes. **Fan control from the panel has not been tested on hardware yet** – check the speeds in the FAN tab after first use.
+- The whole screen turns red and names the component when the processor, graphics card, a drive, memory or the motherboard reaches 90 °C (the limit can be changed or turned off). The normal look returns 5 °C lower.
+- Read-only motherboard chips (e.g. Nuvoton NCT6683D) cannot be controlled, so without another fan the profile and speed buttons do nothing. CPU and motherboard temperatures and motherboard fans need PawnIO and administrator rights.
+
+Flashing the panel firmware (once, and again after changes in `firmware/panel`):
+1. Install the CH340 USB driver (wch.cn) and [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/).
+2. Connect the panel and find its COM port in Device Manager (USB-SERIAL CH340K).
+3. Close Tune Center or turn the panel off in it – only one program can use the port.
+4. In the repository folder run, with your own port: `pio run -d firmware/panel -t upload --upload-port COM5`. The first build downloads the ESP32 tools and takes a few minutes.
+5. Start Tune Center and turn on **Use the panel** on the OSD page.
+
+The screen can be checked without the program: `python firmware/panel/symulator.py COM5` (needs `pyserial`) sends sample data; add `--alarm` to see the red look.
+
 ### BENCH
 Single-thread and multi-thread CPU score (10 s each, own scale for before/after comparisons on the same PC) with the highest CPU temperature and power during the test. The CPU and the graphics card each have their own history of the last 10 results.
 

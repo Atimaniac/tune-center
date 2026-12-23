@@ -1565,6 +1565,49 @@ pełnym ekranie (starsze gry) nie jest widoczna. Po przejściu do innego okna
   na urządzeniu. Klatki są mierzone także bez nakładki, tylko gdy urządzenie
   jest połączone.
 
+### Panel na biurku - ekran ESP32 5" (USB)
+
+Osobny ekran dotykowy na biurko: Elecrow CrowPanel Advance 5.0 (ESP32-S3,
+800x480), podłączony kablem USB. Włącza się go na dole strony OSD, domyślnie
+jest wyłączony.
+
+- **Odczyty**: dwa duże pola z wykresem i cztery małe. Co pokazać, własny
+  podpis i próg ostrzeżenia wybiera się na stronie OSD.
+- **Wentylatory i profile**: dotykiem można zmienić profil wentylatorów
+  (trzy przyciski) i obroty trzech wentylatorów. Obroty ustawione na ekranie
+  nie zmieniają zapisanych profili i mają działać tylko do zmiany profilu,
+  odłączenia ekranu albo zamknięcia programu. **Sterowanie wentylatorami
+  z panelu nie było jeszcze sprawdzone na sprzęcie** - po pierwszym użyciu
+  sprawdź obroty w zakładce FAN.
+- **Czerwony ekran**: gdy procesor, karta graficzna, dysk, pamięć albo płyta
+  osiągnie 90 °C (próg można zmienić albo wyłączyć), cały ekran robi się
+  czerwony i podaje nazwę podzespołu. Zwykły wygląd wraca 5 °C niżej.
+- **Ograniczenia**: układów płyty tylko do odczytu (np. Nuvoton NCT6683D) nie
+  da się sterować, więc bez innego wentylatora przyciski profili i obrotów
+  nie działają. Temperatury procesora i płyty oraz wentylatory płyty wymagają
+  PawnIO i uprawnień administratora.
+
+**Wgranie firmware** (raz, a potem po zmianach w folderze `firmware/panel`):
+
+1. Zainstaluj sterownik USB CH340 (wch.cn) i
+   [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/).
+2. Podłącz panel i sprawdź numer portu COM w Menedżerze urządzeń
+   (USB-SERIAL CH340K).
+3. Zamknij Tune Center albo wyłącz w nim panel - port może mieć otwarty tylko
+   jeden program.
+4. W folderze repozytorium uruchom, wpisując swój port:
+
+   ```
+   pio run -d firmware/panel -t upload --upload-port COM5
+   ```
+
+   Pierwsze budowanie pobiera narzędzia ESP32 i trwa kilka minut.
+5. Uruchom Tune Center i zaznacz **Używaj panelu** na stronie OSD.
+
+Ekran można sprawdzić bez programu: `python firmware/panel/symulator.py COM5`
+(wymaga `pyserial`) wysyła przykładowe dane, a z opcją `--alarm` pokazuje też
+czerwony wygląd.
+
 ### NVIDIA Reflex w OSD
 
 Wiersz REFLEX, rozpoznawany po znacznikach, które gra wysyła do systemu (do gry nic nie jest wstrzykiwane): `1` to zwykły Reflex, `2 Frame Warp` pokazuje się tylko wtedy, gdy Reflex 2 Frame Warp faktycznie pracuje, `brak` - gra nie wysyła znaczników. Obok jest wersja biblioteki Streamline, którą gra naprawdę uruchamia. Gra wysyła znaczniki także przy Reflex wyłączonym w jej opcjach, więc `1` znaczy, że gra ma Reflex.

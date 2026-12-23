@@ -19,3 +19,6 @@ oled-fix.json
 # Notatki robocze (tylko lokalnie)
 /CLAUDE.md
 /TUNE-CENTER-HANDOFF.md
+
+# Firmware panelu: wyniki PlatformIO
+/firmware/panel/.pio/

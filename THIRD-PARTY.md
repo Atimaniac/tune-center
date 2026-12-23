@@ -37,10 +37,21 @@ installed program); the GPL-3.0 text is in `LICENSE`.
 
 - Files: `assets/Inter-Regular.ttf`, `assets/Inter-SemiBold.ttf` and
   `assets/Inter-BoldItalic.ttf` (Inter 4.1), embedded in `tunecenter.exe`.
-  It is the only font in the program.
+  It is the only font in the program. The desk panel firmware also contains
+  bitmaps made from Inter (`firmware/panel/src/f_text*.c`, `f_bold*.c`,
+  `f_num*.c`).
 - Source: https://github.com/rsms/inter
 - Copyright (c) 2016 The Inter Project Authors
 - License: SIL Open Font License 1.1 (`licenses/Inter-OFL-1.1.txt`)
+
+### Audiowide (desk panel tab font)
+
+- File: `firmware/panel/src/f_tab15.c`, bitmaps made from Audiowide. Used only
+  in the desk panel firmware, not in `tunecenter.exe`.
+- Source: https://fonts.google.com/specimen/Audiowide
+- Copyright (c) 2012, Brian J. Bonislawsky DBA Astigmatic (AOETI), with
+  Reserved Font Names "Audiowide"
+- License: SIL Open Font License 1.1 (`licenses/Audiowide-OFL-1.1.txt`)
 
 ### Rust libraries
 
