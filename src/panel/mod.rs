@@ -27,6 +27,8 @@ use proto::{Data, FanSlot, Lines, Message, FANS, PROFILES, SLOTS};
 const VID: u16 = 0x1A86;
 const PID: u16 = 0x7522;
 const BAUD: u32 = 115_200;
+/// Góra wykresu mocy z gniazdka: cały zestaw bierze więcej niż sama karta.
+const PLUG_MAX_W: f32 = 800.0;
 /// Najniższe obroty wentylatora karty do wybrania na panelu.
 const GPU_MIN: u32 = 30;
 
@@ -256,6 +258,7 @@ impl Panel {
                 unit: e.map(|e| e.unit.clone()).unwrap_or_default(),
                 decimals: e.map_or(0, |e| e.decimals),
                 warn: x.warn,
+                max: (x.id == "plug.power").then_some(PLUG_MAX_W),
                 fan: (i < 2).then(|| fan_for(&x.id, &on_screen)).flatten(),
             }
         });
@@ -608,6 +611,7 @@ fn entries(readings: Vec<(Metric, serde_json::Value)>, cpu_load: Option<f32>) ->
             let short = match m.id.as_str() {
                 "cpu.temp" | "gpu.temp" => m.group.clone(),
                 "gpu.mem_used" => "VRAM".to_owned(),
+                "plug.power" => m.group.clone(),
                 _ if part => format!("{} {}", m.group, m.label.to_lowercase()),
                 _ => m.label.clone(),
             };

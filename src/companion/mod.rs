@@ -58,6 +58,8 @@ pub struct Input<'a> {
     /// Wiersze zakładki POWER i suma.
     pub power: &'a [crate::power::Row],
     pub power_total: Option<f32>,
+    /// Moc zmierzona w gniazdku Tuya (cały zestaw, nie suma podzespołów).
+    pub plug_w: Option<f32>,
     pub fans: &'a [crate::bridge::Fan],
 }
 
@@ -147,6 +149,7 @@ pub fn readings(input: &Input, seen: &mut HashSet<String>) -> Vec<(Metric, Value
         always(&mut out, Metric::number(&id, &named(r.title, &r.hw), power, "W", 0), num(Some(r.watts)));
     }
     optional(&mut out, seen, Metric::number("power.total", tr("Razem", "Total"), power, "W", 0), num(input.power_total.filter(|w| *w > 0.0)));
+    optional(&mut out, seen, Metric::number("plug.power", tr("Moc", "Power"), tr("Gniazdko", "Wall plug"), "W", 0), num(input.plug_w));
     let fans = tr("Wentylatory", "Fans");
     for f in input.fans {
         let id = format!("fan.{}", slug(&f.id));
@@ -475,7 +478,7 @@ mod tests {
     use super::*;
 
     fn input<'a>(gpu: &'a crate::gpu::backend::Monitor, game: Option<Game<'a>>, temps: &'a [crate::sensors::Tile]) -> Input<'a> {
-        Input { game, gpu, gpu_name: Some("RTX 4070"), cpu_temp: Some(70.4), temps, power: &[], power_total: None, fans: &[] }
+        Input { game, gpu, gpu_name: Some("RTX 4070"), cpu_temp: Some(70.4), temps, power: &[], power_total: None, plug_w: None, fans: &[] }
     }
 
     #[test]
@@ -506,5 +509,12 @@ mod tests {
         gpu.hotspot_c = None;
         let third = readings(&input(&gpu, None, &temps), &mut seen);
         assert_eq!(value(&third, "gpu.hotspot"), Some(Value::Null));
+
+        // Gniazdko: na liście dopiero po pierwszym odczycie, bez połączenia null.
+        assert_eq!(value(&third, "plug.power"), None);
+        let plug = readings(&Input { plug_w: Some(312.0), ..input(&gpu, None, &temps) }, &mut seen);
+        assert_eq!(value(&plug, "plug.power"), Some(json!(312.0)));
+        let lost = readings(&input(&gpu, None, &temps), &mut seen);
+        assert_eq!(value(&lost, "plug.power"), Some(Value::Null));
     }
 }

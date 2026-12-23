@@ -1572,7 +1572,9 @@ Osobny ekran dotykowy na biurko: Elecrow CrowPanel Advance 5.0 (ESP32-S3,
 jest wyłączony.
 
 - **Odczyty**: dwa duże pola z wykresem i cztery małe. Co pokazać, własny
-  podpis i próg ostrzeżenia wybiera się na stronie OSD.
+  podpis i próg ostrzeżenia wybiera się na stronie OSD. Na liście jest też
+  moc z gniazdka Tuya sparowanego w zakładce POWER (cały zestaw podłączony do
+  gniazdka); zmienia się rzadziej niż temperatury.
 - **Wentylatory i profile**: dotykiem można zmienić profil wentylatorów
   (trzy przyciski) i obroty trzech wentylatorów. Obroty ustawione na ekranie
   nie zmieniają zapisanych profili i mają działać tylko do zmiany profilu,

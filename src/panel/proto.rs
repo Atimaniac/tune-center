@@ -21,6 +21,8 @@ pub struct Slot {
     pub decimals: u8,
     /// Od tej wartości liczba jest bursztynowa.
     pub warn: Option<f32>,
+    /// Góra wykresu; `None` - według jednostki.
+    pub max: Option<f32>,
     /// Numer wentylatora pokazywanego przy dużym polu.
     pub fan: Option<usize>,
 }
@@ -71,6 +73,7 @@ pub fn layout(slots: &[Slot; SLOTS], fans: &[FanSlot; FANS], profiles: &[String;
         .iter()
         .map(|s| {
             let (min, max) = range(&s.unit);
+            let max = s.max.unwrap_or(max);
             json!({
                 "label": s.label, "unit": s.unit, "dec": s.decimals, "warn": s.warn,
                 "fan": s.fan.map_or(-1, |f| f as i64), "min": min, "max": max,

@@ -35,6 +35,10 @@ pub struct Reading {
 }
 
 impl Reading {
+    fn power_now(&self) -> Option<f32> {
+        self.power_w.filter(|_| self.connected)
+    }
+
     /// Moc średnia z licznika energii i czas, z którego policzona: między
     /// pierwszym a ostatnim przyrostem z ostatnich 30 minut (licznik rośnie co
     /// 10 Wh i jest zgłaszany niezawodnie, w przeciwieństwie do mocy).
@@ -68,6 +72,12 @@ impl Live {
 
     pub fn reading(&self) -> Reading {
         self.reading.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// Moc z gniazdka (W), dopóki jest z nim połączenie; po jego utracie
+    /// `None`, żeby inne ekrany nie pokazywały starej wartości jako bieżącej.
+    pub fn power_w(&self) -> Option<f32> {
+        self.reading.lock().ok().and_then(|r| r.power_now())
     }
 
     pub fn paired(&self) -> Option<Paired> {
@@ -250,6 +260,14 @@ mod tests {
         let other = protocol::Message { cmd: STATUS, json: r#"{"dps":{"19":1110},"cid":"c2"}"#.into() };
         assert!(!apply(&p, &other, &r));
         assert_eq!(r.lock().unwrap().power_w, Some(80.0));
+    }
+
+    #[test]
+    fn power_is_current_only_while_connected() {
+        let mut r = Reading { power_w: Some(312.0), connected: true, ..Default::default() };
+        assert_eq!(r.power_now(), Some(312.0));
+        r.connected = false;
+        assert_eq!(r.power_now(), None);
     }
 
     #[test]

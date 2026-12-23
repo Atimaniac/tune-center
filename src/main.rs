@@ -1341,6 +1341,7 @@ impl App {
                 temps: &temps,
                 power: &rows,
                 power_total: total,
+                plug_w: self.tuya.live.power_w(),
                 fans: &snap.fans,
             };
             let readings = companion::readings(&input, self.panel.seen());
@@ -1424,6 +1425,7 @@ impl eframe::App for App {
                 temps: &temps,
                 power: &rows,
                 power_total: total,
+                plug_w: self.tuya.live.power_w(),
                 fans: snap.as_ref().map(|s| s.fans.as_slice()).unwrap_or(&[]),
             };
             self.companion.publish(&input);
