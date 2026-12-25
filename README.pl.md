@@ -1633,6 +1633,27 @@ Ekran można sprawdzić bez programu: `python firmware/panel/symulator.py COM5`
 (wymaga `pyserial`) wysyła przykładowe dane, a z opcją `--alarm` pokazuje też
 czerwony wygląd.
 
+### Pip-Boy 3000 Mk V (USB)
+
+Odczyty na ekranie repliki Pip-Boya firmy The Wand Company, w jego stylu.
+Włącza się to na dole strony OSD, domyślnie jest wyłączone.
+
+- **Zakładki**, zmieniane górnym pokrętłem: GRA (FPS, 1% low, temperatura
+  i użycie procesora i karty), KARTA i SYSTEM (do sześciu odczytów na każdej,
+  wybieranych na stronie OSD). W stopce są dwa wybrane odczyty i godzina.
+  Klatki są mierzone tak jak dla nakładki, także gdy jest ukryta, i wymagają
+  uprawnień administratora.
+- **Podłączenie**: podłącz Pip-Boya kablem USB, włącz go i zaznacz **Używaj
+  Pip-Boya**; port program znajduje sam. Ekran programu zastępuje to, co
+  Pip-Boy akurat pokazuje.
+- **Powrót do menu**: wciśnij lewe pokrętło. Odczyty wracają po ponownym
+  podłączeniu kabla albo po naciśnięciu **Pokaż na Pip-Boyu**. Zamknięcie Tune
+  Center też przywraca menu, a gdy program przerwie pracę nagle, po 5 sekundach
+  pojawia się napis „BRAK SYGNALU”.
+- **Ograniczenia**: ekran działa tylko w pamięci Pip-Boya, na jego kartę SD
+  i do firmware nic nie jest zapisywane. Sprawdzone na firmware 1.24. Czcionki
+  Pip-Boya nie mają polskich liter, więc nazwy są bez ogonków.
+
 ### NVIDIA Reflex w OSD
 
 Wiersz REFLEX, rozpoznawany po znacznikach, które gra wysyła do systemu (do gry nic nie jest wstrzykiwane): `1` to zwykły Reflex, `2 Frame Warp` pokazuje się tylko wtedy, gdy Reflex 2 Frame Warp faktycznie pracuje, `brak` - gra nie wysyła znaczników. Obok jest wersja biblioteki Streamline, którą gra naprawdę uruchamia. Gra wysyła znaczniki także przy Reflex wyłączonym w jej opcjach, więc `1` znaczy, że gra ma Reflex.

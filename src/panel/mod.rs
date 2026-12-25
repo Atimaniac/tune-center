@@ -125,15 +125,15 @@ struct Shared {
 }
 
 /// Odczyt z ostatniej publikacji, do listy wyboru.
-struct Entry {
-    id: String,
+pub(crate) struct Entry {
+    pub id: String,
     /// Podpis na ekranie, np. "GPU".
-    short: String,
+    pub short: String,
     /// Pełna nazwa na liście, np. "GPU: Temperatura (°C)".
-    full: String,
-    unit: String,
-    decimals: u8,
-    value: Option<f32>,
+    pub full: String,
+    pub unit: String,
+    pub decimals: u8,
+    pub value: Option<f32>,
 }
 
 /// To, co panel dostaje z programu.
@@ -601,7 +601,7 @@ fn fan_for(id: &str, fans: &[Option<&Fan>; FANS]) -> Option<usize> {
 }
 
 /// Odczyty liczbowe z `companion` w postaci dla panelu.
-fn entries(readings: Vec<(Metric, serde_json::Value)>, cpu_load: Option<f32>) -> Vec<Entry> {
+pub(crate) fn entries(readings: Vec<(Metric, serde_json::Value)>, cpu_load: Option<f32>) -> Vec<Entry> {
     let mut list: Vec<Entry> = readings
         .into_iter()
         .filter(|(m, _)| matches!(m.kind, crate::companion::server::Kind::Number))
@@ -640,13 +640,13 @@ fn overheated(temps: &[(String, f32)], limit: Option<f32>, was_on: bool) -> Opti
 
 /// Użycie procesora z różnicy czasów systemowych (GetSystemTimes).
 #[derive(Default)]
-struct CpuLoad {
+pub(crate) struct CpuLoad {
     last: Option<(u64, u64)>,
 }
 
 impl CpuLoad {
     /// Procent od poprzedniego odczytu; pierwszy odczyt nie ma z czym porównać.
-    fn read(&mut self) -> Option<f32> {
+    pub fn read(&mut self) -> Option<f32> {
         let now = system_times()?;
         let (idle, total) = self.last.replace(now).map(|(i, t)| (now.0.saturating_sub(i), now.1.saturating_sub(t)))?;
         (total > 0).then(|| (100.0 * (1.0 - idle as f32 / total as f32)).clamp(0.0, 100.0))

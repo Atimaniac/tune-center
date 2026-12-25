@@ -138,6 +138,9 @@ pub struct Config {
     /// Panel na biurku: ekran ESP32 z dotykiem (USB).
     #[serde(default)]
     pub panel: crate::panel::Settings,
+    /// Pip-Boy 3000 Mk V jako ekran z odczytami (USB).
+    #[serde(default)]
+    pub pipboy: crate::pipboy::Settings,
     /// Kopie przypisań przerwań sprzed przeniesienia dźwięku na inny rdzeń.
     #[serde(default)]
     pub irq_backup: Vec<crate::irq::Backup>,
@@ -250,6 +253,7 @@ impl Default for Config {
             osd: Default::default(),
             companion: Default::default(),
             panel: Default::default(),
+            pipboy: Default::default(),
             irq_backup: Vec::new(),
             check_updates: true,
             nv_driver_check: true,
