@@ -109,6 +109,28 @@ mod sys {
 
 pub use sys::{active, plans};
 
+/// Nazwa aktywnego planu zasilania (do zapisu przy wynikach pomiarów).
+pub fn active_name() -> Option<String> {
+    let id = active()?;
+    plans().into_iter().find(|p| p.id.eq_ignore_ascii_case(&id)).map(|p| p.name).or(Some(id))
+}
+
+/// Plan, który program włączy na czas gry i testów (`None` - funkcja wyłączona).
+static GAME_PLAN: Mutex<Option<String>> = Mutex::new(None);
+
+/// Czeka, aż zacznie działać plan na czas gry - przełącznik sprawdza stan co
+/// 2 s, więc bez tego początek testu mierzyłby jeszcze poprzedni plan.
+pub fn wait_for_game_plan(limit: Duration, stop: &std::sync::atomic::AtomicBool) {
+    let Some(plan) = GAME_PLAN.lock().ok().and_then(|p| p.clone()) else { return };
+    let start = Instant::now();
+    while start.elapsed() < limit && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if active().is_none_or(|a| a.eq_ignore_ascii_case(&plan)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Ustawienia funkcji (z pliku ustawień programu).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
@@ -641,6 +663,9 @@ impl PowerPlan {
                     Ok(g) => (g.settings.clone(), g.quit),
                     Err(_) => break,
                 };
+                if let Ok(mut p) = GAME_PLAN.lock() {
+                    *p = (settings.enabled && !dry && !settings.game.is_empty() && !quit).then(|| settings.game.clone());
+                }
                 if quit {
                     crate::bridge::SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
                     // Gra działająca dalej bez programu ma znów wszystkie rdzenie.
