@@ -108,6 +108,7 @@ impl BenchTab {
                     threads: state.threads,
                     temp_max: state.max_temp,
                     whea: state.whea.clone(),
+                    plan: state.plan.clone(),
                 },
             );
             h.cpu.truncate(HISTORY);
@@ -271,6 +272,11 @@ impl BenchTab {
                 P::Unpacking { done, total } if *total > 0 => crate::trf!("Rozpakowywanie: {:.1} z {:.1} GB", "Unpacking: {:.1} of {:.1} GB", gb(*done), gb(*total)),
                 P::Unpacking { .. } => tr("Rozpakowywanie...", "Unpacking...").to_owned(),
                 P::Ready => tr("Gotowy.", "Ready.").to_owned(),
+                P::Running if s.warmup => tr(
+                    "Przebieg rozgrzewkowy (nie liczy się): po zmianie sterownika, Windows albo testu shadery kompilują się od nowa i zaniżają wynik. Właściwy test ruszy zaraz po nim.",
+                    "Warm-up run (not counted): after a driver, Windows or benchmark change the shaders compile anew and lower the score. The real test starts right after it.",
+                )
+                .to_owned(),
                 P::Running => tr("Test trwa w osobnym oknie. Nie używaj komputera w trakcie testu.", "The test is running in its own window. Don't use the PC during the test.").to_owned(),
                 P::Done => match s.result.as_ref() {
                     Some(r) => crate::trf!("Zakończony. {}", "Finished. {}", tunemark::Mode::of(r.ray_tracing, r.ray_tracing_supported).describe()),
@@ -466,16 +472,19 @@ fn cpu_history(ui: &mut egui::Ui, list: &mut Vec<Record>, w: f32, min_h: f32) ->
             return;
         }
         // Wyniki z błędem sprzętowym (WHEA) nie są brane pod uwagę jako najlepsze.
-        let best_s = list.iter().filter(|r| r.whea.is_none()).map(|r| r.single).fold(0.0, f64::max);
-        let best_m = list.iter().filter(|r| r.whea.is_none()).map(|r| r.multi).fold(0.0, f64::max);
+        // Najlepszy wynik osobno dla każdego planu zasilania - plan potrafi
+        // zmienić wynik jednego wątku o kilkadziesiąt procent.
+        let best = |plan: &Option<String>, score: fn(&Record) -> f64| list.iter().filter(|r| r.whea.is_none() && r.plan == *plan).map(score).fold(0.0, f64::max);
         egui::ScrollArea::vertical().id_salt("bench_cpu_history_scroll").max_height((min_h - 60.0).max(160.0)).show(ui, |ui| {
-            egui::Grid::new("bench_cpu_history").num_columns(4).spacing([28.0, 5.0]).striped(true).show(ui, |ui| {
-                column_titles(ui, &[tr("Data", "Date"), tr("Wynik (Single)", "Score (Single)"), tr("Wynik (Multi)", "Score (Multi)"), tr("Maks. temp.", "Max temp.")]);
+            egui::Grid::new("bench_cpu_history").num_columns(5).spacing([28.0, 5.0]).striped(true).show(ui, |ui| {
+                column_titles(ui, &[tr("Data", "Date"), tr("Wynik (Single)", "Score (Single)"), tr("Wynik (Multi)", "Score (Multi)"), tr("Maks. temp.", "Max temp."), tr("Plan zasilania", "Power plan")]);
                 for r in list.iter() {
                     ui.label(RichText::new(&r.when).size(12.5));
-                    score_cell(ui, best_mark(r.single, best_s), r.whea.as_deref());
-                    score_cell(ui, best_mark(r.multi, best_m), r.whea.as_deref());
+                    score_cell(ui, best_mark(r.single, best(&r.plan, |r| r.single)), r.whea.as_deref());
+                    score_cell(ui, best_mark(r.multi, best(&r.plan, |r| r.multi)), r.whea.as_deref());
                     ui.label(RichText::new(r.temp_max.map_or("-".to_owned(), |t| format!("{t:.0} °C"))).size(12.5));
+                    ui.label(RichText::new(r.plan.as_deref().unwrap_or("-")).size(12.5))
+                        .on_hover_text(tr("Porównuj tylko wyniki z tego samego planu zasilania.", "Compare only results from the same power plan."));
                     ui.end_row();
                 }
             });

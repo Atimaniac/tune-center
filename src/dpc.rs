@@ -25,6 +25,34 @@ pub enum Kind {
 /// Progi, od których procedury są liczone osobno (µs).
 pub const SLOW_US: [f64; 4] = [100.0, 500.0, 1000.0, 2000.0];
 
+/// Przedziały histogramu: cztery na każde podwojenie czasu, od 1 µs do ponad 1 s.
+const BINS: usize = 84;
+
+/// Histogram czasów w skali logarytmicznej - percentyle bez pamiętania
+/// wszystkich próbek (pomiar bez limitu trwa godzinami).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hist([u32; BINS]);
+
+impl Default for Hist {
+    fn default() -> Self {
+        Self([0; BINS])
+    }
+}
+
+impl Hist {
+    fn bin(us: f64) -> usize {
+        if us <= 1.0 {
+            return 0;
+        }
+        ((us.log2() * 4.0).ceil() as usize).min(BINS - 1)
+    }
+
+    /// Górna granica przedziału (µs).
+    fn top(bin: usize) -> f64 {
+        2f64.powf(bin as f64 / 4.0)
+    }
+}
+
 /// Liczniki jednej procedury albo sterownika (czasy w mikrosekundach).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Times {
@@ -33,10 +61,27 @@ pub struct Times {
     pub total_us: f64,
     /// Ile razy procedura trwała co najmniej tyle, co kolejne progi `SLOW_US`.
     pub slow: [u64; SLOW_US.len()],
+    hist: Hist,
 }
 
 impl Times {
-    fn add(&mut self, us: f64) {
+    /// Czas, którego nie przekracza część `q` (0-1) wywołań. Zaokrąglony w górę
+    /// do przedziału histogramu (najwyżej o 19 %), nigdy ponad maksimum.
+    pub fn percentile(&self, q: f64) -> f64 {
+        let need = ((self.count as f64 * q).ceil() as u64).max(1);
+        let mut seen = 0u64;
+        for (i, n) in self.hist.0.iter().enumerate() {
+            seen += *n as u64;
+            if seen >= need {
+                return Hist::top(i).min(self.max_us);
+            }
+        }
+        self.max_us
+    }
+
+    pub(crate) fn add(&mut self, us: f64) {
+        let n = &mut self.hist.0[Hist::bin(us)];
+        *n = n.saturating_add(1);
         self.count += 1;
         self.total_us += us;
         self.max_us = self.max_us.max(us);
@@ -51,6 +96,9 @@ impl Times {
         self.max_us = self.max_us.max(o.max_us);
         for (n, more) in self.slow.iter_mut().zip(o.slow) {
             *n += more;
+        }
+        for (n, more) in self.hist.0.iter_mut().zip(o.hist.0) {
+            *n = n.saturating_add(more);
         }
     }
 
@@ -173,9 +221,11 @@ pub struct Report {
     pub isr_max_us: f64,
     pub over_1ms: u64,
     pub hard_faults: u64,
-    /// Opóźnienie wybudzenia wątku: największe i średnie.
-    pub wake_max_us: f64,
-    pub wake_avg_us: f64,
+    /// Opóźnienie wybudzenia wątku.
+    pub wake: Times,
+    /// Wszystkie DPC i wszystkie ISR razem.
+    pub dpc: Times,
+    pub isr: Times,
     /// Udział czasu DPC i ISR w czasie wszystkich rdzeni (%).
     pub busy_pct: f64,
     /// Udział czasu DPC i ISR w czasie każdego rdzenia (%), po numerze rdzenia.
@@ -185,7 +235,9 @@ pub struct Report {
     pub lost: u64,
 }
 
-/// Ocena wyniku: najdłuższa procedura i opóźnienie wybudzenia.
+/// Ocena wyniku. „Źle” wymaga powtarzających się długich procedur albo
+/// wolnych wybudzeń w 99. percentylu - pojedynczy skok w całym pomiarze to
+/// najwyżej „uwaga”.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Good,
@@ -194,11 +246,18 @@ pub enum Verdict {
 }
 
 impl Report {
+    /// Procedury od 1 ms powtarzają się: co najmniej 3 i nie rzadziej niż raz
+    /// na minutę.
+    pub fn repeated_1ms(&self) -> bool {
+        self.over_1ms >= 3 && self.over_1ms as f64 >= self.secs / 60.0
+    }
+
     pub fn verdict(&self) -> Verdict {
         let worst = self.dpc_max_us.max(self.isr_max_us);
-        if worst >= 1000.0 || self.wake_max_us >= 2000.0 {
+        let wake = self.wake.percentile(0.99);
+        if self.repeated_1ms() || wake >= 2000.0 {
             Verdict::Bad
-        } else if worst >= 500.0 || self.wake_max_us >= 1000.0 {
+        } else if worst >= 500.0 || wake >= 1000.0 || self.wake.max_us >= 2000.0 {
             Verdict::Fair
         } else {
             Verdict::Good
@@ -231,7 +290,7 @@ pub fn per_cpu_text(list: &[(u16, f64)], top: usize) -> String {
 }
 
 /// Składa raport: procedury łączone po sterowniku.
-pub fn report(c: &Collector, modules: &[(u64, String)], secs: f64, cpus: usize, wake: (f64, f64)) -> Report {
+pub fn report(c: &Collector, modules: &[(u64, String)], secs: f64, cpus: usize, wake: Times) -> Report {
     let mut by_driver: HashMap<String, Row> = HashMap::new();
     for ((kind, routine), times) in &c.routines {
         let name = driver_of(modules, *routine);
@@ -243,15 +302,23 @@ pub fn report(c: &Collector, modules: &[(u64, String)], secs: f64, cpus: usize, 
     }
     let mut rows: Vec<Row> = by_driver.into_values().collect();
     rows.sort_by(|a, b| b.worst_us().total_cmp(&a.worst_us()).then(a.driver.cmp(&b.driver)));
+    let all = |part: fn(&Row) -> &Times| {
+        rows.iter().fold(Times::default(), |mut sum, r| {
+            sum.merge(part(r));
+            sum
+        })
+    };
+    let (dpc, isr) = (all(|r| &r.dpc), all(|r| &r.isr));
     let total: f64 = rows.iter().map(|r| r.dpc.total_us + r.isr.total_us).sum();
     Report {
         secs,
-        dpc_max_us: rows.iter().map(|r| r.dpc.max_us).fold(0.0, f64::max),
-        isr_max_us: rows.iter().map(|r| r.isr.max_us).fold(0.0, f64::max),
+        dpc_max_us: dpc.max_us,
+        isr_max_us: isr.max_us,
+        dpc,
+        isr,
         over_1ms: c.over_1ms,
         hard_faults: c.hard_faults,
-        wake_max_us: wake.0,
-        wake_avg_us: wake.1,
+        wake,
         busy_pct: if secs > 0.0 && cpus > 0 { total / (secs * 1e6 * cpus as f64) * 100.0 } else { 0.0 },
         per_cpu: per_cpu_pct(c, secs),
         lost: 0,
@@ -533,8 +600,8 @@ mod sys {
 
     /// Test wybudzania: ten wątek co 1 ms zapisuje czas i ustawia zdarzenie,
     /// a drugi wątek, o najwyższym priorytecie, czeka na nie i mierzy, po jakim
-    /// czasie dostał procesor. Wynik na bieżąco w `out`: (max, suma, liczba) w µs.
-    pub fn wake_test(stop: &AtomicBool, out: &Arc<Mutex<(f64, f64, u64)>>) {
+    /// czasie dostał procesor. Wynik na bieżąco w `out`.
+    pub fn wake_test(stop: &AtomicBool, out: &Arc<Mutex<super::Times>>) {
         use std::sync::atomic::AtomicI64;
         const TIME_CRITICAL: i32 = 15;
         let us_per_tick = 1e6 / qpc_freq();
@@ -553,7 +620,7 @@ mod sys {
                 }
                 let late = ((qpc() - s.load(Ordering::Relaxed)) as f64 * us_per_tick).max(0.0);
                 if let Ok(mut o) = out.lock() {
-                    *o = (o.0.max(late), o.1 + late, o.2 + 1);
+                    o.add(late);
                 }
             }
         });
@@ -640,6 +707,8 @@ pub struct State {
     /// Dotychczasowy wynik trwającego pomiaru.
     pub live: Option<Report>,
     pub report: Option<Report>,
+    /// Warunki, w których powstał `report`.
+    pub context: crate::dpc_report::Context,
     /// Poprzedni wynik - do porównania po zmianie ustawień.
     pub previous: Option<Report>,
     pub error: Option<String>,
@@ -656,6 +725,8 @@ pub struct Dpc {
     pub gsp: crate::gsp::Panel,
     /// Wynik ostatniej zmiany GSP z tej strony.
     pub gsp_status: Option<String>,
+    /// Zapis pomiaru do pliku: komunikat i czy to błąd.
+    pub saved: Option<(String, bool)>,
 }
 
 impl Dpc {
@@ -667,6 +738,7 @@ impl Dpc {
             irq: IrqPanel::default(),
             gsp: crate::gsp::Panel::new(true),
             gsp_status: None,
+            saved: None,
         }
     }
 
@@ -694,6 +766,7 @@ impl Dpc {
         self.stop.store(false, Ordering::Relaxed);
         let (shared, stop) = (self.shared.clone(), self.stop.clone());
         crate::spawn("dpc", move || {
+            let context = crate::dpc_report::Context::now();
             let result = measure(secs, &stop, &|live| {
                 if let (Some(live), Ok(mut s)) = (live, shared.lock()) {
                     s.live = Some(live);
@@ -707,6 +780,7 @@ impl Dpc {
                     Ok(report) => {
                         s.previous = s.report.take();
                         s.report = Some(report);
+                        s.context = context;
                     }
                     Err(e) => s.error = Some(e),
                 }
@@ -831,10 +905,10 @@ pub fn measure(secs: u64, stop: &Arc<AtomicBool>, tick: &dyn Fn(Option<Report>))
     let trace = sys::Trace::start(sys::ANALYZER)?;
     let started = Instant::now();
     let wake_stop = Arc::new(AtomicBool::new(false));
-    let woken: Arc<Mutex<(f64, f64, u64)>> = Arc::default();
+    let woken: Arc<Mutex<Times>> = Arc::default();
     let (ws, w) = (wake_stop.clone(), woken.clone());
     let wake = crate::spawn("dpc-wake", move || sys::wake_test(&ws, &w));
-    let woke = || woken.lock().map(|w| (w.0, if w.2 > 0 { w.1 / w.2 as f64 } else { 0.0 })).unwrap_or_default();
+    let woke = || woken.lock().map(|w| *w).unwrap_or_default();
     let mut step = 0u32;
     while (secs == 0 || started.elapsed() < Duration::from_secs(secs)) && !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
@@ -883,10 +957,12 @@ mod tests {
         c.add(Kind::Dpc, 0x9100, -5.0);
         c.add(Kind::Dpc, 0x9100, 5e9);
         c.hard_faults = 3;
-        let r = report(&c, &modules(), 10.0, 4, (800.0, 40.0));
+        let r = report(&c, &modules(), 10.0, 4, Times::default());
         assert_eq!(r.rows.len(), 2);
         assert_eq!(r.rows[0].driver, "nvlddmkm.sys");
-        assert_eq!(r.rows[0].dpc, Times { count: 2, max_us: 1200.0, total_us: 1400.0, slow: [2, 1, 1, 0] });
+        let d = r.rows[0].dpc;
+        assert_eq!((d.count, d.max_us, d.total_us, d.slow), (2, 1200.0, 1400.0, [2, 1, 1, 0]));
+        assert_eq!((r.dpc.count, r.isr.count), (4, 1));
         // DPC i ISR razem; progi włącznie.
         assert_eq!(r.rows[0].slow(), [2, 1, 1, 0]);
         assert_eq!(r.rows[1].slow(), [2, 0, 0, 0]);
@@ -895,7 +971,34 @@ mod tests {
         assert_eq!((r.dpc_max_us, r.isr_max_us, r.over_1ms, r.hard_faults), (1200.0, 50.0, 1, 3));
         // 1850 µs z 40 s czasu rdzeni.
         assert!((r.busy_pct - 1850.0 / 40e6 * 100.0).abs() < 1e-9);
-        assert_eq!(r.verdict(), Verdict::Bad);
+        // Jeden skok ponad 1 ms to jeszcze nie stały problem.
+        assert_eq!(r.verdict(), Verdict::Fair);
+    }
+
+    #[test]
+    fn percentiles_ignore_a_single_spike() {
+        let mut t = Times::default();
+        assert_eq!(t.percentile(0.99), 0.0);
+        for _ in 0..9_999 {
+            t.add(20.0);
+        }
+        t.add(5_000.0);
+        let p99 = t.percentile(0.99);
+        assert!((20.0..=20.0 * 1.19).contains(&p99), "{p99}");
+        assert_eq!((t.percentile(1.0), t.max_us), (5_000.0, 5_000.0));
+        // Połączenie liczników daje to samo, co wspólny pomiar.
+        let mut slow = Times::default();
+        for _ in 0..500 {
+            slow.add(900.0);
+        }
+        t.merge(&slow);
+        assert!((900.0..=900.0 * 1.19).contains(&t.percentile(0.99)));
+        // Skrajne czasy mieszczą się w histogramie.
+        for us in [0.0, 0.5, 1.0, 999_999.0] {
+            let mut one = Times::default();
+            one.add(us);
+            assert_eq!(one.percentile(0.5), us);
+        }
     }
 
     #[test]
@@ -917,11 +1020,27 @@ mod tests {
 
     #[test]
     fn verdict_thresholds() {
-        let r = |dpc: f64, wake: f64| Report { dpc_max_us: dpc, wake_max_us: wake, ..Default::default() };
+        let r = |dpc: f64, wake: f64| {
+            let mut t = Times::default();
+            t.add(wake);
+            Report { dpc_max_us: dpc, wake: t, ..Default::default() }
+        };
         assert_eq!(r(120.0, 300.0).verdict(), Verdict::Good);
         assert_eq!(r(600.0, 300.0).verdict(), Verdict::Fair);
         assert_eq!(r(120.0, 1500.0).verdict(), Verdict::Fair);
         assert_eq!(r(120.0, 2500.0).verdict(), Verdict::Bad);
+        // Powtarzające się długie procedury są złe, rzadkie w długim pomiarze - nie.
+        let long = |n: u64, secs: f64| Report { dpc_max_us: 1500.0, over_1ms: n, secs, ..Default::default() };
+        assert_eq!(long(2, 15.0).verdict(), Verdict::Fair);
+        assert_eq!(long(3, 15.0).verdict(), Verdict::Bad);
+        assert_eq!(long(3, 3600.0).verdict(), Verdict::Fair);
+        assert_eq!(long(60, 3600.0).verdict(), Verdict::Bad);
+        // Jedno wolne wybudzenie na tysiąc szybkich.
+        let mut spike = r(120.0, 4000.0);
+        for _ in 0..1000 {
+            spike.wake.add(5.0);
+        }
+        assert_eq!(spike.verdict(), Verdict::Fair);
     }
 
     /// Pomiar 5 s na tym komputerze (administrator):
@@ -940,8 +1059,8 @@ mod tests {
         eprintln!("na bieżąco {:?}, zgubione {}", live.get(), r.lost);
         assert!(live.get().0 >= 4 && live.get().1 > 0);
         eprintln!(
-            "{:.1} s: DPC max {:.0} us, ISR max {:.0} us, >1ms {}, hard faults {}, wake max {:.0} avg {:.0} us, busy {:.3} %",
-            r.secs, r.dpc_max_us, r.isr_max_us, r.over_1ms, r.hard_faults, r.wake_max_us, r.wake_avg_us, r.busy_pct
+            "{:.1} s: DPC max {:.0} us, ISR max {:.0} us, >1ms {}, hard faults {}, wake p99 {:.0} max {:.0} avg {:.0} us, busy {:.3} %",
+            r.secs, r.dpc_max_us, r.isr_max_us, r.over_1ms, r.hard_faults, r.wake.percentile(0.99), r.wake.max_us, r.wake.avg_us(), r.busy_pct
         );
         eprintln!("per core: {}", per_cpu_text(&r.per_cpu, 6));
         for row in r.rows.iter().take(12) {

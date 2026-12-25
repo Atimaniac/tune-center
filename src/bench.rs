@@ -118,6 +118,16 @@ pub struct State {
     pub max_watts: Option<f32>,
     /// Błędy sprzętowe (WHEA) zapisane przez Windows w trakcie testu.
     pub whea: Option<String>,
+    /// Plan zasilania, na którym działał test.
+    pub plan: Option<String>,
+}
+
+/// Plan z początku i końca testu: jedna nazwa, a gdy się zmienił - obie.
+fn plan_text(before: Option<String>, after: Option<String>) -> Option<String> {
+    match (before, after) {
+        (Some(b), Some(a)) if a != b => Some(format!("{b} → {a}")),
+        (b, a) => b.or(a),
+    }
 }
 
 impl State {
@@ -167,6 +177,8 @@ impl Bench {
             let _game = Running::start();
             let since = crate::whea::now();
             let wake = Arc::new(wake);
+            crate::power_plan::wait_for_game_plan(Duration::from_secs(4), &stop);
+            let plan = crate::power_plan::active_name();
             let single = measure(1, performance_mask(), &state, &stop, false, &wake);
             if let Ok(mut s) = state.lock() {
                 s.scores.single = single;
@@ -177,8 +189,10 @@ impl Bench {
                 None
             };
             let whea = crate::whea::since(since);
+            let plan = plan_text(plan, crate::power_plan::active_name());
             if let Ok(mut s) = state.lock() {
                 s.scores.multi = multi;
+                s.plan = plan;
                 s.whea = (!whea.is_empty()).then(|| crate::whea::describe(&whea));
                 s.phase = if stop.load(Relaxed) {
                     Phase::Idle
@@ -330,6 +344,9 @@ pub struct Record {
     /// Błędy sprzętowe (WHEA) w trakcie testu - wynik niewiarygodny.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whea: Option<String>,
+    /// Plan zasilania w trakcie testu (starsze wyniki go nie mają).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 /// Bieżąca data i godzina (czas lokalny), np. "2026-11-22 18:05".
@@ -350,6 +367,17 @@ pub fn now_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_plan_of_a_run() {
+        let p = |s: &str| Some(s.to_owned());
+        assert_eq!(plan_text(p("Eco"), p("Eco")), p("Eco"));
+        assert_eq!(plan_text(p("Eco"), p("Intel")), p("Eco → Intel"));
+        assert_eq!(plan_text(None, p("Eco")), p("Eco"));
+        // Wynik starszej wersji programu nadal się wczytuje.
+        let old: Record = serde_json::from_str(r#"{"when":"x","single":1.0,"multi":2.0,"threads":4}"#).unwrap();
+        assert_eq!(old.plan, None);
+    }
 
     #[test]
     fn units_are_deterministic() {

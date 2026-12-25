@@ -324,6 +324,8 @@ pub struct State {
     watts_count: u32,
     /// Błędy sprzętowe (WHEA) zapisane przez Windows w trakcie testu.
     pub whea: Option<String>,
+    /// Trwa przebieg rozgrzewkowy, którego wynik się nie liczy.
+    pub warmup: bool,
 }
 
 impl State {
@@ -363,6 +365,22 @@ fn dir() -> Option<PathBuf> {
         return Some(crate::portable::dir()?.join("TuneMark"));
     }
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("TuneCenter").join("TuneMark"))
+}
+
+/// Plik ze znacznikiem systemu, na którym test ostatnio dobiegł do końca.
+const WARM_FILE: &str = "warm.txt";
+
+/// Shadery są skompilowane dla konkretnej wersji testu, sterownika i Windows.
+fn warm_key(version: &str) -> String {
+    format!("{version}|{}", crate::system_stamp::graphics())
+}
+
+fn is_warm(dir: &Path, key: &str) -> bool {
+    std::fs::read_to_string(dir.join(WARM_FILE)).is_ok_and(|t| t.trim() == key)
+}
+
+fn mark_warm(dir: &Path, key: &str) {
+    let _ = std::fs::write(dir.join(WARM_FILE), key);
 }
 
 /// Folder programu testu: plan zasilania traktuje go jak folder gry.
@@ -618,11 +636,32 @@ impl TuneMark {
         self.stop.store(false, Relaxed);
         let (state, stop) = (self.state.clone(), self.stop.clone());
         if let Ok(mut s) = state.lock() {
-            *s = State { phase: Phase::Running, version: Some(info.version), ..Default::default() };
+            *s = State { phase: Phase::Running, version: Some(info.version.clone()), ..Default::default() };
         }
         std::thread::spawn(move || {
             let since = crate::whea::now();
-            let result = launch(&exe, &stop, &wake);
+            let key = warm_key(&info.version);
+            let cold = dir().filter(|d| !is_warm(d, &key));
+            let mut result = Ok(None);
+            let mut go = true;
+            if let Some(d) = &cold {
+                if let Ok(mut s) = state.lock() {
+                    s.warmup = true;
+                }
+                result = launch(&exe, &stop, &wake);
+                // Zamknięty albo nieudany przebieg kończy cały test.
+                go = matches!(result, Ok(Some(_)));
+                if go {
+                    mark_warm(d, &key);
+                }
+                // Odczyty karty liczą się dopiero od właściwego przebiegu.
+                if let Ok(mut s) = state.lock() {
+                    (s.warmup, s.temp_max, s.watts_sum, s.watts_count) = (false, None, 0.0, 0);
+                }
+            }
+            if go {
+                result = launch(&exe, &stop, &wake);
+            }
             let whea = crate::whea::since(since);
             if let Ok(mut s) = state.lock() {
                 s.whea = (!whea.is_empty()).then(|| crate::whea::describe(&whea));
@@ -962,6 +1001,11 @@ pub fn run_blocking_with(stop: &AtomicBool, timeout: Duration, args: &[String], 
         }
     });
     let parsed = std::fs::read_to_string(&result).ok().and_then(|t| parse_result(&t).ok());
+    if let (Some(r), Some(d), Some(v)) = (&parsed, dir(), installed_version()) {
+        if r.score > 0.0 {
+            mark_warm(&d, &warm_key(&v));
+        }
+    }
     Ok(match (ended, parsed) {
         (None, _) if timed_out => Ran::TimedOut,
         (None, _) => Ran::Stopped,
@@ -1097,6 +1141,18 @@ mod tests {
         assert!(Mode::Software.comparable(Mode::SoftwareNoHardware));
         assert!(!Mode::RayTracing.comparable(Mode::Software));
         assert!(!Mode::Unknown.comparable(Mode::Unknown));
+    }
+
+    #[test]
+    fn warm_up_only_after_a_change() {
+        let dir = std::env::temp_dir().join(format!("tc-tunemark-warm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_warm(&dir, "1.3|a"));
+        mark_warm(&dir, "1.3|a");
+        assert!(is_warm(&dir, "1.3|a"));
+        assert!(!is_warm(&dir, "1.3|b") && !is_warm(&dir, "1.4|a"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(warm_key("1.3"), warm_key("1.4"));
     }
 
     #[test]

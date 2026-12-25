@@ -46,6 +46,7 @@ mod diagnose;
 mod dpc;
 mod energy_log;
 mod tuya;
+mod dpc_report;
 mod dpc_ui;
 mod disk_latency;
 mod disks;
@@ -108,6 +109,7 @@ mod rgb;
 mod rgb_tab;
 mod sensors;
 mod stutter;
+mod system_stamp;
 mod shaders;
 mod theme;
 mod tray;
@@ -604,7 +606,7 @@ impl App {
             driver_issues: driver_issues::Panel::default(),
             repair: Default::default(),
             chain_check: Default::default(),
-            auto_tune: Default::default(),
+            auto_tune: if demo { auto_tune::AutoTune::without_watch() } else { Default::default() },
             setting_test: Default::default(),
             osd: {
                 let ctx = cc.egui_ctx.clone();
@@ -1374,6 +1376,9 @@ impl eframe::App for App {
         }
         self.update_logic(ctx);
         self.nvdriver_logic(ctx);
+        if self.auto_tune.watch(&mut self.tune, &mut self.fans.config.auto_tune, self.elevated, self.started.elapsed(), ctx) {
+            self.fans.config.save();
+        }
         if self.minimize {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             self.minimize = false;
@@ -1698,6 +1703,16 @@ impl eframe::App for App {
                         .on_hover_text(&text);
                     });
                     self.nvdriver_status(ui, &ctx);
+                    let lost = self.auto_tune.lost();
+                    if !lost.is_empty() {
+                        theme::vsep(ui, 18.0);
+                        let names = lost.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join("\n");
+                        ui.label(RichText::new(crate::trf!("Cofnięte zmiany Auto Tune: {}", "Auto Tune changes reverted: {}", lost.len())).size(12.5).color(warn())).on_hover_text(names);
+                        if ui.button(RichText::new(crate::i18n::tr("Pokaż", "Show")).size(12.0)).clicked() {
+                            self.tab = Tab::Tune;
+                            self.tune_page = 6;
+                        }
+                    }
                     if let Some(notice) = &self.notice {
                         ui.separator();
                         ui.label(RichText::new(notice).size(12.0).color(warn()));
@@ -2332,6 +2347,11 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+    // Pomiar DPC bez okna, z zapisem do pliku (administrator).
+    #[cfg(windows)]
+    if let Some(parsed) = dpc_report::parse_args(&args) {
+        std::process::exit(dpc_report::run(parsed));
     }
     // Diagnostyka zgodności bez okna: raport obok programu (albo w %TEMP%).
     if args.iter().any(|a| a == "--diagnose") {

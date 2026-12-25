@@ -887,6 +887,14 @@ zmiany Auto Tune" przywraca stan sprzed nich (naprawy przywracają domyślne
 Windows, więc nie są cofane). Lista "Już ustawione" pokazuje, co jest w
 porządku.
 
+**Cofnięte zmiany**: aktualizacja Windows albo sterownika potrafi po cichu
+przywrócić wartości domyślne. Gdy od ostatniego sprawdzenia zmienił się Windows
+albo sterownik karty graficznej lub sieciowej, program minutę po starcie
+sprawdza, czy zmiany Auto Tune są nadal na miejscu (wymaga administratora).
+Jeśli nie, pokazuje to na pasku stanu, a na tej stronie wymienia cofnięte
+pozycje z przyciskami "Zastosuj ponownie" i "Zostaw, jak jest". Sam niczego nie
+zmienia.
+
 Poniżej strona pokazuje programy w tle znane z powodowania zacięć, które
 działają teraz (RGB, monitorowanie, nagrywanie, launchery, WebView2 - tylko
 informacja, nic nie jest zamykane), i wnioski z ostatnich pomiarów FPS
@@ -1069,11 +1077,21 @@ zmienia. Czas pomiaru: od 15 s do 5 min albo bez limitu.
   najwyższym priorytecie) mierzy, po jakim czasie dostał procesor. To
   przybliżenie wskaźnika "interrupt to process latency" z LatencyMon, który
   mierzy go własnym sterownikiem jądra - liczby nie będą identyczne.
-- Ocena: dobrze poniżej 0,5 ms, uwaga do 1 ms, źle powyżej.
+  Kafelek pokazuje 99. percentyl (99 % wybudzeń nie było wolniejszych), a po
+  najechaniu średnią, 99,9. percentyl i maksimum. Tabela sterowników ma też
+  kolumnę "DPC 99%". Percentyle są zaokrąglane w górę, najwyżej o 19 %.
+- Ocena: dobrze, gdy wszystko trwa poniżej 0,5 ms; uwaga przy pojedynczych
+  dłuższych procedurach; źle, gdy procedury od 1 ms się powtarzają (co najmniej
+  3 i średnio raz na minutę) albo 99. percentyl wybudzenia sięga 2 ms. Jeden
+  skok nie psuje oceny całego pomiaru.
+- **Zapisz do pliku**: ostatni pomiar jako tekst i JSON obok programu, z planem
+  zasilania oraz wersjami systemu i sterowników.
 
 Mierz w trakcie typowego obciążenia (gra, muzyka) i zmieniaj po jednym
 ustawieniu. `tunecenter.exe --dpc-measure` uruchamia 15-sekundowy pomiar od
-razu po starcie.
+razu po starcie. `tunecenter.exe --dpc-report wynik.json --secs 30` mierzy bez
+okna i zapisuje wynik do pliku (`.json` albo tekst przy innym rozszerzeniu;
+wymaga administratora, kod wyjścia 1 oznacza błąd).
 
 ### Rdzenie przerwań: karta graficzna i dźwięk
 
@@ -1721,6 +1739,8 @@ i uprawnień administratora.
 OPTIONS i ABOUT otwierają się przyciskami w prawym dolnym rogu, obok
 UPDATE.
 
+- **Przebieg rozgrzewkowy**: po zmianie wersji testu, sterownika karty albo Windows shadery kompilują się od nowa i zaniżają wynik, zwłaszcza 1% low. Program uruchamia wtedy Tune Mark dwa razy i liczy dopiero drugi przebieg.
+- **Plan zasilania w historii CPU**: przy każdym wyniku jest plan, na którym powstał, a najlepszy wynik jest zaznaczany osobno dla każdego planu. Test czeka do 4 s, aż włączy się plan na czas gry.
 - **Aktualizacja Tune Mark**: gdy test jest zainstalowany, zakładka BENCH raz na uruchomienie sprawdza jego najnowsze wydanie i pokazuje przycisk „Aktualizuj Tune Mark do ...”, gdy jest nowsze; pobranie zastępuje zainstalowany test, a zapisane wyniki zostają. Tune Mark 1.3 dodaje NVIDIA Reflex i NVIDIA DLSS na życzenie (`-TCBenchReflex`, `-TCBenchDLSS`); przebieg domyślny się nie zmienił, więc wcześniejsze wyniki pozostają porównywalne.
 
 ## Minimalizowanie do zasobnika

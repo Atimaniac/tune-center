@@ -54,15 +54,22 @@ fn summary(ui: &mut egui::Ui, r: &Report, prev: Option<&Report>) {
         ),
         Verdict::Fair => (
             tr(
-                "Uwaga: są procedury trwające ponad 0,5 ms - możliwe pojedyncze przycięcia dźwięku lub obrazu.",
-                "Caution: some routines took over 0.5 ms - occasional audio or frame hitches are possible.",
+                "Uwaga: są pojedyncze procedury ponad 0,5 ms albo wolne wybudzenia - możliwe sporadyczne przycięcia dźwięku lub obrazu.",
+                "Caution: single routines over 0.5 ms or slow wake-ups - occasional audio or frame hitches are possible.",
             ),
             theme::warn(),
         ),
+        Verdict::Bad if !r.repeated_1ms() => (
+            tr(
+                "Źle: wątki o najwyższym priorytecie regularnie czekają na procesor ponad 2 ms.",
+                "Bad: top-priority threads regularly wait over 2 ms for a processor.",
+            ),
+            theme::hot(),
+        ),
         Verdict::Bad => (
             tr(
-                "Źle: procedury trwają ponad 1 ms - sterownik z góry tabeli powoduje przycięcia.",
-                "Bad: routines take over 1 ms - the driver at the top of the table causes stutter.",
+                "Źle: procedury co chwilę trwają ponad 1 ms - sterownik z góry tabeli powoduje przycięcia.",
+                "Bad: routines repeatedly take over 1 ms - the driver at the top of the table causes stutter.",
             ),
             theme::hot(),
         ),
@@ -101,14 +108,16 @@ fn summary(ui: &mut egui::Ui, r: &Report, prev: Option<&Report>) {
         );
         tile(
             ui,
-            tr("Opóźnienie wybudzenia", "Wake-up latency"),
-            us(r.wake_max_us),
-            time_color(r.wake_max_us / 2.0),
-            prev.map(|p| us(p.wake_max_us)),
+            tr("Opóźnienie wybudzenia (99%)", "Wake-up latency (99%)"),
+            us(r.wake.percentile(0.99)),
+            time_color(r.wake.percentile(0.99) / 2.0),
+            prev.map(|p| us(p.wake.percentile(0.99))),
             &crate::trf!(
-                "Największy czas od sygnału do uruchomienia wątku o najwyższym priorytecie (średnio {}). Przybliżenie wskaźnika \"interrupt to process latency\" z LatencyMon.",
-                "The longest time from a signal to a top-priority thread running (average {}). An approximation of LatencyMon's \"interrupt to process latency\".",
-                us(r.wake_avg_us)
+                "Czas od sygnału do uruchomienia wątku o najwyższym priorytecie: 99 % wybudzeń jest nie wolniejszych (średnio {}, 99,9 %: {}, najdłużej {}). Przybliżenie wskaźnika \"interrupt to process latency\" z LatencyMon.",
+                "The time from a signal to a top-priority thread running: 99 % of wake-ups are no slower (average {}, 99.9 %: {}, longest {}). An approximation of LatencyMon's \"interrupt to process latency\".",
+                us(r.wake.avg_us()),
+                us(r.wake.percentile(0.999)),
+                us(r.wake.max_us)
             ),
         );
         tile(
@@ -156,10 +165,11 @@ fn summary(ui: &mut egui::Ui, r: &Report, prev: Option<&Report>) {
 fn table(ui: &mut egui::Ui, r: &Report) {
     egui::ScrollArea::vertical().id_salt("dpc_scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        egui::Grid::new("dpc_drivers").striped(true).num_columns(11).spacing([22.0, 6.0]).show(ui, |ui| {
+        egui::Grid::new("dpc_drivers").striped(true).num_columns(12).spacing([22.0, 6.0]).show(ui, |ui| {
             for title in [
                 tr("Sterownik", "Driver"),
                 tr("DPC najdłuższe", "DPC longest"),
+                tr("DPC 99%", "DPC 99%"),
                 tr("DPC średnie", "DPC average"),
                 tr("DPC liczba", "DPC count"),
                 tr("ISR najdłuższe", "ISR longest"),
@@ -187,6 +197,7 @@ fn table(ui: &mut egui::Ui, r: &Report) {
                     }
                 };
                 cell(ui, row.dpc.count, row.dpc.max_us, true);
+                cell(ui, row.dpc.count, row.dpc.percentile(0.99), true);
                 cell(ui, row.dpc.count, row.dpc.avg_us(), false);
                 ui.label(row.dpc.count.to_string());
                 cell(ui, row.isr.count, row.isr.max_us, true);
@@ -536,7 +547,23 @@ impl Dpc {
             let running = state.running.is_some();
             if theme::primary_button(ui, Some(Icon::Gauge), tr("Zmierz", "Measure"), elevated && !running).clicked() {
                 let ctx = ui.ctx().clone();
+                self.saved = None;
                 self.start(move || ctx.request_repaint());
+            }
+            if ui
+                .add_enabled(!running && state.report.is_some(), egui::Button::new(tr("Zapisz do pliku", "Save to file")))
+                .on_hover_text(tr(
+                    "Zapisuje ostatni pomiar obok programu: tekst do przeczytania i JSON do porównań, z planem zasilania i wersjami systemu i sterowników.",
+                    "Saves the last measurement next to the program: text to read and JSON to compare, with the power plan and the system and driver versions.",
+                ))
+                .clicked()
+            {
+                if let Some(r) = &state.report {
+                    self.saved = Some(match crate::dpc_report::save(r, &state.context) {
+                        Ok(p) => (crate::trf!("Zapisano: {}", "Saved: {}", p.display()), false),
+                        Err(e) => (e, true),
+                    });
+                }
             }
             if theme::primary_button(ui, None, tr("Zakończ teraz", "Finish now"), running).clicked() {
                 self.stop();
@@ -566,6 +593,9 @@ impl Dpc {
         });
         if let Some(e) = &state.error {
             ui.label(RichText::new(e).color(theme::warn()));
+        }
+        if let Some((text, error)) = &self.saved {
+            ui.label(RichText::new(text).color(if *error { theme::warn() } else { theme::ok() }));
         }
         ui.add_space(8.0);
         // W trakcie pomiaru: dotychczasowy wynik, a „poprzednio” to ostatni gotowy.

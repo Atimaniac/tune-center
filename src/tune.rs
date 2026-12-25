@@ -1690,6 +1690,23 @@ struct NicPower {
 }
 
 impl NicPower {
+    /// Dopisuje do kopii opcje, których w niej nie ma (nowy sterownik karty);
+    /// zapisane wcześniej oryginały zostają. `true`, gdy coś dopisano.
+    fn add_missing(&mut self, current: &NicPower) -> bool {
+        let before = self.adv.len() + self.pm.len();
+        for k in &current.adv {
+            if !self.adv.iter().any(|x| x.name == k.name && x.keyword == k.keyword) {
+                self.adv.push(k.clone());
+            }
+        }
+        for p in &current.pm {
+            if !self.pm.iter().any(|x| x.name == p.name) {
+                self.pm.push(p.clone());
+            }
+        }
+        self.adv.len() + self.pm.len() > before
+    }
+
     /// Wszystko, co karta ma, jest wyłączone ("Unsupported"/"Inactive" się nie liczy).
     fn off(&self) -> bool {
         self.adv.iter().all(|k| k.value == "0")
@@ -2903,6 +2920,15 @@ pub(crate) fn set(key: &str, on: bool) -> Result<(), String> {
         if on {
             let current = nic_power()?;
             remember(key, serde_json::to_value(&current).unwrap_or_default());
+            // Kopia sprzed aktualizacji sterownika nie zna jego nowych opcji.
+            change_backup(|b| {
+                let Some(mut saved) = b.values.get(key).and_then(|v| serde_json::from_value::<NicPower>(v.clone()).ok()) else { return false };
+                let added = saved.add_missing(&current);
+                if added {
+                    b.values.insert(key.to_owned(), serde_json::to_value(&saved).unwrap_or_default());
+                }
+                added
+            });
             // Zapisujemy tylko to, co jest włączone.
             let target = NicPower {
                 adv: current
@@ -3898,5 +3924,21 @@ mod restore_tests {
         assert_eq!(restore_action(Some(&State::Unsupported("-".into()))), Restore::Keep);
         // Wpisy kopii bez pozycji na liście - jak dotąd.
         assert_eq!(restore_action(None), Restore::Revert);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod nic_backup_tests {
+    use super::*;
+
+    #[test]
+    fn backup_learns_options_of_a_new_driver() {
+        let k = |keyword: &str, value: &str| NicKeyword { name: "Ethernet".into(), keyword: keyword.into(), value: value.into() };
+        let mut saved = NicPower { adv: vec![k("GigaLite", "1")], pm: vec![] };
+        let current = NicPower { adv: vec![k("GigaLite", "0"), k("PowerSavingMode", "1")], pm: vec![] };
+        assert!(saved.add_missing(&current));
+        // Zapisany wcześniej oryginał zostaje, nowa opcja dochodzi.
+        assert_eq!(saved.adv, vec![k("GigaLite", "1"), k("PowerSavingMode", "1")]);
+        assert!(!saved.add_missing(&current));
     }
 }

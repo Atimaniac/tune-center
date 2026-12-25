@@ -37,6 +37,34 @@ pub struct Saved {
     pub repaired: u32,
     /// Kiedy zastosowano zmiany (sekundy od 1970); 0 - nigdy.
     pub at: u64,
+    /// Znacznik systemu (`system_stamp`), przy którym zmiany były ostatnio na
+    /// miejscu; pusty - jeszcze nie sprawdzano.
+    pub system: String,
+}
+
+/// Zmiana Auto Tune, której już nie ma w systemie.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lost {
+    pub key: String,
+    pub name: String,
+}
+
+const HAGS_KEY: &str = "hags";
+
+/// Zmiany zastosowane przez Auto Tune, które ktoś cofnął poza programem
+/// (aktualizacja Windows, nowy sterownik, inny program). Pozycja cofnięta
+/// w programie nie ma już kopii oryginału (`in_backup`), więc się nie liczy;
+/// pozycji, których nie da się odczytać, nie zgłaszamy.
+pub fn lost(items: &[Item], saved: &Saved, hags: Option<bool>, in_backup: &dyn Fn(&str) -> bool) -> Vec<Lost> {
+    let mut out: Vec<Lost> = items
+        .iter()
+        .filter(|i| matches!(i.state, State::Default(_)) && saved.tune.contains(&i.key) && in_backup(&i.key))
+        .map(|i| Lost { key: i.key.clone(), name: i.name.clone() })
+        .collect();
+    if saved.hags_before.is_some() && hags == Some(false) {
+        out.push(Lost { key: HAGS_KEY.into(), name: "HAGS".into() });
+    }
+    out
 }
 
 /// Skąd pochodzi zalecenie.
@@ -295,7 +323,7 @@ pub fn hags_rec(enabled: Option<bool>, gpu: Option<&str>) -> Option<Rec> {
     let gpu = gpu.filter(|g| frame_generation_gpu(g))?;
     (enabled == Some(false)).then(|| Rec {
         source: Source::Hags,
-        key: "hags".to_owned(),
+        key: HAGS_KEY.to_owned(),
         tier: Tier::Test,
         name: tr("HAGS (sprzętowe planowanie GPU) włączone", "HAGS (hardware-accelerated GPU scheduling) on").to_owned(),
         current: tr("wyłączone", "off").to_owned(),
@@ -457,6 +485,44 @@ mod tests {
     }
 
     #[test]
+    fn lost_changes_are_only_those_reverted_outside_the_program() {
+        let items = vec![
+            item("sysmain", Group::Proven, State::Default("on".into())),
+            item("fth", Group::Test, State::Optimized("off".into())),
+            item("nic_power", Group::Proven, State::Unknown("?".into())),
+            item("usb_suspend", Group::Proven, State::Default("on".into())),
+            item("mouse_accel", Group::Proven, State::Default("on".into())),
+        ];
+        let saved = Saved { tune: ["sysmain", "fth", "nic_power", "usb_suspend"].map(String::from).to_vec(), hags_before: Some(false), ..Default::default() };
+        // usb_suspend: cofnięte w programie (bez kopii); mouse_accel: nie z Auto Tune.
+        let keys = |hags| lost(&items, &saved, hags, &|k| k != "usb_suspend").into_iter().map(|l| l.key).collect::<Vec<_>>();
+        assert_eq!(keys(Some(true)), vec!["sysmain"]);
+        assert_eq!(keys(None), vec!["sysmain"]);
+        assert_eq!(keys(Some(false)), vec!["sysmain", HAGS_KEY]);
+        assert!(lost(&items, &Saved::default(), Some(false), &|_| true).is_empty());
+    }
+
+    /// Cofnięte zmiany na tym komputerze (sam odczyt), dla ustawień
+    /// zainstalowanego programu: `TC_CONFIG=...\tunecenter-config.json
+    /// TC_TUNE_BACKUP=...\tune-backup.json cargo test lost_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn lost_live() {
+        let text = std::fs::read_to_string(std::env::var("TC_CONFIG").expect("TC_CONFIG")).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let saved: Saved = serde_json::from_value(config["auto_tune"].clone()).unwrap();
+        let items = crate::tune::read_all(false);
+        for i in items.iter().filter(|i| saved.tune.contains(&i.key)) {
+            eprintln!("{} {:?} backup={}", i.key, i.state, crate::tune::original(&i.key).is_some());
+        }
+        eprintln!("system: {}", crate::system_stamp::full());
+        for l in lost(&items, &saved, crate::hags::read(), &|k| crate::tune::original(k).is_some()) {
+            eprintln!("LOST {} ({})", l.name, l.key);
+        }
+    }
+
+    #[test]
     fn hags_only_for_frame_generation_cards() {
         assert!(frame_generation_gpu("RTX 5070") && frame_generation_gpu("GeForce RTX 4090"));
         assert!(!frame_generation_gpu("RTX 3080") && !frame_generation_gpu("RX 7900 XTX"));
@@ -531,7 +597,7 @@ mod tests {
     #[test]
     fn saved_state_file() {
         assert_eq!(serde_json::from_str::<Saved>("{}").unwrap(), Saved::default());
-        let s = Saved { tune: vec!["hvci".into()], hags_before: Some(false), repaired: 2, at: 1_700_000_000 };
+        let s = Saved { tune: vec!["hvci".into()], hags_before: Some(false), repaired: 2, at: 1_700_000_000, system: "29728/1".into() };
         assert_eq!(serde_json::from_str::<Saved>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
     }
 }
@@ -580,13 +646,84 @@ pub struct AutoTune {
     message: Option<(String, bool)>,
     /// Zastosowane zmiany wymagają restartu.
     restart: bool,
+    /// Zmiany Auto Tune cofnięte poza programem.
+    lost: Vec<Lost>,
+    lost_at: Option<std::time::Instant>,
+    watch: Watch,
 }
+
+/// Sprawdzenie po starcie, czy zmiany Auto Tune nadal działają.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Watch {
+    #[default]
+    Waiting,
+    /// Trwa odczyt pozycji strony System.
+    Reading,
+    Done,
+}
+
+/// Odczyt pozycji uruchamia PowerShell i DISM, więc nie zaraz po starcie.
+pub const WATCH_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl AutoTune {
+    /// Tryb demonstracyjny: bez sprawdzania po starcie.
+    pub fn without_watch() -> Self {
+        Self { watch: Watch::Done, ..Default::default() }
+    }
+
+    pub fn lost(&self) -> &[Lost] {
+        &self.lost
+    }
+
+    /// Nowa lista cofniętych zmian; gdy wszystko jest na miejscu, zapamiętuje
+    /// bieżący system. Zwraca `true`, gdy `saved` trzeba zapisać.
+    fn update_lost(&mut self, items: &[Item], hags: Option<bool>, saved: &mut Saved) -> bool {
+        self.lost = lost(items, saved, hags, &|key| crate::tune::original(key).is_some());
+        if !self.lost.is_empty() {
+            return false;
+        }
+        let system = crate::system_stamp::full();
+        let changed = saved.system != system;
+        saved.system = system;
+        changed
+    }
+
+    /// Z `App::logic`: raz po starcie, gdy od ostatniego sprawdzenia zmienił
+    /// się Windows albo sterownik, sprawdza, czy zmiany Auto Tune zostały.
+    /// Bez uprawnień administratora części pozycji nie da się odczytać.
+    pub fn watch(&mut self, tune: &mut crate::tune::Tune, saved: &mut Saved, elevated: bool, running: std::time::Duration, ctx: &egui::Context) -> bool {
+        match self.watch {
+            Watch::Done => false,
+            Watch::Waiting => {
+                if !elevated || (saved.tune.is_empty() && saved.hags_before.is_none()) {
+                    self.watch = Watch::Done;
+                } else if running < WATCH_AFTER {
+                    ctx.request_repaint_after(WATCH_AFTER - running);
+                } else if saved.system == crate::system_stamp::full() {
+                    self.watch = Watch::Done;
+                } else {
+                    tune.ensure_loaded();
+                    self.watch = Watch::Reading;
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                }
+                false
+            }
+            Watch::Reading => {
+                let snap = tune.snapshot();
+                if snap.loading || snap.busy.is_some() || snap.items.is_empty() {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    return false;
+                }
+                self.watch = Watch::Done;
+                self.update_lost(&snap.items, crate::hags::read(), saved)
+            }
+        }
+    }
+
     /// Przegląd: pozycje strony System (wątek zakładki), a w tle naprawa,
     /// HAGS i programy w tle.
     fn rescan(&mut self, tune: &mut crate::tune::Tune, ctx: &egui::Context) {
@@ -752,6 +889,16 @@ impl AutoTune {
         };
         let busy = scan_busy || snap.loading || snap.busy.is_some() || !scan_done;
         let (recs, done) = self.recs(&snap.items);
+        // Najwyżej raz na sekundę: porównanie czyta plik kopii i rejestr.
+        let due = self.lost_at.is_none_or(|t| t.elapsed().as_secs() >= 1);
+        if !busy && elevated && due {
+            self.lost_at = Some(std::time::Instant::now());
+            let hags = self.scan.lock().ok().and_then(|s| s.hags);
+            if (!saved.tune.is_empty() || saved.hags_before.is_some()) && self.update_lost(&snap.items, hags, saved) {
+                action = Action::Save;
+            }
+            self.watch = Watch::Done;
+        }
         // Domyślne zaznaczenie: naprawy i zmiany sprawdzone, raz na pozycję.
         if !busy {
             for r in &recs {
@@ -815,6 +962,58 @@ impl AutoTune {
         }
         if self.restart {
             ui.label(RichText::new(tr("Część zmian zadziała po restarcie komputera.", "Some changes take effect after the computer restarts.")).color(warn()));
+        }
+        if !self.lost.is_empty() {
+            ui.add_space(4.0);
+            theme::card(8, 10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(crate::trf!(
+                        "Cofnięte zmiany Auto Tune: {}",
+                        "Auto Tune changes that were reverted: {}",
+                        self.lost.len()
+                    ))
+                    .strong()
+                    .color(warn()),
+                );
+                ui.label(RichText::new(self.lost.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ")));
+                ui.label(
+                    RichText::new(tr(
+                        "Program je zastosował, ale system ma znów inne wartości. Zwykle robi to aktualizacja Windows albo sterownika, czasem inny program.",
+                        "The program applied them, but the system has other values again. Usually a Windows or driver update does this, sometimes another program.",
+                    ))
+                    .size(12.5)
+                    .color(muted()),
+                );
+                let (again, leave) = ui
+                    .horizontal(|ui| {
+                        (
+                            theme::primary_button(ui, Some(Icon::Check), tr("Zastosuj ponownie", "Apply again"), elevated && !busy).clicked(),
+                            ui.add_enabled(!busy, egui::Button::new(tr("Zostaw, jak jest", "Leave as is")))
+                                .on_hover_text(tr("Program przestaje pilnować tych pozycji. Niczego nie zmienia w systemie.", "The program stops watching these items. It changes nothing in the system."))
+                                .clicked(),
+                        )
+                    })
+                    .inner;
+                if leave {
+                    for l in std::mem::take(&mut self.lost) {
+                        if l.key == HAGS_KEY {
+                            saved.hags_before = None;
+                        }
+                        saved.tune.retain(|k| *k != l.key);
+                    }
+                    action = Action::Save;
+                }
+                if again {
+                    // Zaznaczenie innych zaleceń zostaje, jak było.
+                    let ticked = std::mem::take(&mut self.selected);
+                    self.selected = self.lost.iter().map(|l| l.key.clone()).collect();
+                    let again = self.selected.clone();
+                    self.apply(&recs, tune, saved, &ctx);
+                    self.selected = ticked.difference(&again).cloned().collect();
+                    action = Action::Save;
+                }
+            });
         }
         ui.add_space(6.0);
 
