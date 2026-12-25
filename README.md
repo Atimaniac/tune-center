@@ -292,6 +292,12 @@ Building and flashing the panel firmware from source (once, and again after chan
 
 The screen can be checked without the program: `python firmware/panel/symulator.py COM5` (needs `pyserial`) sends sample data; add `--alarm` to see the red look.
 
+**Pip-Boy 3000 Mk V over USB** (at the bottom of the OSD page, off by default) – readings on the screen of The Wand Company's Pip-Boy replica, in its own style.
+- Three tabs changed with the top knob: GAME (FPS, 1% low, temperature and usage of the processor and graphics card), CARD and SYSTEM (up to six readings each, chosen on the OSD page), with two chosen readings and the time in the footer. FPS is measured as for the overlay, also when the overlay is hidden, and needs administrator rights.
+- Connect the Pip-Boy with a USB cable, turn it on and tick **Use the Pip-Boy**; the port is found automatically. The program replaces whatever the Pip-Boy is showing at that moment.
+- Pressing the left knob returns to the Pip-Boy menu. The readings come back after reconnecting the cable or with the **Show on the Pip-Boy** button. Closing Tune Center also brings the menu back; if the program stops unexpectedly, the screen shows NO SIGNAL after 5 seconds.
+- The screen runs only in the Pip-Boy's memory: nothing is written to its SD card or firmware. Checked on firmware 1.24. Its fonts have no Polish letters, so names are shown without diacritics.
+
 ### BENCH
 Single-thread and multi-thread CPU score (10 s each, own scale for before/after comparisons on the same PC) with the highest CPU temperature and power during the test. The CPU and the graphics card each have their own history of the last 10 results.
 

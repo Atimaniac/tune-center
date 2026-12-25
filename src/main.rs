@@ -35,6 +35,7 @@ mod bench_tab;
 mod bridge;
 mod companion;
 mod panel;
+mod pipboy;
 mod config;
 mod cpu;
 mod cpu_profiles;
@@ -417,6 +418,7 @@ struct App {
     /// Drugi ekran: serwer odczytów dla tabletu po USB.
     companion: companion::Companion,
     panel: panel::Panel,
+    pipboy: pipboy::PipBoy,
     repair: repair::Panel,
     /// Sprzęt i połączenia a opóźnienie (pady, ekran, dźwięk, tryb zasilania).
     chain_check: chain_check::Panel,
@@ -612,6 +614,7 @@ impl App {
             },
             companion: companion::Companion::new(demo, elevated),
             panel: panel::Panel::new(demo),
+            pipboy: pipboy::PipBoy::new(demo),
             power_plan: {
                 let ctx = cc.egui_ctx.clone();
                 power_plan::PowerPlan::start(plan_settings, demo, move || ctx.request_repaint())
@@ -1326,25 +1329,9 @@ impl App {
             self.fans.panel_clear();
         }
         if self.panel.due(&self.fans.config.panel) {
-            let raw = self.bridge.as_ref().ok().and_then(|b| b.state().0);
-            let snap = match &self.gpu_fans {
-                Some(g) => g.merge(raw),
-                None => raw.unwrap_or_default(),
-            };
-            let temps = sensors::tiles(&snap.temps, self.gpu.reading(), &self.disks.list());
-            let (rows, total) = self.meter.lock().map(|m| (m.rows(), Some(m.total().watts))).unwrap_or_default();
-            let input = companion::Input {
-                game: self.osd.live().map(|(name, data)| companion::Game { name, data }),
-                gpu: self.gpu.monitor(),
-                gpu_name: None,
-                cpu_temp: self.cpu_temp,
-                temps: &temps,
-                power: &rows,
-                power_total: total,
-                plug_w: self.tuya.live.power_w(),
-                fans: &snap.fans,
-            };
-            let readings = companion::readings(&input, self.panel.seen());
+            let mut seen = std::mem::take(self.panel.seen());
+            let (readings, snap, temps) = self.desk_readings(&mut seen);
+            *self.panel.seen() = seen;
             let panel_temps = temps.iter().map(|t| (i18n::tr_dyn(t.title).to_owned(), t.value)).collect();
             let gpu_usage = self.gpu.monitor().usage_pct.map(|v| v as f32);
             let mut changed = self.panel.publish(&mut self.fans.config, &self.fans.panel_manual, panel::Input { readings, gpu_usage, fans: &snap.fans, temps: panel_temps });
@@ -1359,6 +1346,46 @@ impl App {
         if self.panel.connected() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+    }
+
+    /// Pip-Boy: nowe odczyty co sekundę.
+    fn pipboy_logic(&mut self, ctx: &egui::Context) {
+        let wake = ctx.clone();
+        self.pipboy.sync(&self.fans.config.pipboy, move || wake.request_repaint());
+        if self.pipboy.due(&self.fans.config.pipboy) {
+            let mut seen = std::mem::take(self.pipboy.seen());
+            let (readings, ..) = self.desk_readings(&mut seen);
+            *self.pipboy.seen() = seen;
+            self.pipboy.publish(&mut self.fans.config.pipboy, readings);
+        }
+        if self.pipboy.connected() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Bieżące odczyty dla ekranów na biurku oraz stan czujników i kafelki
+    /// temperatur, z których powstały.
+    fn desk_readings(&self, seen: &mut std::collections::HashSet<String>) -> (Vec<(companion::server::Metric, serde_json::Value)>, bridge::Snapshot, Vec<sensors::Tile>) {
+        let raw = self.bridge.as_ref().ok().and_then(|b| b.state().0);
+        let snap = match &self.gpu_fans {
+            Some(g) => g.merge(raw),
+            None => raw.unwrap_or_default(),
+        };
+        let temps = sensors::tiles(&snap.temps, self.gpu.reading(), &self.disks.list());
+        let (rows, total) = self.meter.lock().map(|m| (m.rows(), Some(m.total().watts))).unwrap_or_default();
+        let input = companion::Input {
+            game: self.osd.live().map(|(name, data)| companion::Game { name, data }),
+            gpu: self.gpu.monitor(),
+            gpu_name: None,
+            cpu_temp: self.cpu_temp,
+            temps: &temps,
+            power: &rows,
+            power_total: total,
+            plug_w: self.tuya.live.power_w(),
+            fans: &snap.fans,
+        };
+        let readings = companion::readings(&input, seen);
+        (readings, snap, temps)
     }
 }
 
@@ -1399,7 +1426,7 @@ impl eframe::App for App {
             if self.companion.sync(&mut self.fans.config.companion) {
                 self.fans.config.save();
             }
-            self.osd.set_remote(self.companion.active() || self.panel.wants_fps(&self.fans.config.panel));
+            self.osd.set_remote(self.companion.active() || self.panel.wants_fps(&self.fans.config.panel) || self.pipboy.connected());
             if self.osd.tick(&mut self.fans.config.osd, &mut self.fps, sensors, self.elevated) {
                 self.fans.config.save();
             }
@@ -1436,6 +1463,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         self.panel_logic(ctx);
+        self.pipboy_logic(ctx);
         // Bez procesu czujników licznik energii prowadzi sam interfejs,
         // z samego odczytu karty graficznej.
         if self.bridge.is_err() && now.duration_since(self.meter_tick) >= Duration::from_secs(1) {
@@ -2006,6 +2034,10 @@ impl eframe::App for App {
                                 if self.panel.ui(ui, c) {
                                     c.save();
                                 }
+                                ui.add_space(12.0);
+                                if self.pipboy.ui(ui, &mut c.pipboy) {
+                                    c.save();
+                                }
                             });
                         }
                         3 => {
@@ -2241,6 +2273,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.fans.config.save();
+        self.pipboy.close();
         energy_log::flush();
         crash::watch_end();
     }
