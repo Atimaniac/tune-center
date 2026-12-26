@@ -1650,6 +1650,16 @@ Włącza się to na dole strony OSD, domyślnie jest wyłączone.
   podłączeniu kabla albo po naciśnięciu **Pokaż na Pip-Boyu**. Zamknięcie Tune
   Center też przywraca menu, a gdy program przerwie pracę nagle, po 5 sekundach
   pojawia się napis „BRAK SYGNALU”.
+- **Sterowanie z Pip-Boya** (osobna opcja, domyślnie wyłączona) dodaje
+  zakładkę STEROWANIE, na którą przenosi też lewe pokrętło: obrót wybiera
+  profil wentylatorów albo wentylator, wciśnięcie zatwierdza. Do menu Pip-Boya
+  wraca wtedy ostatnia pozycja na liście. Przy wentylatorze pierwsze wciśnięcie
+  włącza zmianę obrotów, a drugie je ustawia. Przycisk PLAY
+  dostaje działanie wybrane na stronie OSD: następny lub poprzedni
+  profil, start i stop pomiaru FPS albo włączenie i wyłączenie OSD w grze.
+  Ustawione tak obroty nie zmieniają zapisanego profilu i obowiązują do zmiany
+  profilu, zamknięcia ekranu albo odłączenia Pip-Boya. Gdy gra radio Pip-Boya,
+  PLAY steruje radiem.
 - **Ograniczenia**: ekran działa tylko w pamięci Pip-Boya, na jego kartę SD
   i do firmware nic nie jest zapisywane. Sprawdzone na firmware 1.24. Czcionki
   Pip-Boya nie mają polskich liter, więc nazwy są bez ogonków.

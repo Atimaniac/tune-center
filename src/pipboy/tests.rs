@@ -29,7 +29,7 @@ fn sample() -> Vec<Reading> {
 fn data_fits_the_screen_and_is_ascii() {
     let mut s = Settings::default();
     s.system = vec!["ram.used".into(), "temp.x".into(), "sys.uptime".into(), "nie.ma".into()];
-    let text = data(&s, &sample(), "18:05");
+    let text = data(&s, &sample(), "18:05").to_string();
     assert!(text.bytes().all(|b| (b' '..=b'~').contains(&b)), "{text}");
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!((&v["f"], &v["l"]), (&json!(144), &Value::Null));
@@ -59,7 +59,7 @@ fn screen_is_one_ascii_line() {
     let c = code();
     assert!(c.bytes().all(|b| (b' '..=b'~').contains(&b)));
     assert!(c.starts_with("(function (T) {"), "{}", &c[..40]);
-    assert!(c.ends_with(r#""CZEKAM NA TUNE CENTER"])"#) || c.ends_with(r#""WAITING FOR TUNE CENTER"])"#));
+    assert!(c.ends_with(r#""WYJSCIE DO MENU"])"#) || c.ends_with(r#""EXIT TO MENU"])"#));
     assert!(!c.contains("//"));
 }
 
@@ -73,11 +73,13 @@ struct Fake {
     input: RefCell<Vec<u8>>,
     output: RefCell<Vec<u8>>,
     log: RefCell<Vec<String>>,
+    /// Linie wysłane przez Pip-Boya przed odpowiedzią i po niej.
+    events: (&'static str, &'static str),
 }
 
 impl Fake {
     fn new(pip: bool, mute: bool, closes_after: usize) -> Self {
-        Self { pip, mute, closes_after, open: Cell::new(false), updates: Cell::new(0), input: Default::default(), output: Default::default(), log: Default::default() }
+        Self { pip, mute, closes_after, open: Cell::new(false), updates: Cell::new(0), input: Default::default(), output: Default::default(), log: Default::default(), events: ("", "") }
     }
 }
 
@@ -106,7 +108,7 @@ impl Wire for Fake {
             if !reply.is_empty() && !self.mute {
                 // Z echem polecenia, tak jak po niedokończonej linii.
                 let echo = self.log.borrow().last().cloned().unwrap_or_default();
-                self.output.borrow_mut().extend_from_slice(format!("{echo}\r\n{reply}\r\n>").as_bytes());
+                self.output.borrow_mut().extend_from_slice(format!("{echo}\r\n{}{reply}\r\n>{}", self.events.0, self.events.1).as_bytes());
             }
         }
         Ok(())
@@ -124,7 +126,81 @@ impl Wire for Fake {
 }
 
 fn shared() -> Mutex<Shared> {
-    Mutex::new(Shared { enabled: true, code: code(), data: data(&Settings::default(), &sample(), "18:05"), data_no: 1, link: Link::Off })
+    Mutex::new(Shared { enabled: true, code: code(), data: data(&Settings::default(), &sample(), "18:05").to_string(), data_no: 1, link: Link::Off, events: Vec::new() })
+}
+
+fn fan(id: &str, name: &str, kind: &str, rpm: f32, percent: Option<f32>) -> Fan {
+    Fan { id: id.into(), name: name.into(), hw: "NCT6796D".into(), kind: kind.into(), rpm: Some(rpm), percent }
+}
+
+#[test]
+fn events_are_parsed_strictly() {
+    assert_eq!(event("TC!P3"), Some(Event::Profile(3)));
+    assert_eq!(event(">TC!F1,45\r"), Some(Event::Fan(1, 45)));
+    assert_eq!(event("\u{1b}[JTC!B\r"), Some(Event::Play));
+    for bad in ["TC1", "TC!", "TC!B0", "TC!P", "TC!P-1", "TC!P+1", "TC!F1", "TC!F1,101", "TC!F1,4x", "TC!X1", r#"print("TC!B");"#, "TC!\u{142}1"] {
+        assert_eq!(event(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn events_arrive_before_and_after_the_reply() {
+    let mut fake = Fake::new(true, false, 3);
+    fake.events = ("TC!B\r\n", "TC!P1\r\n");
+    let shared = shared();
+    let woken = Cell::new(0);
+    let set = |_: Link| shared.lock().unwrap().data_no += 1;
+    assert_eq!(session(&fake, "COM9", &shared, SHORT, &|| true, &set, &|| woken.set(woken.get() + 1)), Ok(End::Closed));
+    let events = shared.lock().unwrap().events.clone();
+    assert!(events.contains(&Event::Play) && events.contains(&Event::Profile(1)), "{events:?}");
+    assert_eq!(woken.get(), events.len());
+}
+
+#[test]
+fn commands_respect_settings_limits_and_fan_order() {
+    let mut p = PipBoy::new(false);
+    let mut s = Settings { enabled: true, control: true, ..Default::default() };
+    let gpu = fan("gpu0", "GPU", "GpuNvidia", 0.0, Some(0.0));
+    let case = fan("case", "Fan #1", "SuperIO", 900.0, Some(45.0));
+    p.add_fans(&[fan("empty", "Fan #2", "SuperIO", 0.0, None), gpu.clone()]);
+    p.add_fans(&[case.clone(), gpu]);
+    // Wentylator, który stanął, zostaje pod swoim numerem.
+    p.add_fans(&[fan("case", "Fan #1", "SuperIO", 0.0, Some(20.0))]);
+    p.profiles = vec!["Cichy".into(), "Turbo".into()];
+    assert_eq!(p.fans.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["gpu0", "case"]);
+    let send = |p: &PipBoy, e: &[Event]| p.shared.lock().unwrap().events.extend_from_slice(e);
+    send(&p, &[Event::Profile(1), Event::Profile(9), Event::Fan(1, 0), Event::Fan(5, 50), Event::Play]);
+    let min = crate::panel::fan_min(&case) as f32;
+    assert_eq!(p.commands(&s), [Command::Profile("Turbo".into()), Command::Fan("case".into(), min), Command::Do(Action::Fps)]);
+    // Bez zgody na sterowanie zdarzenia przepadają.
+    s.control = false;
+    send(&p, &[Event::Profile(0)]);
+    assert!(p.commands(&s).is_empty());
+    s.control = true;
+    assert!(p.commands(&s).is_empty());
+}
+
+#[test]
+fn control_rows_fit_and_show_the_set_speed() {
+    let profiles = ["Domyślny".to_owned(), "Bardzo długa nazwa profilu wentylatorów".to_owned()];
+    let rows = profile_rows(&profiles, "Domyślny");
+    assert_eq!(rows[0], json!(["DOMYSLNY", 1]));
+    assert!(rows[1][0].as_str().unwrap().len() + 7 < ROW_CHARS);
+    let fans = [fan("case", "Fan #1", "SuperIO", 900.0, Some(45.2)), fan("x", "Fan #2", "SuperIO", 900.0, None)];
+    let rows = fan_rows(&fans, &[("case".to_owned(), 60.0)].into());
+    let min = crate::panel::fan_min(&fans[0]);
+    assert_eq!(rows, json!([["FAN #1", 60, min], ["FAN #2", null, min]]));
+}
+
+#[test]
+fn next_profile_wraps_around() {
+    let mut c = crate::config::Config::default();
+    let first = c.profiles.values().next().cloned().unwrap();
+    c.profiles = ["A", "B", "C"].map(|n| (n.to_owned(), first.clone())).into();
+    c.active = "C".into();
+    assert_eq!((neighbour(&c, true).unwrap(), neighbour(&c, false).unwrap()), ("A".into(), "B".into()));
+    c.profiles.retain(|n, _| n == "C");
+    assert_eq!(neighbour(&c, true), None);
 }
 
 const SHORT: Duration = Duration::from_millis(60);
@@ -137,7 +213,7 @@ fn closing_on_the_device_ends_the_session() {
         links.borrow_mut().push(l);
         shared.lock().unwrap().data_no += 1;
     };
-    assert_eq!(session(&fake, "COM9", &shared, SHORT, &|| true, &set), Ok(End::Closed));
+    assert_eq!(session(&fake, "COM9", &shared, SHORT, &|| true, &set, &|| {}), Ok(End::Closed));
     assert_eq!(*links.borrow(), [Link::Connected("COM9".into())]);
     // Zamknięty ekran nie jest zamykany drugi raz.
     assert!(!fake.log.borrow().iter().any(|l| l.contains(CLOSE)));
@@ -147,7 +223,7 @@ fn closing_on_the_device_ends_the_session() {
 fn turning_off_closes_the_screen() {
     let (fake, shared) = (Fake::new(true, false, 99), shared());
     let on = Cell::new(true);
-    let end = session(&fake, "COM9", &shared, SHORT, &|| on.get(), &|_| on.set(false));
+    let end = session(&fake, "COM9", &shared, SHORT, &|| on.get(), &|_| on.set(false), &|| {});
     assert_eq!(end, Ok(End::Disabled));
     assert_eq!(fake.log.borrow().last().unwrap(), &format!("\x10{CLOSE}"));
 }
@@ -155,9 +231,59 @@ fn turning_off_closes_the_screen() {
 #[test]
 fn other_or_silent_device_gets_no_screen() {
     for fake in [Fake::new(false, false, 9), Fake::new(true, true, 9)] {
-        assert!(session(&fake, "COM9", &shared(), SHORT, &|| true, &|_| {}).is_err());
+        assert!(session(&fake, "COM9", &shared(), SHORT, &|| true, &|_| {}, &|| {}).is_err());
         assert!(!fake.log.borrow().iter().any(|l| l.contains("function (T)")));
     }
+}
+
+/// Prawdziwy Pip-Boy: czeka na port, a potem przez pięć minut (albo do
+/// 40 s ciszy po ostatnim zdarzeniu) wypisuje przyciski i wybory z zakładki
+/// STEROWANIE, na przykładowych danych (niczego nie zmienia w komputerze):
+/// `cargo test pipboy_buttons_live -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn pipboy_buttons_live() {
+    let shared = Arc::new(shared());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (s, st) = (shared.clone(), stop.clone());
+    let worker = std::thread::spawn(move || run(&s, &st, || {}));
+    let names = ["Balans", "Cichy", "Domyślny", "Turbo"].map(str::to_owned);
+    let fans = [fan("a", "CPU Fan", "SuperIO", 900.0, Some(45.0)), fan("b", "System Fan", "SuperIO", 700.0, Some(39.0)), fan("c", "GPU", "GpuNvidia", 0.0, Some(0.0))];
+    let (mut active, mut manual, mut note) = (0, std::collections::HashMap::new(), String::new());
+    let start = Instant::now();
+    let mut seen = 0;
+    let mut connected: Option<Instant> = None;
+    while start.elapsed() < Duration::from_secs(3600) && connected.is_none_or(|t| t.elapsed() < Duration::from_secs(if seen > 0 { 40 } else { 300 })) {
+        let mut s = shared.lock().unwrap();
+        if connected.is_none() && matches!(s.link, Link::Connected(_)) {
+            connected = Some(Instant::now());
+            println!("{:>5} ms połączono", start.elapsed().as_millis());
+        }
+        for e in std::mem::take(&mut s.events) {
+            seen += 1;
+            connected = Some(Instant::now());
+            println!("{:>5} ms {e:?}", start.elapsed().as_millis());
+            match e {
+                Event::Profile(i) => active = i.min(3),
+                Event::Fan(i, pct) => drop(manual.insert(fans[i].id.clone(), pct as f32)),
+                Event::Play => {}
+            }
+            note = format!("{e:?}").to_uppercase();
+        }
+        let mut d = data(&Settings::default(), &sample(), "18:05");
+        d["p"] = profile_rows(&names, &names[active]);
+        d["w"] = fan_rows(&fans, &manual);
+        if !note.is_empty() {
+            d["m"] = json!(note);
+        }
+        s.data = d.to_string();
+        s.data_no += 1;
+        drop(s);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    println!("{:?}, zdarzenia: {seen}", shared.lock().unwrap().link);
+    stop.store(true, Ordering::Relaxed);
+    worker.join().unwrap();
 }
 
 /// Prawdziwy Pip-Boy na USB, do 3 s po połączeniu, z przykładowymi danymi:
