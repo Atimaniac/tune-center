@@ -538,11 +538,11 @@ pub fn profiles(config: &Config) -> Vec<String> {
     }
 }
 
-fn is_gpu(f: &Fan) -> bool {
+pub(crate) fn is_gpu(f: &Fan) -> bool {
     f.kind.starts_with("Gpu")
 }
 
-fn fan_min(f: &Fan) -> u32 {
+pub(crate) fn fan_min(f: &Fan) -> u32 {
     if is_gpu(f) {
         GPU_MIN
     } else {

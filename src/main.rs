@@ -1326,8 +1326,8 @@ impl App {
                 panel::proto::Message::Hello => {}
             }
         }
-        // Bez panelu nie ma jak zmienić jego obrotów - wraca profil.
-        if !self.panel.connected() {
+        // Bez ekranu na biurku nie ma jak zmienić jego obrotów - wraca profil.
+        if !self.panel.connected() && !self.pipboy.controls(&self.fans.config.pipboy) {
             self.fans.panel_clear();
         }
         if self.panel.due(&self.fans.config.panel) {
@@ -1350,15 +1350,79 @@ impl App {
         }
     }
 
-    /// Pip-Boy: nowe odczyty co sekundę.
+    /// Opis włączonych opcji programu, zapisywany przy pomiarze FPS do porównań.
+    fn fps_setup(&self) -> String {
+        let c = &self.fans.config;
+        let options = [
+            (c.power_plan_enabled, crate::i18n::tr("plan zasilania", "power plan")),
+            (c.game_p_cores, crate::i18n::tr("rdzenie P", "P cores")),
+            (c.gpu_core_awake, crate::i18n::tr("rdzeń karty", "GPU core awake")),
+            (c.game_e_prefetch, crate::i18n::tr("prefetchery E", "E prefetchers")),
+        ];
+        options.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Polecenie z Pip-Boya i odpowiedź na jego ekranie.
+    fn pipboy_command(&mut self, command: pipboy::Command) {
+        use crate::i18n::tr;
+        use pipboy::{Action, Command};
+        let note = match command {
+            Command::Profile(name) => self.pipboy_profile(&name),
+            Command::Fan(id, pct) => {
+                self.fans.panel_set(&id, pct);
+                format!("{}: {pct:.0}%", self.pipboy.fan_name(&id))
+            }
+            Command::Do(Action::Nothing) => return,
+            Command::Do(a @ (Action::NextProfile | Action::PreviousProfile)) => {
+                match pipboy::neighbour(&self.fans.config, a == Action::NextProfile) {
+                    Some(name) => self.pipboy_profile(&name),
+                    None => return,
+                }
+            }
+            Command::Do(Action::Fps) => {
+                if self.fps.running() {
+                    let setup = self.fps_setup();
+                    match self.fps.stop(&setup) {
+                        Some(run) => trf!("Średnio {:.0} FPS, 1% low {:.0}", "Average {:.0} FPS, 1% low {:.0}", run.stats.avg, run.stats.low1),
+                        None => tr("Pomiar FPS: brak klatek", "FPS measurement: no frames").to_owned(),
+                    }
+                } else if !self.elevated {
+                    tr("Pomiar FPS wymaga administratora", "FPS needs administrator rights").to_owned()
+                } else {
+                    self.fps.start();
+                    let text = if self.fps.running() { tr("Pomiar FPS: start", "FPS measurement: started") } else { tr("Pomiar FPS nie ruszył", "FPS measurement failed") };
+                    text.to_owned()
+                }
+            }
+            Command::Do(Action::Osd) => {
+                let on = !self.fans.config.osd.enabled;
+                self.fans.config.osd.enabled = on;
+                self.fans.config.save();
+                (if on { tr("OSD w grze: włączone", "In-game OSD: on") } else { tr("OSD w grze: wyłączone", "In-game OSD: off") }).to_owned()
+            }
+        };
+        self.pipboy.say(&note);
+    }
+
+    fn pipboy_profile(&mut self, name: &str) -> String {
+        self.fans.panel_profile(name);
+        trf!("Profil: {name}", "Profile: {name}")
+    }
+
+    /// Pip-Boy: polecenia i nowe odczyty co sekundę.
     fn pipboy_logic(&mut self, ctx: &egui::Context) {
         let wake = ctx.clone();
         self.pipboy.sync(&self.fans.config.pipboy, move || wake.request_repaint());
+        for command in self.pipboy.commands(&self.fans.config.pipboy) {
+            self.pipboy_command(command);
+        }
         if self.pipboy.due(&self.fans.config.pipboy) {
             let mut seen = std::mem::take(self.pipboy.seen());
-            let (readings, ..) = self.desk_readings(&mut seen);
+            let (readings, snap, _) = self.desk_readings(&mut seen);
             *self.pipboy.seen() = seen;
-            self.pipboy.publish(&mut self.fans.config.pipboy, readings);
+            let c = &mut self.fans.config;
+            let control = pipboy::Control { profiles: c.profiles.keys().cloned().collect(), active: &c.active, fans: &snap.fans, manual: &self.fans.panel_manual };
+            self.pipboy.publish(&mut c.pipboy, readings, control);
         }
         if self.pipboy.connected() {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -2003,22 +2067,8 @@ impl eframe::App for App {
                             }
                         }
                         4 => {
-                            // Opis włączonych opcji - zapisywany przy pomiarze do porównań.
-                            let c = &self.fans.config;
-                            let mut setup: Vec<&str> = Vec::new();
-                            if c.power_plan_enabled {
-                                setup.push(crate::i18n::tr("plan zasilania", "power plan"));
-                            }
-                            if c.game_p_cores {
-                                setup.push(crate::i18n::tr("rdzenie P", "P cores"));
-                            }
-                            if c.gpu_core_awake {
-                                setup.push(crate::i18n::tr("rdzeń karty", "GPU core awake"));
-                            }
-                            if c.game_e_prefetch {
-                                setup.push(crate::i18n::tr("prefetchery E", "E prefetchers"));
-                            }
-                            self.fps.ui(ui, self.elevated, &setup.join(", "));
+                            let setup = self.fps_setup();
+                            self.fps.ui(ui, self.elevated, &setup);
                         }
                         8 => self.hwtest.ui(ui),
                         7 => {

@@ -15,6 +15,7 @@ use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::bridge::Fan;
 use crate::companion::server::Metric;
 use crate::i18n::tr;
 use crate::panel::proto::Lines;
@@ -34,12 +35,72 @@ const FOOT_CHARS: [usize; 2] = [11, 15];
 /// Tyle czeka się na odpowiedź Pip-Boya.
 const REPLY: Duration = Duration::from_secs(5);
 
+/// Najwięcej profili i wentylatorów na zakładce STEROWANIE.
+const PROFILES: usize = 12;
+const FANS: usize = 8;
+/// Tak długo komunikat po naciśnięciu przycisku zastępuje stopkę.
+const NOTE: Duration = Duration::from_secs(3);
+/// Tyle znaków mieści komunikat.
+const NOTE_CHARS: usize = 34;
+
 const SCREEN: &str = include_str!("osd.js");
 /// Czy po drugiej stronie jest Pip-Boy z potrzebnymi funkcjami.
 const PROBE: &str = "print('TC'+(global.Pip&&Pip.blitImage&&typeof showMainMenu=='function'?'P':'X'))";
 const LOADED: &str = "print('TC'+(global.tc?'L':'E'))";
-/// Zamknięcie ekranu, tak jak wciśnięciem lewego pokrętła.
-const CLOSE: &str = "if(global.tc)Pip.emit('knob1',0)";
+/// Zamknięcie ekranu z dowolnej zakładki.
+const CLOSE: &str = "if(global.tc)tc.x()";
+
+/// Co robi przycisk PLAY.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    #[default]
+    Nothing,
+    NextProfile,
+    PreviousProfile,
+    /// Start i stop pomiaru na stronie FPS.
+    Fps,
+    /// Nakładka OSD w grze.
+    Osd,
+}
+
+impl Action {
+    const ALL: [Action; 5] = [Action::Nothing, Action::NextProfile, Action::PreviousProfile, Action::Fps, Action::Osd];
+
+    fn name(self) -> &'static str {
+        match self {
+            Action::Nothing => tr("nic", "nothing"),
+            Action::NextProfile => tr("następny profil wentylatorów", "next fan profile"),
+            Action::PreviousProfile => tr("poprzedni profil wentylatorów", "previous fan profile"),
+            Action::Fps => tr("start / stop pomiaru FPS", "start / stop the FPS measurement"),
+            Action::Osd => tr("włącz / wyłącz OSD w grze", "turn the in-game OSD on / off"),
+        }
+    }
+}
+
+/// Zdarzenie z Pip-Boya (linie `TC!...`, opis w `osd.js`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    Profile(usize),
+    Fan(usize, u32),
+    Play,
+}
+
+/// Polecenie dla programu.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Profile(String),
+    Fan(String, f32),
+    Do(Action),
+}
+
+/// Stan sterowania wentylatorami dla zakładki STEROWANIE.
+pub struct Control<'a> {
+    pub profiles: Vec<String>,
+    pub active: &'a str,
+    pub fans: &'a [Fan],
+    /// Obroty ustawione z ekranu na biurku.
+    pub manual: &'a std::collections::HashMap<String, f32>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,6 +112,9 @@ pub struct Settings {
     pub system: Vec<String>,
     /// Dwa odczyty w stopce, obok zegara.
     pub foot: Vec<String>,
+    /// Zakładka STEROWANIE i przycisk PLAY.
+    pub control: bool,
+    pub play: Action,
 }
 
 impl Default for Settings {
@@ -61,6 +125,8 @@ impl Default for Settings {
             card: list(&["gpu.mem_used", "gpu.power", "gpu.core_clock", "gpu.hotspot", "gpu.mem_temp", "gpu.fan"]),
             system: list(&["ram.used", "cpu.power", "power.total", "plug.power", "sys.uptime", ""]),
             foot: list(&["gpu.power", "gpu.mem_used"]),
+            control: false,
+            play: Action::Fps,
         }
     }
 }
@@ -96,6 +162,7 @@ struct Shared {
     /// Rośnie przy każdych nowych danych.
     data_no: u64,
     link: Link,
+    events: Vec<Event>,
 }
 
 /// Odczyt w postaci dla ekranu i listy wyboru.
@@ -117,6 +184,11 @@ pub struct PipBoy {
     readings: Vec<Reading>,
     seen: HashSet<String>,
     cpu: CpuLoad,
+    /// Profile i wentylatory w kolejności z ekranu. Wentylatory tylko
+    /// przybywają, więc numer z Pip-Boya zawsze wskazuje ten sam.
+    profiles: Vec<String>,
+    fans: Vec<Fan>,
+    note: Option<(String, Instant)>,
     disabled: bool,
 }
 
@@ -131,6 +203,9 @@ impl PipBoy {
             readings: Vec::new(),
             seen: HashSet::new(),
             cpu: CpuLoad::default(),
+            profiles: Vec::new(),
+            fans: Vec::new(),
+            note: None,
             disabled,
         }
     }
@@ -174,13 +249,72 @@ impl PipBoy {
         &mut self.seen
     }
 
-    pub fn publish(&mut self, s: &mut Settings, readings: Vec<(Metric, Value)>) {
+    /// Obroty ustawione z Pip-Boya jeszcze obowiązują.
+    pub fn controls(&self, s: &Settings) -> bool {
+        s.enabled && s.control && self.connected()
+    }
+
+    /// Polecenia z Pip-Boya. Po nich ekran odświeża się od razu.
+    pub fn commands(&mut self, s: &Settings) -> Vec<Command> {
+        let events = self.shared.lock().map(|mut s| std::mem::take(&mut s.events)).unwrap_or_default();
+        if events.is_empty() || !s.control {
+            return Vec::new();
+        }
+        self.published = None;
+        events.into_iter().filter_map(|e| self.command(s, e)).collect()
+    }
+
+    fn command(&self, s: &Settings, e: Event) -> Option<Command> {
+        match e {
+            Event::Profile(i) => self.profiles.get(i).cloned().map(Command::Profile),
+            Event::Fan(i, pct) => {
+                let fan = self.fans.get(i)?;
+                Some(Command::Fan(fan.id.clone(), pct.clamp(crate::panel::fan_min(fan), 100) as f32))
+            }
+            Event::Play => Some(s.play).filter(|a| *a != Action::Nothing).map(Command::Do),
+        }
+    }
+
+    /// Nazwa wentylatora do komunikatu.
+    pub fn fan_name(&self, id: &str) -> String {
+        self.fans.iter().find(|f| f.id == id).map(fan_label).unwrap_or_default()
+    }
+
+    /// Krótki komunikat na Pip-Boyu, zamiast stopki.
+    pub fn say(&mut self, text: &str) {
+        self.note = Some((ascii(&text.to_uppercase()).chars().take(NOTE_CHARS).collect(), Instant::now()));
+        self.published = None;
+    }
+
+    /// Nowe wentylatory, którymi da się sterować: kręcące się i karty graficznej.
+    fn add_fans(&mut self, fans: &[Fan]) {
+        for f in fans.iter().filter(|f| !crate::bridge::read_only_chip(&f.hw)) {
+            if let Some(known) = self.fans.iter_mut().find(|k| k.id == f.id) {
+                *known = f.clone();
+            } else if self.fans.len() < FANS && (crate::panel::is_gpu(f) || f.rpm.is_some_and(|r| r > 0.0)) {
+                self.fans.push(f.clone());
+            }
+        }
+    }
+
+    pub fn publish(&mut self, s: &mut Settings, readings: Vec<(Metric, Value)>, control: Control) {
         self.published = Some(Instant::now());
         s.repair();
+        self.add_fans(control.fans);
+        self.profiles = control.profiles.iter().take(PROFILES).cloned().collect();
+        self.note = self.note.take().filter(|(_, at)| at.elapsed() < NOTE);
         self.readings = list(readings, self.cpu.read(), memory(), uptime());
         // SAFETY: odczyt czasu lokalnego bez argumentów.
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let data = data(s, &self.readings, &format!("{:02}:{:02}", t.wHour, t.wMinute));
+        let mut data = data(s, &self.readings, &format!("{:02}:{:02}", t.wHour, t.wMinute));
+        if s.control {
+            data["p"] = profile_rows(&self.profiles, control.active);
+            data["w"] = fan_rows(&self.fans, control.manual);
+        }
+        if let Some((text, _)) = &self.note {
+            data["m"] = json!(text);
+        }
+        let data = data.to_string();
         if let Ok(mut shared) = self.shared.lock() {
             shared.code = code();
             shared.data = data;
@@ -195,8 +329,8 @@ impl PipBoy {
         ui.label(RichText::new(tr("Pip-Boy 3000 Mk V (USB)", "Pip-Boy 3000 Mk V (USB)")).strong().color(accent()));
         ui.label(
             RichText::new(tr(
-                "Odczyty na ekranie Pip-Boya. Górne pokrętło zmienia zakładkę, wciśnięcie lewego wraca do zwykłego menu. Ekran działa tylko w pamięci Pip-Boya: na jego kartę SD i do firmware nic nie jest zapisywane.",
-                "Readings on the Pip-Boy screen. The top knob changes the tab, pressing the left one returns to the normal menu. The screen runs only in the Pip-Boy's memory: nothing is written to its SD card or firmware.",
+                "Odczyty na ekranie Pip-Boya. Górne pokrętło zmienia zakładkę, wciśnięcie lewego wraca do zwykłego menu (przy sterowaniu: ostatnia pozycja listy). Ekran działa tylko w pamięci Pip-Boya: na jego kartę SD i do firmware nic nie jest zapisywane.",
+                "Readings on the Pip-Boy screen. The top knob changes the tab, pressing the left one returns to the normal menu (with control on: the last item on the list). The screen runs only in the Pip-Boy's memory: nothing is written to its SD card or firmware.",
             ))
             .small()
             .color(muted()),
@@ -234,12 +368,46 @@ impl PipBoy {
                 .small()
                 .color(muted()),
             );
+            ui.add_space(6.0);
+            self.control_ui(ui, s);
         }
         let changed = *s != before;
         if changed {
             self.published = None;
         }
         changed
+    }
+
+    fn control_ui(&self, ui: &mut egui::Ui, s: &mut Settings) {
+        ui.checkbox(&mut s.control, tr("Sterowanie z Pip-Boya", "Control from the Pip-Boy"));
+        if !s.control {
+            return;
+        }
+        ui.label(
+            RichText::new(tr(
+                "Dodaje zakładkę STEROWANIE; przenosi na nią też lewe pokrętło. Obrót lewego pokrętła wybiera profil albo wentylator, wciśnięcie zatwierdza. Przy wentylatorze pierwsze wciśnięcie włącza zmianę obrotów, a drugie je ustawia. Obroty nie zmieniają zapisanego profilu i obowiązują do zmiany profilu, zamknięcia ekranu albo odłączenia Pip-Boya. Do menu Pip-Boya wraca ostatnia pozycja na liście.",
+                "Adds the CONTROL tab; the left knob also switches to it. Turning the left knob selects a profile or a fan, pressing it confirms. On a fan the first press starts changing the speed and the second one sets it. Speeds do not change the saved profile and last until the profile changes, the screen is closed or the Pip-Boy is disconnected. The last item on the list returns to the Pip-Boy menu.",
+            ))
+            .small()
+            .color(muted()),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(tr("Przycisk PLAY:", "PLAY button:"));
+            egui::ComboBox::from_id_salt("pipboy_play").width(240.0).selected_text(s.play.name()).show_ui(ui, |ui| {
+                for a in Action::ALL {
+                    ui.selectable_value(&mut s.play, a, a.name());
+                }
+            });
+        });
+        ui.label(
+            RichText::new(tr(
+                "PLAY działa na każdej zakładce. Gdy gra radio Pip-Boya albo przełącznik trybów stoi na RADIO, steruje radiem.",
+                "PLAY works on every tab. While the Pip-Boy radio is on or the mode switch is set to RADIO, it controls the radio.",
+            ))
+            .small()
+            .color(muted()),
+        );
     }
 
     fn status(&self, ui: &mut egui::Ui) {
@@ -376,8 +544,48 @@ fn ascii(text: &str) -> String {
         .collect()
 }
 
+/// Następny albo poprzedni profil wentylatorów, w kółko; `None` - nie ma innego.
+pub fn neighbour(c: &crate::config::Config, next: bool) -> Option<String> {
+    let names: Vec<&String> = c.profiles.keys().collect();
+    if names.len() < 2 {
+        return None;
+    }
+    let step = if next { 1 } else { names.len() - 1 };
+    let i = names.iter().position(|n| **n == c.active).map_or(0, |i| (i + step) % names.len());
+    Some(names[i].clone())
+}
+
+/// Nazwa profilu albo wentylatora na zakładce STEROWANIE; `room` - miejsce
+/// na wartość po prawej.
+fn control_label(name: &str, room: usize) -> String {
+    let text: String = ascii(&name.to_uppercase()).chars().take(ROW_CHARS - 1 - room).collect();
+    text.trim_end().to_owned()
+}
+
+fn fan_label(f: &Fan) -> String {
+    if crate::panel::is_gpu(f) {
+        tr("Wentylator GPU", "GPU fan").to_owned()
+    } else {
+        f.name.clone()
+    }
+}
+
+fn profile_rows(profiles: &[String], active: &str) -> Value {
+    profiles.iter().map(|p| json!([control_label(p, 7), u8::from(p == active)])).collect()
+}
+
+/// Przy obrotach z ekranu na biurku wartość zadana: odczyt dogania ją po 1-3 s.
+fn fan_rows(fans: &[Fan], manual: &std::collections::HashMap<String, f32>) -> Value {
+    fans.iter()
+        .map(|f| {
+            let pct = manual.get(&f.id).copied().or(f.percent).filter(|v| v.is_finite()).map(|v| v.round() as i64);
+            json!([control_label(&fan_label(f), 8), pct, crate::panel::fan_min(f)])
+        })
+        .collect()
+}
+
 /// Dane jednego odświeżenia ekranu (opis pól w `osd.js`).
-fn data(s: &Settings, readings: &[Reading], clock: &str) -> String {
+fn data(s: &Settings, readings: &[Reading], clock: &str) -> Value {
     let find = |id: &str| readings.iter().find(|r| r.id == id);
     let whole = |id: &str| find(id).and_then(|r| r.value).map(|v| v.round() as i64);
     let label = |r: &Reading, card: bool| {
@@ -417,7 +625,6 @@ fn data(s: &Settings, readings: &[Reading], clock: &str) -> String {
         "s": rows(&s.system, false),
         "b": [foot(0), foot(1), clock.to_owned()],
     })
-    .to_string()
 }
 
 /// Ekran w jednej linii, z napisami w bieżącym języku.
@@ -426,8 +633,11 @@ fn code() -> String {
         tr("GRA", "GAME"),
         tr("KARTA", "CARD"),
         "SYSTEM",
+        tr("STEROWANIE", "CONTROL"),
         tr("BRAK SYGNALU", "NO SIGNAL"),
         tr("CZEKAM NA TUNE CENTER", "WAITING FOR TUNE CENTER"),
+        tr("AKTYWNY", "ACTIVE"),
+        tr("WYJSCIE DO MENU", "EXIT TO MENU"),
     ];
     let body: Vec<&str> = SCREEN.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
     format!("{}({})", body.join(" "), json!(texts))
@@ -459,20 +669,47 @@ fn send(wire: &impl Wire, line: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Zdarzenie z linii od Pip-Boya; `None` - to nie jest pełne zdarzenie.
+fn event(line: &str) -> Option<Event> {
+    let text = line.split_once("TC!")?.1.trim_end();
+    let kind = text.chars().next()?;
+    let args = text.get(1..)?;
+    let number = |t: &str| t.parse::<usize>().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
+    match kind {
+        'P' => number(args).map(Event::Profile),
+        'B' if args.is_empty() => Some(Event::Play),
+        'F' => {
+            let (i, pct) = args.split_once(',')?;
+            Some(Event::Fan(number(i)?, number(pct).filter(|p| *p <= 100)? as u32))
+        }
+        _ => None,
+    }
+}
+
+/// Czyta z portu raz: zdarzenia przekazuje dalej, a zwraca znak po "TC"
+/// z odpowiedzi na polecenie.
+fn listen(wire: &impl Wire, lines: &mut Lines, on_event: &impl Fn(Event)) -> Result<Option<char>, String> {
+    let mut buf = [0u8; 256];
+    let n = wire.read(&mut buf)?;
+    let mut answer = None;
+    for line in lines.push(&buf[..n]) {
+        if let Some(e) = event(&line) {
+            on_event(e);
+        }
+        // Powtórzone polecenie ma po "TC" cudzysłów, a nie literę.
+        answer = answer.or_else(|| line.split("TC").skip(1).filter_map(|r| r.chars().next()).find(char::is_ascii_alphanumeric));
+    }
+    Ok(answer)
+}
+
 /// Wysyła polecenie i czeka na znak po "TC" w odpowiedzi. `None` - brak
 /// odpowiedzi w terminie albo koniec pracy.
-fn ask(wire: &impl Wire, line: &str, limit: Duration, enabled: &impl Fn() -> bool) -> Result<Option<char>, String> {
+fn ask(wire: &impl Wire, lines: &mut Lines, line: &str, limit: Duration, enabled: &impl Fn() -> bool, on_event: &impl Fn(Event)) -> Result<Option<char>, String> {
     send(wire, line)?;
     let end = Instant::now() + limit;
-    let mut lines = Lines::default();
-    let mut buf = [0u8; 256];
     while enabled() && Instant::now() < end {
-        let n = wire.read(&mut buf)?;
-        for reply in lines.push(&buf[..n]) {
-            // Powtórzone polecenie ma po "TC" cudzysłów, a nie literę.
-            if let Some(c) = reply.split("TC").skip(1).filter_map(|r| r.chars().next()).find(char::is_ascii_alphanumeric) {
-                return Ok(Some(c));
-            }
+        if let Some(c) = listen(wire, lines, on_event)? {
+            return Ok(Some(c));
         }
     }
     Ok(None)
@@ -488,9 +725,16 @@ enum End {
 }
 
 /// Jedno połączenie: rozpoznanie Pip-Boya, wgranie ekranu i odczyty.
-fn session(wire: &impl Wire, name: &str, shared: &Mutex<Shared>, limit: Duration, enabled: &impl Fn() -> bool, set: &impl Fn(Link)) -> Result<End, String> {
+fn session(wire: &impl Wire, name: &str, shared: &Mutex<Shared>, limit: Duration, enabled: &impl Fn() -> bool, set: &impl Fn(Link), wake: &impl Fn()) -> Result<End, String> {
+    let on_event = |e: Event| {
+        if let Ok(mut s) = shared.lock() {
+            s.events.push(e);
+        }
+        wake();
+    };
+    let mut lines = Lines::default();
     let silent = || crate::trf!("{name}: Pip-Boy nie odpowiada. Jeśli to się powtarza, wyłącz go i włącz.", "{name}: the Pip-Boy does not respond. If this repeats, turn it off and on.");
-    match ask(wire, PROBE, limit, enabled)? {
+    match ask(wire, &mut lines, PROBE, limit, enabled, &on_event)? {
         Some('P') => {}
         Some(_) => return Err(crate::trf!("{name}: to urządzenie nie ma funkcji Pip-Boya 3000 Mk V.", "{name}: this device lacks the Pip-Boy 3000 Mk V functions.")),
         None if !enabled() => return Ok(End::Disabled),
@@ -504,20 +748,21 @@ fn session(wire: &impl Wire, name: &str, shared: &Mutex<Shared>, limit: Duration
     while enabled() {
         let Ok((code, data, no)) = shared.lock().map(|s| (s.code.clone(), s.data.clone(), s.data_no)) else { break };
         if no == sent_no {
-            std::thread::sleep(Duration::from_millis(50));
+            // Czeka na przycisk najwyżej tyle, ile limit odczytu portu.
+            listen(wire, &mut lines, &on_event)?;
             continue;
         }
         // Pierwszy raz albo po zmianie języka.
         if loaded != code {
             send(wire, &code)?;
-            match ask(wire, LOADED, limit, enabled)? {
+            match ask(wire, &mut lines, LOADED, limit, enabled, &on_event)? {
                 Some('L') => {}
                 Some(_) => return Err(crate::trf!("{name}: ekran nie uruchomił się na Pip-Boyu.", "{name}: the screen did not start on the Pip-Boy.")),
                 None => break,
             }
             loaded = code;
         }
-        match ask(wire, &format!("print('TC'+(global.tc?(tc({data}),1):0))"), limit, enabled)? {
+        match ask(wire, &mut lines, &format!("print('TC'+(global.tc?(tc({data}),1):0))"), limit, enabled, &on_event)? {
             Some('1') => set(Link::Connected(name.to_owned())),
             Some(_) => return Ok(End::Closed),
             None => break,
@@ -558,7 +803,7 @@ fn run(shared: &Mutex<Shared>, stop: &AtomicBool, wake: impl Fn()) {
                             if !shared.lock().is_ok_and(|s| matches!(s.link, Link::Error(_))) {
                                 set(Link::Starting(name.clone()));
                             }
-                            let end = session(&port, &name, shared, REPLY, &enabled, &set);
+                            let end = session(&port, &name, shared, REPLY, &enabled, &set, &wake);
                             let _ = port.flush();
                             end
                         }
