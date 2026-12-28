@@ -22,7 +22,8 @@
 //!
 //! Parametry: `--minimized` (start zminimalizowany - przy włączonym zasobniku
 //!            od razu do ikony przy zegarze; używany przez autostart),
-//!            `--demo` (symulowana karta graficzna).
+//!            `--demo` (symulowana karta graficzna),
+//!            `--renderer opengl|directx|directx-software` (sposób rysowania okna).
 
 mod amd_tab;
 mod audio_latency;
@@ -108,6 +109,7 @@ mod portable;
 mod power_tab;
 mod radeon;
 mod rebar;
+mod renderer;
 mod rgb;
 mod rgb_tab;
 mod sensors;
@@ -2366,7 +2368,7 @@ fn main() -> eframe::Result<()> {
         portable::cleanup_old();
     }
 
-    let options = eframe::NativeOptions {
+    let options = || eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(tray::WINDOW_TITLE)
             .with_icon(window_icon())
@@ -2378,11 +2380,7 @@ fn main() -> eframe::Result<()> {
             .with_resizable(false),
         ..Default::default()
     };
-    eframe::run_native(
-        tray::WINDOW_TITLE,
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    renderer::run(tray::WINDOW_TITLE, &args, options, App::new)
 }
 
 /// Wątek z nazwą (widoczną w narzędziach diagnostycznych i przy pomiarach CPU).

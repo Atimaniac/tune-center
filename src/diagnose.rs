@@ -315,6 +315,7 @@ fn system(r: &mut Report, live: &Live, hw: &mut Vec<String>) {
         reg::get_dword(reg::HKLM, NT, "UBR").unwrap_or(0)
     );
     r.info(format!("Windows: {build}"));
+    r.info(format!("window drawn with: {}", crate::renderer::used().unwrap_or_else(|| "no window".to_owned())));
     r.info(format!(
         "program folder: {}",
         program_dir()

@@ -1,6 +1,6 @@
 [package]
 name = "tunecenter"
-version = "0.75.52"
+version = "0.75.53"
 edition = "2021"
 authors = ["Atimaniac"]
 license = "GPL-3.0-or-later"
@@ -8,14 +8,17 @@ repository = "https://github.com/Atimaniac/tune-center"
 description = "Tune Center: karta graficzna (Nvidia, AMD), wentylatory, czujniki i pobor mocy w jednym oknie (Windows)"
 
 [dependencies]
-# Renderer glow (OpenGL), jak do wersji 0.29; bez wgpu (domyślnego od 0.30).
+# Renderer glow (OpenGL), a gdy sterownik go nie daje - wgpu tylko z DirectX 12
+# (src/renderer.rs).
 # Bez "default_fonts": jedyną czcionką interfejsu jest Inter z assets/.
 eframe = { version = "0.37", default-features = false, features = [
     "glow",
+    "wgpu_no_default_features",
     "accesskit",
     "clipboard",
     "links",
 ] }
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Direct3D 12: root signature i potoki przy kompilacji shaderów z góry.

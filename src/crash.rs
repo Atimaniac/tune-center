@@ -43,7 +43,7 @@ fn write(report: &str) {
 
 /// Okno systemowe z opisem błędu (działa też, gdy okno programu już nie żyje).
 #[cfg(windows)]
-fn message_box(title: &str, text: &str) {
+pub(crate) fn message_box(title: &str, text: &str) {
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
@@ -64,7 +64,7 @@ fn message_box(title: &str, text: &str) {
 }
 
 #[cfg(not(windows))]
-fn message_box(_: &str, _: &str) {}
+pub(crate) fn message_box(_: &str, _: &str) {}
 
 fn show(report: &str, closing: bool) {
     let title = crate::i18n::tr("Tune Center - błąd programu", "Tune Center - program error");
