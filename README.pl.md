@@ -24,7 +24,7 @@ A = ustawienia Tune Center + Intel Power Plan bez parkowania rdzeni E. B = ustaw
 
 **Co to robi.** Gdy działa wykryta gra, Tune Center nadaje wszystkim programom w tle najniższy priorytet karty graficznej w harmonogramie GPU systemu Windows (udokumentowane wywołanie `D3DKMTSetProcessSchedulingPriorityClass`). Gra dostaje wtedy kartę jako pierwsza, ilekroć chce jej coś innego: przeglądarka z filmem, animowana tapeta, launcher, okno komunikatora. Nic nie jest wstrzykiwane ani zamykane; programy działają dalej, tylko czekają na kartę. Po zamknięciu gry każdy priorytet wraca do poprzedniej wartości.
 
-- **Gdzie:** TUNE > System, „W trakcie gry: najniższy priorytet karty graficznej dla programów w tle”.
+- **Gdzie:** TUNE > Power plan, karta GPU Power Plan, „Daj grze pierwszeństwo na karcie przed programami w tle”.
 - **Wymaga:** włączonego sprzętowo przyspieszonego planowania GPU (HAGS); strona mówi o tym, gdy jest wyłączone.
 - **Nie rusza:** samego Windows, powłoki, dźwięku oraz programów nagrywających i nakładek (OBS, nakładka NVIDIA, Game Bar, RTSS, Steam), które z niższym priorytetem gubiłyby klatki.
 
@@ -1020,7 +1020,7 @@ wyniki, problemy z myszą) i `NetworkThrottlingIndex` (więcej przerwań).
 Większość pozycji wymaga uprawnień administratora.
 ### Priorytet GPU dla programów w tle podczas gry
 
-Opcja na stronie System, oznaczona jako przetestowana: „W trakcie gry: najniższy priorytet karty graficznej dla programów w tle”. Gdy działa gra, każdy program w tle dostaje najniższy priorytet karty w harmonogramie GPU systemu Windows, więc gra dostaje kartę jako pierwsza; po zamknięciu gry priorytety wracają. Wymaga włączonego HAGS; Windows, dźwięk oraz programy nagrywające i nakładki nie są ruszane. Zmierzone w Tune Mark z obciążeniem karty w tle: wynik +45% w pełnej rozdzielczości i +34% w oknie 640×360 (tabele na początku tej strony).
+Opcja na stronie Power plan, w karcie GPU Power Plan: „Daj grze pierwszeństwo na karcie przed programami w tle”. Gdy działa gra, każdy program w tle dostaje najniższy priorytet karty w harmonogramie GPU systemu Windows, więc gra dostaje kartę jako pierwsza; po zamknięciu gry priorytety wracają. Wymaga włączonego HAGS; Windows, dźwięk oraz programy nagrywające i nakładki nie są ruszane. Zmierzone w Tune Mark z obciążeniem karty w tle: wynik +45% w pełnej rozdzielczości i +34% w oknie 640×360 (tabele na początku tej strony).
 
 ### Sprzęt a opóźnienie i zacięcia
 
@@ -1028,8 +1028,8 @@ Odczyt na stronie System, który niczego nie zmienia. Uruchamia się przy otwarc
 
 ### Podtrzymywanie rdzenia karty graficznej
 
-Opcja na stronie System: "W trakcie gry podtrzymuj rdzeń procesora obsługujący
-kartę graficzną". Sterownik karty wykonuje swoje procedury DPC na jednym
+Opcja na stronie Power plan, w karcie GPU Power Plan: "Nie usypiaj rdzenia
+procesora obsługującego kartę". Sterownik karty wykonuje swoje procedury DPC na jednym
 rdzeniu procesora. Gdy ten rdzeń zasypia między przerwaniami, po wybudzeniu
 działa wolniej i te same procedury trwają kilka razy dłużej. Po uruchomieniu
 gry program sprawdza, który to rdzeń (śledzenie 2 s, administrator), i
@@ -1121,7 +1121,7 @@ E (energooszczędny). Dźwięk jest przenoszony na rdzeń P. Gdy samą kartę
 graficzną obsługuje rdzeń E, karta pokazuje ostrzeżenie i przycisk "Przenieś
 kartę graficzną na rdzeń P" - restartuje on kartę graficzną, więc ekran gaśnie
 na kilka sekund, a otwarte gry mogą się zamknąć. Rdzeń karty i jego rodzaj
-widać też obok opcji podtrzymywania rdzenia na stronie System.
+widać też w trakcie gry przy opcji podtrzymywania rdzenia na stronie Power plan.
 
 
 Pomiar na i7-13850HX z RTX 5070: wątek o najwyższym priorytecie na rdzeniu
@@ -1248,7 +1248,7 @@ chwili. Wynik to przyczyna prawdopodobna - program niczego w grze nie zmienia:
 - **karta graficzna zajęta przez program (nazwa)** - inny program pracował na
   tym samym silniku karty co gra przez co najmniej 4 ms i 30 % czasu klatki
   (zdarzenia DxgKrnl o kolejkach karty). Pomaga najniższy priorytet karty dla
-  programów w tle (TUNE > System),
+  programów w tle (TUNE > Power plan),
 - **reset karty graficznej** - karta przestała odpowiadać i Windows uruchomił
   jej sterownik od nowa (TDR),
 - **Windows zapisywał zrzut pamięci** - po błędzie sterownika Windows

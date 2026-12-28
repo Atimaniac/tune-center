@@ -2128,78 +2128,12 @@ impl eframe::App for App {
                         }
                         _ => {
                             let (elevated, c, plan) = (self.elevated, &mut self.fans.config, &self.power_plan);
-                            let irq_panel = &mut self.dpc.irq;
                             let whea = &mut self.whea;
                             let profile_crashes = &mut self.profile_crashes;
                             let driver_issues = &mut self.driver_issues;
                             let repair = &mut self.repair;
                             let chain_check = &mut self.chain_check;
                             self.tune.ui(ui, elevated, &mut |ui| {
-                                // Rdzeń obsługujący kartę graficzną nie zasypia w trakcie gry.
-                                let (game, cpu, error) = plan.awake();
-                                // Rdzeń karty (i jego rodzaj P / E) także przed uruchomieniem gry.
-                                let ctx = ui.ctx().clone();
-                                irq_panel.ensure_scanned(elevated, move || ctx.request_repaint());
-                                ui.horizontal_wrapped(|ui| {
-                                    let label = crate::i18n::tr(
-                                        "W trakcie gry podtrzymuj rdzeń procesora obsługujący kartę graficzną",
-                                        "While a game runs, keep the processor core that serves the graphics card awake",
-                                    );
-                                    let hover = crate::i18n::tr(
-                                        "Sterownik karty graficznej wykonuje swoje procedury DPC na jednym rdzeniu procesora. Gdy ten rdzeń zasypia między przerwaniami, po wybudzeniu działa wolniej i te same procedury trwają kilka razy dłużej. Po uruchomieniu gry program sprawdza, który to rdzeń (2 s, wymaga administratora), i uruchamia na nim pustą pętlę o najniższym priorytecie, dopóki gra działa. Gra i inne programy mają przed nią pierwszeństwo. Koszt: ten jeden rdzeń pokazuje 100 % użycia i pobiera więcej energii. W pomiarach na i7-13850HX z RTX 5070 najdłuższe DPC sterownika pod obciążeniem spadło z 229-280 µs do 113-144 µs. Sprawdź u siebie na stronie Stutter.",
-                                        "The graphics driver runs its DPC routines on one processor core. When that core sleeps between interrupts, it runs slower after waking and the same routines take several times longer. When a game starts, the program finds that core (2 s, needs administrator rights) and runs an empty loop on it at the lowest priority while the game runs. The game and other programs take precedence over it. Cost: that one core shows 100 % usage and draws more power. Measured on an i7-13850HX with an RTX 5070, the driver's longest DPC under load fell from 229-280 µs to 113-144 µs. Check on your PC on the Stutter page.",
-                                    );
-                                    if ui.checkbox(&mut c.gpu_core_awake, label).on_hover_text(hover).changed() {
-                                        c.save();
-                                        plan.set(plan_settings(c, false));
-                                    }
-                                    if c.gpu_core_awake {
-                                        let (text, color) = match (&game, cpu, &error) {
-                                            (Some(g), Some(cpu), _) => (
-                                                {
-                                                    let core = irq::core_label(irq::classes(), cpu);
-                                                    if irq::core_kind(irq::classes(), cpu) == Some('E') {
-                                                        crate::trf!("aktywne: {g}, rdzeń {core} - przenieś kartę na rdzeń P na stronie Stutter", "active: {g}, core {core} - move the card to a P core on the Stutter page")
-                                                    } else {
-                                                        crate::trf!("aktywne: {g}, rdzeń {core}", "active: {g}, core {core}")
-                                                    }
-                                                },
-                                                theme::ok(),
-                                            ),
-                                            (Some(_), None, Some(e)) => (e.clone(), theme::warn()),
-                                            (Some(g), None, None) => {
-                                                (crate::trf!("{g}: szukanie rdzenia...", "{g}: finding the core..."), muted())
-                                            }
-                                            (None, ..) if !elevated => (
-                                                crate::i18n::tr("wymaga administratora", "needs administrator rights").to_owned(),
-                                                theme::warn(),
-                                            ),
-                                            (None, ..) => (
-                                                match irq::gpu_core(&irq_panel.devices, irq_panel.measured()) {
-                                                    Some(core) => crate::trf!(
-                                                        "czeka na grę; karta graficzna: rdzeń {}",
-                                                        "waiting for a game; graphics card: core {}",
-                                                        irq::core_label(irq::classes(), core)
-                                                    ),
-                                                    None => crate::i18n::tr("czeka na grę", "waiting for a game").to_owned(),
-                                                },
-                                                muted(),
-                                            ),
-                                        };
-                                        ui.label(RichText::new(text).size(12.5).color(color));
-                                    } else if let Some(core) = irq::gpu_core(&irq_panel.devices, irq_panel.measured()) {
-                                        // Opcja wyłączona: sama informacja o rdzeniu karty.
-                                        ui.label(
-                                            RichText::new(crate::trf!(
-                                                "karta graficzna: rdzeń {}",
-                                                "graphics card: core {}",
-                                                irq::core_label(irq::classes(), core)
-                                            ))
-                                            .size(12.5)
-                                            .color(muted()),
-                                        );
-                                    }
-                                });
                                 // Rzadsze odczyty czujników w trakcie gry.
                                 ui.horizontal_wrapped(|ui| {
                                     let label = crate::i18n::tr(
@@ -2224,54 +2158,6 @@ impl eframe::App for App {
                                     c.save();
                                     plan.set(plan_settings(c, false));
                                 }
-                                // Priorytet karty programów w tle (zmierzone, ważna pozycja).
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    let star = egui::Color32::from_rgb(0xF2, 0xB8, 0x2E);
-                                    history::star(ui, star).on_hover_text(crate::i18n::tr("Ważna i przetestowana opcja", "Important and tested option"));
-                                    let label = crate::i18n::tr(
-                                        "W trakcie gry: najniższy priorytet karty graficznej dla programów w tle",
-                                        "While a game runs: lowest graphics card priority for background programs",
-                                    );
-                                    if ui.checkbox(&mut c.game_gpu_bg_idle, label).changed() {
-                                        c.save();
-                                        plan.set(plan_settings(c, false));
-                                    }
-                                    history::badge(ui, crate::i18n::tr("PRZETESTOWANE", "TESTED"), star);
-                                    #[cfg(windows)]
-                                    let hags = power_plan::gpu_bg::hags();
-                                    #[cfg(not(windows))]
-                                    let hags: Option<bool> = None;
-                                    if c.game_gpu_bg_idle {
-                                        let (text, color) = match (plan.gpu_bg(), hags) {
-                                            (_, Some(false)) => (
-                                                crate::i18n::tr(
-                                                    "nie działa: włącz „Sprzętowo przyspieszone planowanie GPU” (Ustawienia > System > Ekran > Grafika)",
-                                                    "not working: turn on \"Hardware-accelerated GPU scheduling\" (Settings > System > Display > Graphics)",
-                                                )
-                                                .to_owned(),
-                                                theme::warn(),
-                                            ),
-                                            (Some(n), _) => (crate::trf!("aktywne: {n} programów w tle", "active: {n} background programs"), theme::ok()),
-                                            (None, _) => (crate::i18n::tr("czeka na grę", "waiting for a game").to_owned(), muted()),
-                                        };
-                                        ui.label(RichText::new(text).size(12.5).color(color));
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.add_space(22.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(crate::i18n::tr(
-                                                "Gra dostaje kartę graficzną przed programami w tle (przeglądarka z wideo, animowana tapeta, komunikator). Zmierzone na i7-13850HX z RTX 5070, gdy program w tle mocno obciąża kartę: gra w pełnym ekranie +44 % FPS, 1 % low +50 %, opóźnienie -45 %, zacięcia -39 %; gra ograniczona przez procesor +34 % FPS i 1 % low, płynność lepsza o 38 % (opóźnienie +23 %, bo karta wyświetla więcej klatek). Gdy nic w tle nie używa karty, wynik się nie zmienia. Wymaga sprzętowo przyspieszonego planowania GPU (HAGS). Gra, nagrywanie (OBS, NVIDIA, pasek gry), Steam i procesy systemowe nie są ruszane; priorytety wracają po zamknięciu gry.",
-                                                "The game gets the graphics card ahead of background programs (a browser playing video, an animated wallpaper, a messenger). Measured on an i7-13850HX with an RTX 5070 while a background program loads the card heavily: a full-screen game +44 % FPS, 1 % low +50 %, latency -45 %, hitches -39 %; a CPU-bound game +34 % FPS and 1 % low, smoothness 38 % better (latency +23 %, because the card shows more frames). When nothing in the background uses the card, the result does not change. Needs hardware-accelerated GPU scheduling (HAGS). The game, recording (OBS, NVIDIA, Game Bar), Steam and system processes are not touched; priorities return when the game closes.",
-                                            ))
-                                            .size(12.0)
-                                            .color(muted()),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
                                 ui.add_space(4.0);
                                 // Błędy sprzętowe z dziennika Windows.
                                 whea.ui(ui);
