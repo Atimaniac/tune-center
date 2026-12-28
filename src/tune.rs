@@ -274,6 +274,45 @@ pub(crate) mod reg {
         Ok(())
     }
 
+    /// Podmienia istniejącą wartość tekstową bez zmiany jej typu (REG_SZ albo
+    /// REG_EXPAND_SZ) i sprawdza zapis odczytem.
+    pub fn replace_string(root: Hkey, path: &str, name: &str, text: &str) -> Result<(), String> {
+        let Some(key) = open(root, path, true) else {
+            return Err(crate::trf!("rejestr {path}: brak dostępu", "registry {path}: no access"));
+        };
+        let n = wide(name);
+        let mut kind = 0u32;
+        let data = wide(text);
+        // SAFETY: pytanie o sam typ, potem zapis bufora o podanej długości w bajtach.
+        let r = unsafe {
+            match RegQueryValueExW(key.0, n.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), std::ptr::null_mut()) {
+                0 if kind == 1 || kind == 2 => RegSetValueExW(key.0, n.as_ptr(), 0, kind, data.as_ptr() as *const u8, (data.len() * 2) as u32),
+                0 => 13, // ERROR_INVALID_DATA: to nie jest tekst
+                r => r,
+            }
+        };
+        if r != 0 {
+            return Err(crate::trf!("rejestr {path}\\{name}: błąd {r}", "registry {path}\\{name}: error {r}"));
+        }
+        if get_string(root, path, name).as_deref() != Some(text) {
+            return Err(crate::trf!("{name}: zapis nie został potwierdzony odczytem", "{name}: the write was not confirmed by reading back"));
+        }
+        Ok(())
+    }
+
+    /// Usuwa klucz bez wartości i podkluczy; inny zostaje bez zmian.
+    pub fn delete_empty(root: Hkey, path: &str) {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegDeleteKeyExW(key: Hkey, sub: *const u16, sam: u32, reserved: u32) -> i32;
+        }
+        if exists(root, path) && values(root, path).is_empty() && subkeys(root, path).is_empty() {
+            let p = wide(path);
+            // SAFETY: ścieżka zakończona zerem; klucza z podkluczami system nie usunie.
+            unsafe { RegDeleteKeyExW(root, p.as_ptr(), KEY_WOW64_64KEY, 0) };
+        }
+    }
+
     pub fn exists(root: Hkey, path: &str) -> bool {
         open(root, path, false).is_some()
     }
@@ -624,6 +663,12 @@ pub(crate) fn remember(key: &str, value: serde_json::Value) {
     });
 }
 
+/// Zapisuje kopię pozycji, która sama łączy ją z poprzednią.
+#[cfg(windows)]
+pub(crate) fn replace_original(key: &str, value: serde_json::Value) {
+    change_backup(|b| b.values.insert(key.to_owned(), value.clone()) != Some(value));
+}
+
 pub(crate) fn forget(key: &str) {
     change_backup(|b| b.values.remove(key).is_some());
 }
@@ -896,7 +941,7 @@ fn reg_set(
 // trzyma konfigurację w pamięci i potrafi nadpisać wpis zmieniony w rejestrze)
 
 #[cfg(windows)]
-mod service {
+pub(crate) mod service {
     use std::ffi::c_void;
 
     type Handle = *mut c_void;
@@ -982,6 +1027,57 @@ mod service {
         let running =
             unsafe { QueryServiceStatus(svc.0, &mut status) } != 0 && status[1] == RUNNING;
         Ok((start, running))
+    }
+
+    /// Czeka do 20 s na stan `wanted`.
+    fn wait(svc: &H, name: &str, wanted: u32) -> Result<(), String> {
+        for _ in 0..200 {
+            let mut status = [0u32; 7];
+            // SAFETY: SERVICE_STATUS = 7 × u32.
+            if unsafe { QueryServiceStatus(svc.0, &mut status) } == 0 {
+                return Err(last_error(name));
+            }
+            if status[1] == wanted {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(if wanted == RUNNING {
+            crate::trf!("usługa {name} nie uruchomiła się - uruchom ponownie komputer", "service {name} did not start - restart the computer")
+        } else {
+            crate::trf!("usługa {name} nie zatrzymała się", "service {name} did not stop")
+        })
+    }
+
+    /// Zatrzymuje usługę i czeka na koniec; typ uruchamiania zostaje.
+    pub fn stop(name: &str) -> Result<(), String> {
+        let (_scm, svc) = open(name, SERVICE_QUERY_STATUS | SERVICE_STOP)?;
+        let mut status = [0u32; 7];
+        // SAFETY: jak w `state`.
+        if unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+            let e = last_error(name);
+            // Zatrzymana w międzyczasie albo właśnie się zatrzymuje.
+            return wait(&svc, name, STOPPED).map_err(|_| e);
+        }
+        wait(&svc, name, STOPPED)
+    }
+
+    /// Uruchamia usługę (także taką, która dopiero się zatrzymuje) i czeka.
+    pub fn start(name: &str) -> Result<(), String> {
+        let (_scm, svc) = open(name, SERVICE_QUERY_STATUS | SERVICE_START)?;
+        let mut status = [0u32; 7];
+        // SAFETY: jak w `state`.
+        unsafe { QueryServiceStatus(svc.0, &mut status) };
+        if status[1] == RUNNING {
+            return Ok(());
+        }
+        const STOP_PENDING: u32 = 3;
+        if status[1] == STOP_PENDING {
+            wait(&svc, name, STOPPED)?;
+        }
+        // Błąd uruchomienia pokaże brak stanu „działa”.
+        unsafe { StartServiceW(svc.0, 0, std::ptr::null()) };
+        wait(&svc, name, RUNNING)
     }
 
     /// Ustawia typ uruchamiania; przy wyłączeniu zatrzymuje usługę, przy
@@ -2594,6 +2690,23 @@ pub(crate) fn read_all(cpu_x3d: bool) -> Vec<Item> {
         warning: None,
     });
     items.extend(nvidia_items());
+    if let Some(state) = crate::nv_telemetry::state() {
+        items.push(Item {
+            key: crate::nv_telemetry::KEY.into(),
+            name: text("Telemetria NVIDIA wyłączona", "NVIDIA telemetry off"),
+            desc: crate::i18n::tr(
+                "Blokuje wtyczki telemetrii sterownika (sesje gier, NvTopps, zdarzenia sterownika), wyłącza logi usług NVIDIA i odcina NVIDIA App od serwera telemetrii. Nie zmienia FPS. Zamknij NVIDIA App przed zmianą; usługi NVIDIA uruchomią się ponownie (kilka sekund). Aktualizacja sterownika albo NVIDIA App może to częściowo cofnąć - przełącznik pokaże wtedy OFF.",
+                "Blocks the driver's telemetry plugins (game sessions, NvTopps, driver events), turns off NVIDIA service logs and cuts NVIDIA App off from the telemetry server. Does not change FPS. Close NVIDIA App first; NVIDIA services restart (a few seconds). A driver or NVIDIA App update may partly undo it - the switch then shows OFF.",
+            ),
+            group: Group::Proven,
+            restart: false,
+            state,
+            warning: Some(text(
+                "Automatyczne podkręcanie w NVIDIA App przestaje działać (używa NvTopps).",
+                "Automatic Tuning in NVIDIA App stops working (it uses NvTopps).",
+            )),
+        });
+    }
 
     // --- grupa B
     for d in devices::list() {
@@ -2885,6 +2998,7 @@ pub(crate) fn set(key: &str, on: bool) -> Result<(), String> {
         "mouse_accel" => return mouse_set(on),
         "memory_compression" => return memory_compression_set(on),
         "sysmain" => return sysmain_set(on),
+        crate::nv_telemetry::KEY => return crate::nv_telemetry::set(on),
         "audio_latency" => {
             // Oryginał to "wyłączone" - "Przywróć ustawienia Windows" też to cofa.
             if on {
@@ -3283,6 +3397,10 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, cpu_x3d: bool, repain
                 let mut skipped = Vec::new();
                 for key in keys {
                     let item = before.iter().find(|i| i.key == key);
+                    // Telemetria NVIDIA sama pomija to, co zmieniło się od tamtej
+                    // pory; po aktualizacji sterownika część zmian nadal działa.
+                    #[cfg(windows)]
+                    let item = item.filter(|i| i.key != crate::nv_telemetry::KEY);
                     match restore_action(item.map(|i| &i.state)) {
                         Restore::Revert => {
                             update(&|s| s.busy = Some(key.clone()));

@@ -980,6 +980,14 @@ Sprawdzone (Microsoft, producenci sprzętu):
   nagłym obciążeniu; brakujący zakres ustawienia w rejestrze jest uzupełniany).
 - NVIDIA (profil globalny): V-Sync włączona i limit klatek nieco poniżej
   odświeżania (dla G-SYNC), Low Latency Mode On.
+- Telemetria NVIDIA wyłączona - jeden przełącznik: blokada wtyczek `_NvGSTPlugin`, `_NvTopps` i
+  `_DisplayDriverRAS`, poziom logów usług NVIDIA 0 (rejestr, `arguments.txt`,
+  pliki .conf, .json i .nvi) i adres serwera telemetrii w plikach NVIDIA App
+  zamieniony na 0.0.0.0. Nie usuwa plików i nie zmienia plików .inf. Usługi
+  NVIDIA uruchamiają się ponownie. Bez wpływu na FPS; Automatyczne podkręcanie
+  w NVIDIA App przestaje działać. Aktualizacja sterownika może to częściowo
+  cofnąć - przełącznik pokaże wtedy OFF. Wyłączenie przełącznika przywraca
+  poprzednie wartości i odblokowuje też wtyczki zablokowane innym programem.
 
 Do przetestowania na własnym sprzęcie (porównaj LatencyMon przed i po):
 - NVIDIA: tryb energii „maksymalna wydajność” (wyższy pobór w spoczynku).

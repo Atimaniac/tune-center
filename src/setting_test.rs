@@ -553,8 +553,8 @@ const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 const E_PARKING: &str = "0cc5b647-c1df-4637-891a-dec35c318584";
 
 /// Ustawienia pomijane w teście wszystkich naraz: sieć (zmiana zrywa połączenie)
-/// i usługi Windows.
-const ALL_SKIP: &[&str] = &["nic_power", "nic_moderation", "nic_eee", "fast_startup", "sysmain"];
+/// i usługi.
+const ALL_SKIP: &[&str] = &["nic_power", "nic_moderation", "nic_eee", "fast_startup", "sysmain", "nv_telemetry"];
 
 /// Plan zasilania Zrównoważony (domyślny Windows).
 const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
@@ -562,7 +562,7 @@ const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 /// Ustawienia, które nie nadają się do testu na teście karty: sieć, mysz,
 /// podświetlenie, start Windows i usługi (zmiana nie działa od razu albo
 /// nie dotyczy testu).
-const SKIP: &[&str] = &["nic_power", "nic_moderation", "nic_eee", "mouse_accel", "dynamic_lighting", "fast_startup", "sysmain", "mouse_background", "fth", "audio_latency"];
+const SKIP: &[&str] = &["nic_power", "nic_moderation", "nic_eee", "mouse_accel", "dynamic_lighting", "fast_startup", "sysmain", "mouse_background", "fth", "audio_latency", "nv_telemetry"];
 
 /// Kandydaci z listy strony System: tylko bez restartu, z odczytanym stanem.
 pub fn candidates(items: &[crate::tune::Item]) -> Vec<Candidate> {

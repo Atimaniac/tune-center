@@ -265,8 +265,9 @@ pub fn from_tune(items: &[Item]) -> (Vec<Rec>, Vec<String>) {
         match &item.state {
             State::Optimized(_) => done.push(item.name.clone()),
             State::Default(current) => {
-                // Pozycje wycofane z programu można tylko przywrócić.
-                if matches!(item.key.as_str(), "responsiveness") {
+                // Pozycje wycofane z programu można tylko przywrócić; telemetria
+                // NVIDIA to wybór prywatności, nie wydajności.
+                if matches!(item.key.as_str(), "responsiveness" | "nv_telemetry") {
                     continue;
                 }
                 let (effect, cost) = impact(&item.key);
@@ -465,6 +466,7 @@ mod tests {
             item("sysmain", Group::Proven, State::Optimized("off".into())),
             item("pcie_aspm", Group::Proven, State::Unsupported("no".into())),
             item("responsiveness", Group::Test, State::Default("20".into())),
+            item("nv_telemetry", Group::Proven, State::Default("on".into())),
             item("msi:PCI\\VEN_10DE", Group::Test, State::Default("off".into())),
         ];
         let (recs, done) = from_tune(&items);

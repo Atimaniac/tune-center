@@ -115,6 +115,18 @@ parametry. Każdy plik ma notę praw autorskich projektu źródłowego.
 - Tune Center nie jest oficjalnym wydaniem SCSKiller i nie jest powiązany z
   jego autorami.
 
+### NVTR
+
+- NVTR by Exostenza and Brian (indep-arg). Technical information by m_w_h
+- Źródło: https://github.com/NVTR-Dev/NVTR; informacje techniczne:
+  https://www.reddit.com/r/nvidia/comments/1ya4riv/game_ready_studio_driver_62147_faqdiscussion/19u49wxxko6w2/
+- Licencja: GPL-3.0-only z dodatkowymi warunkami (podanie autorów, oznaczanie
+  zmienionych wersji, nazwy)
+- `src/nv_telemetry.rs` (przełącznik *Telemetria NVIDIA wyłączona*) robi te
+  same zmiany co domyślne zadania 1-4, 6, 9 i 10 programu NVTR. To niezależna
+  implementacja w Rust, nie wydanie NVTR; nie jest dziełem jego autorów ani
+  nie jest przez nich firmowana.
+
 ### OpenRGB
 
 - Źródło: https://gitlab.com/CalcProgrammer1/OpenRGB
