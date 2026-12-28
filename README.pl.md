@@ -307,7 +307,20 @@ niedostępne.
   offsety. Temperatura karty i procesora jest w SENSORS, wentylator w FAN.
   Źródła: NVML (oficjalne), NVAPI, Windows. Moc na złączu 16-pin i w slocie
   PCIe oraz ich napięcia nie są dostępne w publicznym API Nvidii.
-- **Zegary**: offset rdzenia i pamięci; zakresy suwaków podaje sterownik.
+- **Zegary**: offset rdzenia; zakres suwaka podaje sterownik.
+- **Pamięć** (NVIDIA): suwak offsetu, blokada offsetu ("Przywróć fabryczne"
+  zeruje wtedy krzywą i rdzeń, a pamięć zostawia) i szukanie najlepszego
+  offsetu. Program sprawdza
+  kolejne offsety (szybko: co 500 MHz do +2000, dalej co 250; dokładnie: dwa
+  razy gęściej i po 60 s na krok), zawsze także ten ustawiony teraz. Przy każdym
+  szuka błędów i mierzy przepustowość. Wykres i tabela pokazują każdy krok:
+  zegar, przepustowość, zysk, błędy i ocenę (PASS, bez zysku, zwalnia, błędy,
+  awaria). GDDR6X i GDDR7 przy za wysokim zegarze powtarzają transfery zamiast
+  psuć dane, więc zalecany jest najniższy offset bez błędów z przepustowością w
+  granicach 0,5 % najlepszej. Zalecenie można od razu ustawić, potwierdzić
+  testem 5 min i zapisać w profilu. Po teście wraca offset sprzed niego;
+  ostatni wynik zostaje w `gpu-mem-scan.json`. Jeśli test zawiesi komputer,
+  po starcie program podaje offset, przy którym się urwał.
 - **Krzywa V/F**:
   - przeciągnij punkt w pionie, aby zmienić zegar przy danym napięciu,
   - Shift + przeciąganie przesuwa całą krzywą,
