@@ -95,6 +95,8 @@ mod irq;
 mod logo_tool;
 mod lz4;
 mod nvcp;
+#[cfg(windows)]
+mod nv_telemetry;
 mod nvdriver;
 mod oled_fix;
 mod power;
