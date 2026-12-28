@@ -18,6 +18,30 @@ const BLOCK: u64 = 256 << 20;
 /// Pamięć zostawiona Windows i innym programom.
 const SPARE: u64 = 700 << 20;
 
+/// Trwa test pamięci karty - drugi zająłby resztę pamięci i zepsuł oba wyniki.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+pub fn busy() -> bool {
+    BUSY.load(Relaxed)
+}
+
+pub struct Busy;
+
+impl Busy {
+    pub fn take() -> Result<Self, String> {
+        if BUSY.swap(true, Relaxed) {
+            return Err(crate::i18n::tr("trwa inny test pamięci karty", "another graphics memory test is running").to_owned());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Relaxed);
+    }
+}
+
 /// Tryby: 0 - zapis, 1 - sprawdzenie, 2 - zerowanie wyniku, 3 - celowy błąd
 /// jednego słowa (tylko do sprawdzenia samego testu).
 #[cfg(windows)]

@@ -111,7 +111,7 @@ Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:Gro
 
 [Files]
 ; Wlasnych ustawien i plikow debugowania nie pakujemy do instalatora.
-Source: "dist\*"; DestDir: "{app}"; Excludes: "*.pdb,*crash*.log,tunecenter-config.json,pctune-config.json,gpu-profile.json,gpu-profiles.json,gpu-settings.json,gpu-autoapply.pending,default-language.txt,oled-fix.json,gsp.json,tunecenter-diagnostics*.txt,tunecenter-fastload.json,tunecenter-fps.json,cpu-intel.json,cpu-intel-autoapply.pending,cpu-amd.json,cpu-amd-autoapply.pending,rebar-games.json,gpu-undervolt.json,setting-tests.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\*"; DestDir: "{app}"; Excludes: "*.pdb,*crash*.log,tunecenter-config.json,pctune-config.json,gpu-profile.json,gpu-profiles.json,gpu-settings.json,gpu-autoapply.pending,gpu-mem-scan.json,gpu-mem-scan.pending,default-language.txt,oled-fix.json,gsp.json,tunecenter-diagnostics*.txt,tunecenter-fastload.json,tunecenter-fps.json,cpu-intel.json,cpu-intel-autoapply.pending,cpu-amd.json,cpu-amd-autoapply.pending,rebar-games.json,gpu-undervolt.json,setting-tests.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -164,6 +164,8 @@ Type: files; Name: "{app}\gsp.json"
 Type: files; Name: "{app}\gpu-profile.json"
 Type: files; Name: "{app}\gpu-profiles.json"
 Type: files; Name: "{app}\gpu-settings.json"
+Type: files; Name: "{app}\gpu-mem-scan.json"
+Type: files; Name: "{app}\gpu-mem-scan.pending"
 Type: files; Name: "{app}\gpu-autoapply.pending"
 Type: files; Name: "{app}\cpu-intel.json"
 Type: files; Name: "{app}\cpu-intel-autoapply.pending"

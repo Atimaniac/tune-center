@@ -11,6 +11,8 @@ gpu-profile.json
 gpu-profiles.json
 gpu-settings.json
 gpu-autoapply.pending
+gpu-mem-scan.json
+gpu-mem-scan.pending
 tunecenter-fastload.json
 tunecenter-fps.json
 gsp.json

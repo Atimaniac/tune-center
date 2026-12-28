@@ -5,6 +5,8 @@ mod amd;
 pub mod backend;
 mod curve_editor;
 pub mod eco;
+mod mem_scan;
+mod mem_tab;
 mod nvapi;
 mod rom_override;
 pub mod client_locks;
@@ -45,6 +47,7 @@ enum Tab {
     Info,
     Clocks,
     Curve,
+    Memory,
 }
 
 /// Znacznik formatu w pliku eksportu.
@@ -155,6 +158,8 @@ pub struct GpuTab {
     gsp: crate::gsp::Panel,
     /// Pomiary sprawności przy limitach napięcia (karty Nvidia).
     undervolt: undervolt::Search,
+    /// Szukanie offsetu pamięci (karty Nvidia).
+    mem: mem_tab::MemTab,
     /// Wybrany krok limitu napięcia w pomiarach sprawności (mV).
     efficiency_step: f32,
     /// Limit zegara rdzenia: ustawiony w edycji i ostatnio zapisany do karty.
@@ -190,6 +195,9 @@ struct GpuSettings {
     /// Ostatnio zapisany lub wczytany profil (numer slotu od 0).
     #[serde(default)]
     last_slot: Option<usize>,
+    /// „Przywróć fabryczne” zostawia offset pamięci (karty Nvidia).
+    #[serde(default)]
+    mem_lock: bool,
 }
 
 fn load_settings() -> GpuSettings {
@@ -259,11 +267,12 @@ fn fmt<T: std::fmt::Display>(v: Option<T>, unit: &str) -> String {
 }
 
 impl GpuTab {
-    /// Podzakładka Overclock z argumentu `--page` (info, clocks, curve).
+    /// Podzakładka Overclock z argumentu `--page` (info, clocks, curve, memory).
     pub fn open_page(&mut self, name: &str) {
         match name {
             "clocks" => self.tab = Tab::Clocks,
             "curve" => self.tab = Tab::Curve,
+            "memory" => self.tab = Tab::Memory,
             "info" => self.tab = Tab::Info,
             _ => {}
         }
@@ -349,6 +358,7 @@ impl GpuTab {
             rebar: crate::rebar::Probe::start(),
             gsp: crate::gsp::Panel::new(!demo),
             undervolt: Default::default(),
+            mem: mem_tab::MemTab::new(demo),
             efficiency_step: undervolt::STEPS_MV[0],
             clock_limit: None,
             clock_limit_applied: None,
@@ -514,8 +524,8 @@ impl GpuTab {
                 self.curve_err = Some(e);
             }
         }
-        // Karty AMD nie mają krzywej V/F - nie zostajemy na niedostępnej zakładce.
-        if self.vendor() == Vendor::Amd && self.tab == Tab::Curve {
+        // Karty AMD nie mają krzywej V/F ani offsetu pamięci - nie zostajemy na niedostępnej zakładce.
+        if self.vendor() == Vendor::Amd && matches!(self.tab, Tab::Curve | Tab::Memory) {
             self.tab = Tab::Info;
         }
         self.sampler.set_gpu(self.gpu);
@@ -696,15 +706,21 @@ impl GpuTab {
     fn reset_defaults(&mut self) {
         // Nvidia: offset 0. AMD: fabryczna wartość maksymalnego zegara.
         self.core_new_mhz = self.offsets.core.map(|c| c.default_khz / 1000).unwrap_or(0);
-        self.mem_new_mhz = self.offsets.mem.map(|c| c.default_khz / 1000).unwrap_or(0);
+        // Blokada: zostaje offset, na którym karta pracuje teraz.
+        let locked = self.settings.mem_lock && self.vendor() == Vendor::Nvidia;
+        self.mem_new_mhz = self.offsets.mem.map(|c| if locked { c.value_khz } else { c.default_khz } / 1000).unwrap_or(0);
         self.clock_limit = None;
         self.curve.zero_all();
         if self.apply() {
-            self.status = crate::i18n::tr(
-                "Przywrócono ustawienia fabryczne.",
-                "Stock settings restored.",
-            )
-            .to_string();
+            self.status = if self.mem_new_mhz != 0 && locked {
+                crate::trf!(
+                    "Przywrócono ustawienia fabryczne. Offset pamięci został: {:+} MHz (blokada w zakładce Pamięć).",
+                    "Stock settings restored. The memory offset was kept: {:+} MHz (lock on the Memory page).",
+                    self.mem_new_mhz
+                )
+            } else {
+                crate::i18n::tr("Przywrócono ustawienia fabryczne.", "Stock settings restored.").to_string()
+            };
         }
     }
 
@@ -1047,6 +1063,7 @@ impl GpuTab {
         if let Some(m) = self.sampler.latest() {
             self.monitor = m;
         }
+        self.mem.poll();
         self.watch_driver();
     }
 
@@ -1059,8 +1076,8 @@ impl GpuTab {
             return;
         }
         self.watch_read = Some(std::time::Instant::now());
-        // Szukanie undervoltu samo zmienia krzywą.
-        if self.undervolt.shared().running {
+        // Szukanie undervoltu samo zmienia krzywą, a test pamięci jej offset.
+        if self.undervolt.shared().running || self.mem.running() {
             return;
         }
         let Ok(curve) = self.backend.curve(self.gpu) else { return };
@@ -1424,12 +1441,19 @@ impl GpuTab {
             }
         }
         ui.add_space(12.0);
-        ui.label(if amd {
-            crate::i18n::tr("Pamięć (maksymalny zegar)", "Memory (maximum clock)")
-        } else {
-            crate::i18n::tr("Pamięć", "Memory")
-        });
+        if amd {
+            ui.label(crate::i18n::tr("Pamięć (maksymalny zegar)", "Memory (maximum clock)"));
+        }
         match self.offsets.mem {
+            // Karty Nvidia: suwak pamięci jest obok jej testu.
+            Some(c) if !amd => {
+                ui.horizontal(|ui| {
+                    ui.label(crate::trf!("Offset pamięci: {:+} MHz.", "Memory offset: {:+} MHz.", c.value_khz / 1000));
+                    if ui.link(crate::i18n::tr("Zmień w zakładce Pamięć", "Change it on the Memory page")).clicked() {
+                        self.tab = Tab::Memory;
+                    }
+                });
+            }
             Some(c) => {
                 ui.add(
                     egui::Slider::new(&mut self.mem_new_mhz, c.min_khz / 1000..=c.max_khz / 1000)
@@ -1610,6 +1634,56 @@ impl GpuTab {
         }
     }
 
+    fn tab_memory(&mut self, ui: &mut egui::Ui) {
+        let blocked = if self.gpu != 0 {
+            Some(crate::i18n::tr("Test działa tylko na pierwszej karcie z listy.", "The test works only on the first card in the list."))
+        } else if self.undervolt.shared().running {
+            Some(crate::i18n::tr("Trwają pomiary krzywej V/F - poczekaj na ich koniec.", "V/F curve measurements are running - wait for them to end."))
+        } else {
+            None
+        };
+        let name = self.gpus.get(self.gpu).cloned().unwrap_or_default();
+        let view = mem_tab::View {
+            card: &name,
+            offset: self.offsets.mem.map(|c| (c.value_khz / 1000, c.max_khz / 1000)),
+            min_mhz: self.offsets.mem.map_or(0, |c| c.min_khz / 1000),
+            clock_mhz: self.monitor.mem_mhz,
+            temp_c: self.monitor.details.mem_temp_c,
+            total_mb: self.monitor.details.mem_total_mb,
+            blocked,
+        };
+        let locked = self.settings.mem_lock;
+        let action = self.mem.ui(ui, &view, &mut self.mem_new_mhz, &mut self.settings.mem_lock);
+        if self.settings.mem_lock != locked && !self.demo {
+            save_settings(&self.settings);
+        }
+        match action {
+            mem_tab::Action::None => {}
+            mem_tab::Action::Set(mhz) => {
+                // Inne niezastosowane zmiany nie mogą pójść do karty przy okazji.
+                let others = self.core_dirty() || self.curve.dirty() || self.clock_limit != self.clock_limit_applied;
+                self.mem_new_mhz = mhz;
+                if others {
+                    self.status = crate::i18n::tr(
+                        "Offset pamięci wpisany. Są też inne niezastosowane zmiany - kliknij „Zastosuj”, aby wysłać wszystkie.",
+                        "Memory offset entered. There are other unapplied changes too - click “Apply” to send them all.",
+                    )
+                    .to_string();
+                } else {
+                    self.apply();
+                }
+            }
+            mem_tab::Action::Save => {
+                self.save_mode = true;
+                self.status = crate::i18n::tr(
+                    "Wybierz numer od 1 do 5, pod którym zapisać profil.",
+                    "Choose a number from 1 to 5 to save the profile under.",
+                )
+                .to_string();
+            }
+        }
+    }
+
     fn tab_curve(&mut self, ui: &mut egui::Ui) {
         if let Some(e) = &self.curve_err {
             ui.heading(crate::i18n::tr("Krzywa V/F", "V/F curve"));
@@ -1682,6 +1756,13 @@ impl Drop for GpuTab {
     /// Zwykłe zamknięcie programu to nie zawieszenie: usuwamy znacznik,
     /// żeby automatyczne stosowanie profilu nie wyłączyło się bez powodu.
     fn drop(&mut self) {
+        // Program zamknięty w trakcie testu pamięci: wątek testu nie zdąży
+        // przywrócić offsetu.
+        if let Some(original) = self.mem.abort() {
+            if self.backend.set_offset(0, Domain::Memory, original * 1000).is_ok() {
+                mem_scan::forget();
+            }
+        }
         if let Some(marker) = pending_marker() {
             let _ = std::fs::remove_file(marker);
         }
@@ -1698,6 +1779,8 @@ impl GpuTab {
     /// Rysuje całą zakładkę wewnątrz przekazanego obszaru.
     pub fn ui(&mut self, ui: &mut egui::Ui, snap: Option<&Snapshot>) {
         self.poll();
+        // W trakcie testu pamięci karta należy do niego.
+        let testing = self.mem.running();
         if self.wiped.is_some() {
             egui::Panel::top("gpu_wiped").frame(egui::Frame::NONE).show(ui, |ui| self.wiped_banner(ui));
         }
@@ -1707,14 +1790,17 @@ impl GpuTab {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let before = self.gpu;
-                    egui::ComboBox::from_id_salt("gpu")
-                        .width((ui.available_width() - 16.0).clamp(120.0, 280.0))
-                        .selected_text(self.gpus.get(self.gpu).cloned().unwrap_or_default())
-                        .show_ui(ui, |ui| {
-                            for (i, name) in self.gpus.iter().enumerate() {
-                                ui.selectable_value(&mut self.gpu, i, name);
-                            }
-                        });
+                    let width = (ui.available_width() - 16.0).clamp(120.0, 280.0);
+                    ui.add_enabled_ui(!testing, |ui| {
+                        egui::ComboBox::from_id_salt("gpu")
+                            .width(width)
+                            .selected_text(self.gpus.get(self.gpu).cloned().unwrap_or_default())
+                            .show_ui(ui, |ui| {
+                                for (i, name) in self.gpus.iter().enumerate() {
+                                    ui.selectable_value(&mut self.gpu, i, name);
+                                }
+                            });
+                    });
                     if self.gpu != before {
                         self.reload();
                     }
@@ -1739,6 +1825,9 @@ impl GpuTab {
                         .clicked()
                         {
                             self.tab = Tab::Curve;
+                        }
+                        if theme::sub_tab_icon(ui, Some(Icon::Memory), crate::i18n::tr("Pamięć", "Memory"), self.tab == Tab::Memory).clicked() {
+                            self.tab = Tab::Memory;
                         }
                     } else {
                         ui.add_enabled(
@@ -1769,6 +1858,9 @@ impl GpuTab {
         egui::Panel::bottom("gpu_footer")
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                if testing {
+                    ui.disable();
+                }
                 ui.add_space(5.0);
                 // Wszystkie przyciski w jednym wierszu.
                 ui.horizontal_wrapped(|ui| {
@@ -1838,9 +1930,22 @@ impl GpuTab {
                     egui::ScrollArea::vertical().show(ui, |ui| self.tab_info(ui, snap));
                 }
                 Tab::Clocks => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.tab_clocks(ui));
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if testing {
+                            ui.disable();
+                        }
+                        self.tab_clocks(ui)
+                    });
                 }
-                Tab::Curve => self.tab_curve(ui),
+                Tab::Curve => {
+                    if testing {
+                        ui.disable();
+                    }
+                    self.tab_curve(ui)
+                }
+                Tab::Memory => {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.tab_memory(ui));
+                }
             });
     }
 }
@@ -1917,6 +2022,25 @@ mod wipe_tests {
 
     fn profile(core: i32, mem: i32, curve: &[(usize, i32)]) -> Profile {
         Profile { vendor: "nvidia".into(), core_offset_mhz: core, mem_offset_mhz: mem, curve: curve.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn locked_memory_offset_survives_stock() {
+        let mut g = super::GpuTab::new(true);
+        for (lock, kept) in [(true, 1500), (false, 0)] {
+            g.settings.mem_lock = lock;
+            g.core_new_mhz = 100;
+            g.mem_new_mhz = 1500;
+            g.curve.set_delta_by_index(40, 30_000);
+            assert!(g.apply());
+            // Niezastosowana zmiana suwaka nie jest offsetem do zachowania.
+            g.mem_new_mhz = 1800;
+            g.reset_defaults();
+            let now = g.backend.offsets(0).unwrap();
+            assert_eq!(now.mem.unwrap().value_khz, kept * 1000, "blokada {lock}");
+            assert_eq!(now.core.unwrap().value_khz, 0);
+            assert!(g.curve.deltas().iter().all(|(_, d)| *d == 0) && !g.dirty());
+        }
     }
 
     #[test]
