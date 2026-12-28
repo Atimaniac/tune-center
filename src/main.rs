@@ -730,6 +730,7 @@ impl App {
         }
         if let Some(page) = value("--page") {
             self.nvcp.open_page(&page);
+            self.tune.diagnostics = page == "diagnostics";
             self.tune_page = match page.as_str() {
                 "dpc" | "stutter" => 1,
                 "fastload" => 2,
@@ -2135,44 +2136,49 @@ impl eframe::App for App {
                             let driver_issues = &mut self.driver_issues;
                             let repair = &mut self.repair;
                             let chain_check = &mut self.chain_check;
-                            self.tune.ui(ui, elevated, &mut |ui| {
-                                // Rzadsze odczyty czujników w trakcie gry.
-                                ui.horizontal_wrapped(|ui| {
-                                    let label = crate::i18n::tr(
-                                        "W trakcie gry odczytuj czujniki co 3 s zamiast co sekundę",
-                                        "While a game runs, read the sensors every 3 s instead of every second",
-                                    );
-                                    let hover = crate::i18n::tr(
-                                        "Odczyt czujników płyty głównej, pamięci i każdego rdzenia procesora zajmuje procesor na ułamek milisekundy. Zmierzony koszt przy odczycie co sekundę to ok. 0,25 ms na sekundę na rdzeń i przerwy do 0,24 ms - za mało na widoczne przycięcie, ale w trakcie gry można go zmniejszyć trzykrotnie. Skutek: wykresy i krzywe wentylatorów reagują co 3 s. Po zamknięciu gry odczyt wraca do 1 s. Poza grą odczyt co 3 s działa zawsze, gdy okno jest zminimalizowane albo schowane do zasobnika.",
-                                        "Reading the motherboard, memory and per-core processor sensors holds a processor for a fraction of a millisecond. The measured cost at one read per second is about 0.25 ms per second per core and gaps of up to 0.24 ms - too little for a visible hitch, but it can be cut to a third while a game runs. Effect: charts and fan curves react every 3 s. After the game closes, reading returns to 1 s. Outside games, reading every 3 s is always used while the window is minimized or hidden in the tray.",
-                                    );
-                                    if ui.checkbox(&mut c.sensors_slow_in_game, label).on_hover_text(hover).changed() {
+                            self.tune.ui(
+                                ui,
+                                elevated,
+                                &mut |ui| {
+                                    // Rzadsze odczyty czujników w trakcie gry.
+                                    ui.horizontal_wrapped(|ui| {
+                                        let label = crate::i18n::tr(
+                                            "W trakcie gry odczytuj czujniki co 3 s zamiast co sekundę",
+                                            "While a game runs, read the sensors every 3 s instead of every second",
+                                        );
+                                        let hover = crate::i18n::tr(
+                                            "Odczyt czujników płyty głównej, pamięci i każdego rdzenia procesora zajmuje procesor na ułamek milisekundy. Zmierzony koszt przy odczycie co sekundę to ok. 0,25 ms na sekundę na rdzeń i przerwy do 0,24 ms - za mało na widoczne przycięcie, ale w trakcie gry można go zmniejszyć trzykrotnie. Skutek: wykresy i krzywe wentylatorów reagują co 3 s. Po zamknięciu gry odczyt wraca do 1 s. Poza grą odczyt co 3 s działa zawsze, gdy okno jest zminimalizowane albo schowane do zasobnika.",
+                                            "Reading the motherboard, memory and per-core processor sensors holds a processor for a fraction of a millisecond. The measured cost at one read per second is about 0.25 ms per second per core and gaps of up to 0.24 ms - too little for a visible hitch, but it can be cut to a third while a game runs. Effect: charts and fan curves react every 3 s. After the game closes, reading returns to 1 s. Outside games, reading every 3 s is always used while the window is minimized or hidden in the tray.",
+                                        );
+                                        if ui.checkbox(&mut c.sensors_slow_in_game, label).on_hover_text(hover).changed() {
+                                            c.save();
+                                            plan.set(plan_settings(c, false));
+                                        }
+                                        if c.sensors_slow_in_game && bridge::SLOW.load(std::sync::atomic::Ordering::Relaxed) {
+                                            ui.label(RichText::new(crate::i18n::tr("aktywne", "active")).size(12.5).color(theme::ok()));
+                                        }
+                                    });
+                                    // Programy w tle i Wi-Fi na czas gry.
+                                    #[cfg(windows)]
+                                    if power_plan::game_time_ui(ui, c, plan) {
                                         c.save();
                                         plan.set(plan_settings(c, false));
                                     }
-                                    if c.sensors_slow_in_game && bridge::SLOW.load(std::sync::atomic::Ordering::Relaxed) {
-                                        ui.label(RichText::new(crate::i18n::tr("aktywne", "active")).size(12.5).color(theme::ok()));
-                                    }
-                                });
-                                // Programy w tle i Wi-Fi na czas gry.
-                                #[cfg(windows)]
-                                if power_plan::game_time_ui(ui, c, plan) {
-                                    c.save();
-                                    plan.set(plan_settings(c, false));
-                                }
-                                ui.add_space(4.0);
-                                // Błędy sprzętowe z dziennika Windows.
-                                whea.ui(ui);
-                                // Awarie przypisane do profilu karty i procesora.
-                                profile_crashes.ui(ui);
-                                // Znane problemy zainstalowanego sterownika NVIDIA (NvidiaWatch).
-                                driver_issues.ui(ui);
-                                // Ustawienia zmienione przez cudze paczki poprawek.
-                                repair.ui(ui, elevated);
-                                // Sprzęt i połączenia: pad, ekran, dźwięk, tryb zasilania.
-                                chain_check.ui(ui);
-                                ui.add_space(6.0);
-                            });
+                                },
+                                &mut |ui| {
+                                    // Błędy sprzętowe z dziennika Windows.
+                                    whea.ui(ui);
+                                    // Awarie przypisane do profilu karty i procesora.
+                                    profile_crashes.ui(ui);
+                                    // Znane problemy zainstalowanego sterownika NVIDIA (NvidiaWatch).
+                                    driver_issues.ui(ui);
+                                    // Ustawienia zmienione przez cudze paczki poprawek.
+                                    repair.ui(ui, elevated);
+                                    // Sprzęt i połączenia: pad, ekran, dźwięk, tryb zasilania.
+                                    chain_check.ui(ui);
+                                    ui.add_space(6.0);
+                                },
+                            );
                         }
                     }
                 }

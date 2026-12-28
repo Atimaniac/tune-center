@@ -3294,6 +3294,8 @@ pub struct Tune {
     english: bool,
     /// Przewinąć listę na górę przy pierwszym wyświetleniu pozycji.
     scroll_top: bool,
+    /// Strona System pokazuje diagnostykę zamiast tweaków.
+    pub diagnostics: bool,
     /// Pomiar opóźnienia dźwięku głośnik → mikrofon: w toku i ostatnie wyniki
     /// (opis okresu silnika, ms albo błąd).
     audio_probe: Arc<Mutex<(bool, Vec<(String, Result<f32, String>)>)>>,
@@ -3311,6 +3313,7 @@ impl Tune {
             started: false,
             english: false,
             scroll_top: true,
+            diagnostics: false,
             audio_probe: Arc::default(),
         }
     }
@@ -3590,8 +3593,16 @@ mod tests {
 // ------------------------------------------------------------ interfejs
 
 impl Tune {
-    /// `extra` rysuje dodatkowe opcje nad listą ustawień.
-    pub fn ui(&mut self, ui: &mut eframe::egui::Ui, elevated: bool, extra: &mut dyn FnMut(&mut eframe::egui::Ui)) {
+    /// `options` rysuje opcje na czas gry nad listą tweaków, `diagnostics` -
+    /// drugi widok strony. Każdy widok przewija się w całości: w zwykłym oknie
+    /// diagnostyka nad listą zajmowała całą wysokość i tweaków nie było widać.
+    pub fn ui(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        elevated: bool,
+        options: &mut dyn FnMut(&mut eframe::egui::Ui),
+        diagnostics: &mut dyn FnMut(&mut eframe::egui::Ui),
+    ) {
         use crate::icons::Icon;
         use crate::theme;
         use eframe::egui::{self, RichText};
@@ -3609,6 +3620,21 @@ impl Tune {
             Icon::Gauge,
             "System",
         );
+        ui.horizontal(|ui| {
+            for (page, icon, label) in [
+                (false, Icon::Options, crate::i18n::tr("Tweaki", "Tweaks")),
+                (true, Icon::Sensors, crate::i18n::tr("Diagnostyka i naprawa", "Diagnostics and repair")),
+            ] {
+                if theme::sub_tab_icon(ui, Some(icon), label, self.diagnostics == page).clicked() {
+                    self.diagnostics = page;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if self.diagnostics {
+            egui::ScrollArea::vertical().id_salt("tune_diagnostics").auto_shrink([false, false]).show(ui, |ui| diagnostics(ui));
+            return;
+        }
         theme::info(
             ui,
             crate::i18n::tr(
@@ -3662,9 +3688,6 @@ impl Tune {
             }
         });
         ui.add_space(8.0);
-        extra(ui);
-
-        let width = ui.available_width() - 2.0 * 16.0 - 4.0;
         let mut change: Option<(String, bool)> = None;
         // Po pierwszym odczycie lista zaczyna się od góry.
         let mut scroll = egui::ScrollArea::vertical();
@@ -3672,7 +3695,10 @@ impl Tune {
             self.scroll_top = false;
             scroll = scroll.vertical_scroll_offset(0.0);
         }
-        scroll.id_salt("tune_scroll").show(ui, |ui| {
+        scroll.id_salt("tune_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            options(ui);
+            ui.add_space(8.0);
+            let width = ui.available_width() - 2.0 * 16.0 - 4.0;
             for (group, title, icon) in [
                 (
                     Group::Proven,

@@ -1110,8 +1110,8 @@ impl GpuTab {
         };
         let advice = if w.after_crash {
             crate::i18n::tr(
-                "Profil mógł być niestabilny - zanim go zastosujesz, sprawdź Awarie a profile (TUNE > System) albo podnieś napięcie o krok.",
-                "The profile may have been unstable - before applying it again, check Crashes and profiles (TUNE > System) or raise the voltage one step.",
+                "Profil mógł być niestabilny - zanim go zastosujesz, sprawdź Awarie a profile (TUNE > System > Diagnostyka i naprawa) albo podnieś napięcie o krok.",
+                "The profile may have been unstable - before applying it again, check Crashes and profiles (TUNE > System > Diagnostics and repair) or raise the voltage one step.",
             )
         } else {
             crate::i18n::tr("Karta działa teraz na ustawieniach fabrycznych.", "The card now runs at stock settings.")
