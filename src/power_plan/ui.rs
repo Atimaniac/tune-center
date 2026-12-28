@@ -547,26 +547,46 @@ impl PowerPlan {
                 "When the game closes, the card returns to the plan chosen below. Without this option it stays on the game plan.",
             ));
 
-            let status = background.map(|n| (crate::trf!("aktywne: {n} programów w tle", "active: {n} background programs"), theme::ok()));
+            #[cfg(windows)]
+            let hags = super::gpu_bg::hags();
+            #[cfg(not(windows))]
+            let hags: Option<bool> = None;
+            let status = if settings.gpu_bg_idle && hags == Some(false) {
+                Some((
+                    tr(
+                        "nie działa: włącz „Sprzętowo przyspieszone planowanie GPU” (Ustawienia > System > Ekran > Grafika)",
+                        "not working: turn on \"Hardware-accelerated GPU scheduling\" (Settings > System > Display > Graphics)",
+                    )
+                    .to_owned(),
+                    theme::warn(),
+                ))
+            } else {
+                background.map(|n| (crate::trf!("aktywne: {n} programów w tle", "active: {n} background programs"), theme::ok()))
+            };
             let label = tr("Daj grze pierwszeństwo na karcie przed programami w tle", "Give the game priority on the card over background programs");
             check(ui, color, &mut settings.gpu_bg_idle, label, true, status).on_hover_text(tr(
-                "Programy w tle (przeglądarka z wideo, animowana tapeta) dostają na czas gry najniższy priorytet karty. Wymaga włączonego sprzętowego planowania GPU w Windows. Ta sama opcja co na stronie System.",
-                "Background programs (a browser playing video, an animated wallpaper) get the lowest graphics card priority while the game runs. Needs hardware-accelerated GPU scheduling in Windows. The same option as on the System page.",
+                "Programy w tle (przeglądarka z wideo, animowana tapeta, komunikator) dostają na czas gry najniższy priorytet karty. Zmierzone na i7-13850HX z RTX 5070, gdy program w tle mocno obciąża kartę: gra w pełnym ekranie +44 % FPS, 1 % low +50 %, opóźnienie -45 %, zacięcia -39 %; gra ograniczona przez procesor +34 % FPS i 1 % low, płynność lepsza o 38 % (opóźnienie +23 %, bo karta wyświetla więcej klatek). Gdy nic w tle nie używa karty, wynik się nie zmienia. Wymaga sprzętowo przyspieszonego planowania GPU (HAGS). Gra, nagrywanie (OBS, NVIDIA, pasek gry), Steam i procesy systemowe nie są ruszane; priorytety wracają po zamknięciu gry.",
+                "Background programs (a browser playing video, an animated wallpaper, a messenger) get the lowest graphics card priority while the game runs. Measured on an i7-13850HX with an RTX 5070 while a background program loads the card heavily: a full-screen game +44 % FPS, 1 % low +50 %, latency -45 %, hitches -39 %; a CPU-bound game +34 % FPS and 1 % low, smoothness 38 % better (latency +23 %, because the card shows more frames). When nothing in the background uses the card, the result does not change. Needs hardware-accelerated GPU scheduling (HAGS). The game, recording (OBS, NVIDIA, Game Bar), Steam and system processes are not touched; priorities return when the game closes.",
             ));
 
             let status = match (awake, awake_error) {
                 _ if !settings.keep_awake => None,
                 (Some(cpu), _) => {
                     let core = crate::irq::core_label(crate::irq::classes(), cpu);
-                    Some((crate::trf!("aktywne: rdzeń {core}", "active: core {core}"), theme::ok()))
+                    let text = if crate::irq::core_kind(crate::irq::classes(), cpu) == Some('E') {
+                        crate::trf!("aktywne: rdzeń {core} - przenieś kartę na rdzeń P na stronie Stutter", "active: core {core} - move the card to a P core on the Stutter page")
+                    } else {
+                        crate::trf!("aktywne: rdzeń {core}", "active: core {core}")
+                    };
+                    Some((text, theme::ok()))
                 }
                 (None, Some(e)) => Some((e, theme::warn())),
                 _ => None,
             };
             let label = tr("Nie usypiaj rdzenia procesora obsługującego kartę", "Keep the processor core serving the card awake");
             check(ui, color, &mut settings.keep_awake, label, true, status).on_hover_text(tr(
-                "Na czas gry program trzyma wybudzony rdzeń, na którym działa sterownik karty - krótsze opóźnienia sterownika kosztem wyższego poboru energii. Ta sama opcja, z pełnym opisem, jest na stronie System.",
-                "While a game runs, the program keeps awake the core that runs the graphics driver - shorter driver delays at the cost of higher power use. The same option, with the full description, is on the System page.",
+                "Sterownik karty graficznej wykonuje swoje procedury DPC na jednym rdzeniu procesora. Gdy ten rdzeń zasypia między przerwaniami, po wybudzeniu działa wolniej i te same procedury trwają kilka razy dłużej. Po uruchomieniu gry program sprawdza, który to rdzeń (2 s, wymaga administratora), i uruchamia na nim pustą pętlę o najniższym priorytecie, dopóki gra działa. Gra i inne programy mają przed nią pierwszeństwo. Koszt: ten jeden rdzeń pokazuje 100 % użycia i pobiera więcej energii. W pomiarach na i7-13850HX z RTX 5070 najdłuższe DPC sterownika pod obciążeniem spadło z 229-280 µs do 113-144 µs. Sprawdź u siebie na stronie Stutter.",
+                "The graphics driver runs its DPC routines on one processor core. When that core sleeps between interrupts, it runs slower after waking and the same routines take several times longer. When a game starts, the program finds that core (2 s, needs administrator rights) and runs an empty loop on it at the lowest priority while the game runs. The game and other programs take precedence over it. Cost: that one core shows 100 % usage and draws more power. Measured on an i7-13850HX with an RTX 5070, the driver's longest DPC under load fell from 229-280 µs to 113-144 µs. Check on your PC on the Stutter page.",
             ));
             divider(ui, color);
 
