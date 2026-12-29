@@ -27,14 +27,19 @@ pub struct Active {
 
 /// Czy ścieżka procesu należy do reguły (folder: proces w środku; .exe: ten plik).
 pub fn matches(rule_path: &str, process: &str) -> bool {
-    let p = process.to_lowercase().replace('/', "\\");
-    let r = rule_path.to_lowercase().replace('/', "\\");
-    if r.ends_with(".exe") {
-        p == r
-    } else {
-        let r = r.trim_end_matches('\\');
-        p.starts_with(&format!("{r}\\"))
+    // Bez kopiowania tekstów: co 2-3 s sprawdzane są setki procesów z każdym
+    // folderem gry, a większość par różni się już na początku ścieżki.
+    let mut p = lower(process);
+    let exe = rule_path.len() >= 4 && rule_path.as_bytes()[rule_path.len() - 4..].eq_ignore_ascii_case(b".exe");
+    if exe {
+        return p.eq(lower(rule_path));
     }
+    lower(rule_path.trim_end_matches(['\\', '/'])).all(|c| p.next() == Some(c)) && p.next() == Some('\\')
+}
+
+/// Znaki ścieżki małymi literami, z "\" zamiast "/".
+fn lower(path: &str) -> impl Iterator<Item = char> + '_ {
+    path.chars().map(|c| if c == '/' { '\\' } else { c }).flat_map(char::to_lowercase)
 }
 
 /// Pierwsza reguła pasująca do któregoś z procesów; przy kilku grach wygrywa
@@ -48,9 +53,92 @@ pub fn find(rules: &[Rule], processes: &[String]) -> Option<Active> {
     })
 }
 
-/// Pełne ścieżki uruchomionych procesów (w kolejności z Toolhelp32).
+/// Skrócona lista procesów z Windows: numer i numer kolejny (nigdy nie
+/// powtarza się do restartu systemu). W odróżnieniu od Toolhelp32 i
+/// `K32EnumProcesses` system nie zbiera przy tym danych każdego wątku.
+/// `None`, gdy ta wersja Windows jej nie ma (przed Windows 11 24H2).
+#[cfg(windows)]
+fn basic_list() -> Option<Vec<(u32, u64)>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(class: u32, buffer: *mut u8, length: u32, returned: *mut u32) -> i32;
+    }
+    const BASIC_PROCESS_INFORMATION: u32 = 252;
+    const INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    static MISSING: AtomicBool = AtomicBool::new(false);
+    static SIZE: AtomicUsize = AtomicUsize::new(64 << 10);
+    if MISSING.load(Ordering::Relaxed) {
+        return None;
+    }
+    for _ in 0..6 {
+        let size = SIZE.load(Ordering::Relaxed);
+        // Bufor z u64: wpisy zawierają pola 8-bajtowe.
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        let mut need = 0u32;
+        // SAFETY: bufor o podanym rozmiarze w bajtach.
+        let status = unsafe { NtQuerySystemInformation(BASIC_PROCESS_INFORMATION, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need) };
+        if status == INFO_LENGTH_MISMATCH {
+            SIZE.store((need as usize + (16 << 10)).clamp(size + 1, 16 << 20), Ordering::Relaxed);
+            continue;
+        }
+        if status < 0 {
+            break;
+        }
+        // SAFETY: widok tych samych bajtów.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), (need as usize).min(buf.len() * 8)) };
+        let list = parse_basic(bytes);
+        // Własny proces musi być na liście - inaczej układ danych jest inny.
+        if list.iter().any(|p| p.0 == std::process::id()) {
+            return Some(list);
+        }
+        break;
+    }
+    MISSING.store(true, Ordering::Relaxed);
+    None
+}
+
+/// Wpisy SYSTEM_BASICPROCESS_INFORMATION: przesunięcie następnego (u32 pod 0),
+/// numer procesu (u64 pod 8), numer kolejny (u64 pod 24); nazwa pod 32.
+fn parse_basic(mut data: &[u8]) -> Vec<(u32, u64)> {
+    let mut out = Vec::new();
+    while data.len() >= 48 {
+        let u64_at = |i: usize| u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        out.push((u64_at(8) as u32, u64_at(24)));
+        let next = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+        if next < 48 || next > data.len() {
+            break;
+        }
+        data = &data[next..];
+    }
+    out
+}
+
+/// Pełne ścieżki uruchomionych procesów (w kolejności uruchomienia).
 #[cfg(windows)]
 pub fn process_list() -> Vec<(u32, String)> {
+    // Ścieżki znanych procesów; `None` - proces chroniony. Nowe są pytane raz.
+    type Paths = std::collections::HashMap<(u32, u64), Option<String>>;
+    static PATHS: std::sync::Mutex<Option<Paths>> = std::sync::Mutex::new(None);
+    let Some(list) = basic_list() else { return toolhelp_list() };
+    let mut guard = PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut old = guard.take().unwrap_or_default();
+    let mut known = Paths::with_capacity(list.len());
+    let mut out = Vec::with_capacity(list.len());
+    for key in list.into_iter().filter(|p| p.0 > 4) {
+        let path = old.remove(&key).unwrap_or_else(|| path_of(key.0));
+        if let Some(p) = &path {
+            out.push((key.0, p.clone()));
+        }
+        known.insert(key, path);
+    }
+    *guard = Some(known);
+    out
+}
+
+/// `process_list` dla starszych wersji Windows: Toolhelp32.
+#[cfg(windows)]
+fn toolhelp_list() -> Vec<(u32, String)> {
     #[repr(C)]
     struct Entry {
         size: u32,
@@ -250,6 +338,9 @@ pub fn process_paths() -> Vec<String> {
 /// Numery działających procesów - dużo tańsze niż `process_list`.
 #[cfg(windows)]
 pub fn pids() -> Vec<u32> {
+    if let Some(list) = basic_list() {
+        return list.into_iter().map(|p| p.0).collect();
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn K32EnumProcesses(ids: *mut u32, bytes: u32, needed: *mut u32) -> i32;
@@ -337,6 +428,49 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::{find, looks_like_game, matches, Rule};
+
+    #[test]
+    fn basic_entries() {
+        let entry = |next: u32, pid: u64, seq: u64| {
+            let mut e = vec![0u8; 64];
+            e[..4].copy_from_slice(&next.to_le_bytes());
+            e[8..16].copy_from_slice(&pid.to_le_bytes());
+            e[24..32].copy_from_slice(&seq.to_le_bytes());
+            e
+        };
+        let data = [entry(64, 4, 1), entry(64, 1234, 77), entry(0, 8, 90)].concat();
+        assert_eq!(super::parse_basic(&data), vec![(4, 1), (1234, 77), (8, 90)]);
+        // Ucięte dane i błędne przesunięcie kończą odczyt.
+        assert_eq!(super::parse_basic(&data[..100]), vec![(4, 1)]);
+        assert_eq!(super::parse_basic(&entry(7, 5, 5)), vec![(5, 5)]);
+        assert!(super::parse_basic(&[0; 20]).is_empty());
+    }
+
+    /// Nowa i dotychczasowa lista procesów dają to samo; czas obu:
+    /// `cargo test process_lists_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn process_lists_live() {
+        let time = |name: &str, f: &dyn Fn() -> usize| {
+            f();
+            let t = std::time::Instant::now();
+            let n = (0..50).map(|_| f()).last().unwrap();
+            eprintln!("{name}: {n} procesów, {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+        };
+        assert!(super::basic_list().is_some(), "brak skróconej listy w tej wersji Windows");
+        time("Toolhelp32", &|| super::toolhelp_list().len());
+        time("skrócona", &|| super::process_list().len());
+        time("same numery", &|| super::pids().len());
+        // Procesy mogą powstać między odczytami - wystarczy jedna zgodna próba.
+        let same = (0..20).any(|_| {
+            let (mut a, mut b) = (super::toolhelp_list(), super::process_list());
+            a.sort();
+            b.sort();
+            a == b
+        });
+        assert!(same, "listy się różnią");
+    }
 
     #[test]
     fn games_outside_store_libraries() {

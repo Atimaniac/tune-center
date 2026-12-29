@@ -667,8 +667,7 @@ fn watch(shared: &Mutex<Shared>) {
         let processes = crate::game_watch::process_list();
         let mut found: Option<(usize, Vec<u32>)> = None;
         for (pid, path) in &processes {
-            let path = path.to_lowercase().replace('/', "\\");
-            if let Some(i) = list.iter().position(|(dir, _, _)| path.starts_with(dir.as_str())) {
+            if let Some(i) = list.iter().position(|(dir, _, _)| crate::game_watch::matches(dir, path)) {
                 match &mut found {
                     Some((game, pids)) if *game == i => pids.push(*pid),
                     Some(_) => {}

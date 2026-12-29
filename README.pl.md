@@ -1114,13 +1114,21 @@ razu po starcie. `tunecenter.exe --dpc-report wynik.json --secs 30` mierzy bez
 okna i zapisuje wynik do pliku (`.json` albo tekst przy innym rozszerzeniu;
 wymaga administratora, kod wyjścia 1 oznacza błąd).
 
-### Rdzenie przerwań: karta graficzna i dźwięk
+### Rdzenie przerwań: karta graficzna, dźwięk, USB i sieć
 
 Karta na stronie Stutter pokazuje, który rdzeń procesora obsługuje kartę graficzną
 (zmierzony 2-sekundowym śledzeniem, z uprawnieniami administratora; bez nich
 odczyt z rejestru) i który obsługuje każde urządzenie dźwiękowe. Dla dźwięku
 przez USB liczy się kontroler USB, do którego podłączony jest DAC lub
-słuchawki - to on zgłasza przerwania.
+słuchawki - to on zgłasza przerwania. Lista obejmuje też kontroler USB z myszą
+i klawiaturą oraz połączoną kartę sieciową.
+
+Te same przyciski przenoszą kontroler USB i kartę sieciową, gdy dzielą rdzeń z
+kartą graficzną. Przy sieci połączenie znika na kilka sekund; kontroler USB,
+którego Windows nie pozwala zrestartować, przechodzi na nowy rdzeń po restarcie
+komputera. Karta sieciowa z RSS jest tylko pokazana, bo jej rdzenie wybiera RSS.
+Pomiar: po przeniesieniu żadna procedura karty sieciowej nie wykonywała się na
+rdzeniu karty graficznej (wcześniej ok. 6000 w 12 s), ale średni ping się nie zmienił.
 
 Gdy dźwięk dzieli rdzeń z kartą graficzną, przycisk "Przenieś dźwięk na rdzeń
 N" przypina kontroler dźwięku do innego rdzenia: wpis `Affinity Policy`

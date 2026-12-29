@@ -234,16 +234,16 @@ impl Dpc {
         let busy = self.irq.busy();
         let mut changed = false;
         let mut rescan = false;
-        // Urządzenie do przypięcia, rdzeń i czy to dźwięk (inaczej karta graficzna).
-        let mut pin: Option<(String, u16, bool)> = None;
+        // Urządzenie do przypięcia, rdzeń i rodzaj.
+        let mut pin: Option<(String, u16, Role)> = None;
         let mut undo = false;
 
         theme::card(8, 10).show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new(tr("Rdzenie przerwań: karta graficzna i dźwięk", "Interrupt cores: graphics card and audio")).strong())
+                ui.label(RichText::new(tr("Rdzenie przerwań: karta graficzna, dźwięk, USB i sieć", "Interrupt cores: graphics card, audio, USB and network")).strong())
                     .on_hover_text(tr(
-                        "Sterownik karty graficznej potrafi zająć rdzeń procesora na ułamek milisekundy. Jeśli ten sam rdzeń obsługuje przerwania dźwięku (kontroler HD Audio albo kontroler USB, do którego podłączony jest DAC), dźwięk czeka w kolejce i słychać trzaski. Na różnych rdzeniach sobie nie przeszkadzają.",
-                        "The graphics driver can hold a processor core for a fraction of a millisecond. If the same core serves audio interrupts (the HD Audio controller or the USB controller your DAC is plugged into), audio waits in the queue and crackles. On different cores they do not disturb each other.",
+                        "Sterownik karty graficznej potrafi zająć rdzeń procesora na ułamek milisekundy. Jeśli ten sam rdzeń obsługuje przerwania dźwięku (kontroler HD Audio albo kontroler USB, do którego podłączony jest DAC), dźwięk czeka w kolejce i słychać trzaski. Tak samo czekają pakiety karty sieciowej oraz ruchy myszy i klawisze. Na różnych rdzeniach sobie nie przeszkadzają.",
+                        "The graphics driver can hold a processor core for a fraction of a millisecond. If the same core serves audio interrupts (the HD Audio controller or the USB controller your DAC is plugged into), audio waits in the queue and crackles. Network packets, mouse moves and key presses wait the same way. On different cores they do not disturb each other.",
                     ));
                 if self.irq.devices.is_empty() {
                     ui.label(RichText::new(tr("Nie znaleziono urządzeń.", "No devices found.")).color(theme::muted()));
@@ -254,7 +254,10 @@ impl Dpc {
                     for d in &self.irq.devices {
                         let kind = match d.role {
                             Role::Gpu => tr("Karta graficzna", "Graphics card"),
+                            Role::Audio if d.input => tr("Dźwięk, mysz i klawiatura", "Audio, mouse and keyboard"),
                             Role::Audio => tr("Dźwięk", "Audio"),
+                            Role::Usb => tr("Mysz i klawiatura", "Mouse and keyboard"),
+                            Role::Net => tr("Sieć", "Network"),
                         };
                         ui.label(RichText::new(kind).color(theme::accent()));
                         let via = if d.role == Role::Audio && d.controller != d.name {
@@ -314,7 +317,7 @@ impl Dpc {
                             ))
                             .color(theme::warn()),
                         );
-                        let used: Vec<u16> = self.irq.devices.iter().filter(|x| x.role == Role::Audio).filter_map(|x| x.core()).collect();
+                        let used: Vec<u16> = self.irq.devices.iter().filter(|x| x.role != Role::Gpu).filter_map(|x| x.core()).collect();
                         if let Some(target) = pick_target(None, &used, classes) {
                             let label = crate::trf!(
                                 "Przenieś kartę graficzną na rdzeń {}",
@@ -328,7 +331,7 @@ impl Dpc {
                                 ))
                                 .clicked()
                             {
-                                pin = Some((d.instance.clone(), target, false));
+                                pin = Some((d.instance.clone(), target, Role::Gpu));
                             }
                         }
                     } else if core_kind(classes, g) == Some('P') {
@@ -347,40 +350,52 @@ impl Dpc {
                 let clash = shared(&self.irq.devices, gpu);
                 if audio == 0 {
                     ui.label(RichText::new(tr("Nie znaleziono włączonego urządzenia dźwiękowego.", "No enabled audio device found.")).color(theme::muted()));
-                } else if let Some(first) = clash.first() {
+                }
+                let mut used: Vec<u16> = self.irq.devices.iter().filter_map(|d| d.pinned).collect();
+                for d in &clash {
                     let core = gpu.unwrap_or(0);
-                    ui.label(
-                        RichText::new(crate::trf!(
-                            "Dźwięk ({}) dzieli rdzeń {core} z kartą graficzną.",
-                            "Audio ({}) shares core {core} with the graphics card.",
-                            first.name
-                        ))
-                        .color(theme::warn()),
-                    );
-                    let used: Vec<u16> = self.irq.devices.iter().filter_map(|d| d.pinned).collect();
-                    if let Some(target) = pick_target(gpu, &used, classes) {
-                        let label = crate::trf!(
-                            "Przenieś dźwięk na rdzeń {}",
-                            "Move audio to core {}",
-                            core_label(classes, target)
-                        );
-                        if theme::primary_button(ui, Some(Icon::Swap), &label, elevated && !busy)
-                            .on_hover_text(tr(
-                                "Zapisuje przypisanie w rejestrze urządzenia i restartuje kontroler dźwięku. Jeśli to kontroler USB, podłączone do niego urządzenia (także mysz i klawiatura) rozłączą się na kilka sekund. Poprzedni stan jest zapamiętany - przycisk Cofnij go przywraca. Wymaga administratora.",
-                                "Writes the assignment to the device's registry key and restarts the audio controller. If it is a USB controller, devices plugged into it (mouse and keyboard included) disconnect for a few seconds. The previous state is remembered - the Undo button restores it. Needs administrator rights.",
-                            ))
-                            .clicked()
-                        {
-                            pin = Some((first.instance.clone(), target, true));
-                        }
+                    let text = match d.role {
+                        Role::Net => crate::trf!("Sieć ({}) dzieli rdzeń {core} z kartą graficzną.", "The network ({}) shares core {core} with the graphics card.", d.name),
+                        Role::Usb => crate::trf!("Mysz i klawiatura ({}) dzielą rdzeń {core} z kartą graficzną.", "The mouse and keyboard ({}) share core {core} with the graphics card.", d.name),
+                        _ => crate::trf!("Dźwięk ({}) dzieli rdzeń {core} z kartą graficzną.", "Audio ({}) shares core {core} with the graphics card.", d.name),
+                    };
+                    // Bez przypięcia Windows podaje tylko zbiór dozwolonych rdzeni.
+                    let text = if d.exact() { text } else { format!("{text} {}", tr("To przypuszczenie: Windows podaje tylko zbiór dozwolonych rdzeni.", "This is a guess: Windows only gives the set of allowed cores.")) };
+                    ui.label(RichText::new(text).color(theme::warn()));
+                    let Some(target) = pick_target(gpu, &used, classes) else { continue };
+                    used.push(target);
+                    let to = core_label(classes, target);
+                    let (label, hover) = match d.role {
+                        Role::Net => (
+                            crate::trf!("Przenieś sieć na rdzeń {to}", "Move the network to core {to}"),
+                            tr(
+                                "Zapisuje przypisanie w rejestrze karty sieciowej i restartuje ją: połączenie zniknie na kilka sekund, więc nie rób tego w trakcie gry online ani pobierania. Pakiety przestają czekać na sterownik karty graficznej (do ułamka milisekundy); średni ping zwykle się nie zmienia. Poprzedni stan jest zapamiętany - przycisk Cofnij go przywraca. Wymaga administratora.",
+                                "Writes the assignment to the network card's registry key and restarts it: the connection drops for a few seconds, so do not do it during an online game or a download. Packets stop waiting for the graphics driver (up to a fraction of a millisecond); the average ping usually stays the same. The previous state is remembered - the Undo button restores it. Needs administrator rights.",
+                            ),
+                        ),
+                        role => (
+                            if role == Role::Usb {
+                                crate::trf!("Przenieś mysz i klawiaturę na rdzeń {to}", "Move the mouse and keyboard to core {to}")
+                            } else {
+                                crate::trf!("Przenieś dźwięk na rdzeń {to}", "Move audio to core {to}")
+                            },
+                            tr(
+                                "Zapisuje przypisanie w rejestrze urządzenia i restartuje kontroler. Jeśli to kontroler USB, podłączone do niego urządzenia (także mysz i klawiatura) rozłączą się na kilka sekund, a gdy Windows nie pozwoli go zrestartować, zmiana zadziała po restarcie komputera. Poprzedni stan jest zapamiętany - przycisk Cofnij go przywraca. Wymaga administratora.",
+                                "Writes the assignment to the device's registry key and restarts the controller. If it is a USB controller, devices plugged into it (mouse and keyboard included) disconnect for a few seconds, and when Windows does not allow restarting it, the change takes effect after restarting the computer. The previous state is remembered - the Undo button restores it. Needs administrator rights.",
+                            ),
+                        ),
+                    };
+                    if theme::primary_button(ui, Some(Icon::Swap), &label, elevated && !busy).on_hover_text(hover).clicked() {
+                        pin = Some((d.instance.clone(), target, d.role));
                     }
-                } else {
-                    let text = if self.irq.devices.iter().all(|d| d.role != Role::Gpu || measured.is_some() || d.exact()) {
-                        tr("Karta graficzna i dźwięk są na różnych rdzeniach.", "The graphics card and audio are on different cores.")
+                }
+                if clash.is_empty() && self.irq.devices.iter().any(|d| d.role != Role::Gpu) {
+                    let text = if self.irq.devices.iter().all(|d| d.rss || d.exact() || (d.role == Role::Gpu && measured.is_some())) {
+                        tr("Karta graficzna nie dzieli rdzenia z żadnym z tych urządzeń.", "The graphics card shares its core with none of these devices.")
                     } else {
                         tr(
-                            "Karta graficzna i dźwięk są prawdopodobnie na różnych rdzeniach (pewność daje pomiar z uprawnieniami administratora).",
-                            "The graphics card and audio are probably on different cores (a measurement with administrator rights makes it certain).",
+                            "Karta graficzna prawdopodobnie nie dzieli rdzenia z żadnym z tych urządzeń (Windows podaje tylko zbiór dozwolonych rdzeni).",
+                            "The graphics card probably shares its core with none of these devices (Windows only gives the set of allowed cores).",
                         )
                     };
                     ui.label(RichText::new(text).color(theme::ok()));
@@ -431,7 +446,7 @@ impl Dpc {
         }
         // Zapis w rejestrze i restart urządzenia trwają kilka sekund - w tle,
         // żeby okno nie zamarzało.
-        if let Some((instance, target, audio)) = pin {
+        if let Some((instance, target, role)) = pin {
             let core = core_label(classes, target);
             let ctx = ui.ctx().clone();
             self.irq.run(move || {
@@ -440,10 +455,11 @@ impl Dpc {
                         add: Some(backup),
                         restored: Vec::new(),
                         message: (
-                            if audio {
-                                crate::trf!("Dźwięk przeniesiony na rdzeń {core}.", "Audio moved to core {core}.")
-                            } else {
-                                crate::trf!("Karta graficzna przeniesiona na rdzeń {core}.", "Graphics card moved to core {core}.")
+                            match role {
+                                Role::Gpu => crate::trf!("Karta graficzna przeniesiona na rdzeń {core}.", "Graphics card moved to core {core}."),
+                                Role::Audio => crate::trf!("Dźwięk przeniesiony na rdzeń {core}.", "Audio moved to core {core}."),
+                                Role::Usb => crate::trf!("Mysz i klawiatura przeniesione na rdzeń {core}.", "Mouse and keyboard moved to core {core}."),
+                                Role::Net => crate::trf!("Sieć przeniesiona na rdzeń {core}.", "Network moved to core {core}."),
                             },
                             false,
                         ),

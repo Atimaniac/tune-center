@@ -927,6 +927,79 @@ pub fn measure(secs: u64, stop: &Arc<AtomicBool>, tick: &dyn Fn(Option<Report>))
     Ok(Report { lost, ..report(&collector, &modules, elapsed, cpus, woke()) })
 }
 
+/// Przypięcie urządzenia zmierzone na tym komputerze (administrator).
+#[cfg(all(test, windows))]
+mod irq_ab {
+    use super::*;
+
+    /// DPC i ISR wybranych sterowników z rozbiciem na rdzenie przez `secs` s.
+    fn trace(label: &str, secs: u64) {
+        let modules = sys::modules();
+        let t = sys::Trace::start(sys::CORE).expect("śledzenie");
+        let started = Instant::now();
+        // Ruch sieciowy: ping do routera (adres w TC_PING), co ok. 10 ms.
+        let mut ping: Vec<f64> = Vec::new();
+        let host = std::env::var("TC_PING").unwrap_or_default();
+        if host.is_empty() {
+            std::thread::sleep(Duration::from_secs(secs));
+        } else {
+            let addr: std::net::SocketAddr = host.parse().expect("TC_PING");
+            while started.elapsed() < Duration::from_secs(secs) {
+                let s = Instant::now();
+                if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
+                    ping.push(s.elapsed().as_secs_f64() * 1e6);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let secs = started.elapsed().as_secs_f64();
+        let c = t.finish();
+        println!("== {label} ({secs:.1} s)");
+        ping.sort_by(f64::total_cmp);
+        if !ping.is_empty() {
+            println!("   TCP {} prób: mediana {:.0} us, 99% {:.0} us, max {:.0} us", ping.len(), ping[ping.len() / 2], ping[ping.len() * 99 / 100], ping[ping.len() - 1]);
+        }
+        let r = report(&c, &modules, secs, 28, Times::default());
+        for row in r.rows.iter().take(14) {
+            println!("   {:<18} DPC {:>6} sr {:>6.2} 99% {:>6.1} max {:>6.1} | ISR {:>6} sr {:>6.2} max {:>6.1}", row.driver, row.dpc.count, row.dpc.avg_us(), row.dpc.percentile(0.99), row.dpc.max_us, row.isr.count, row.isr.avg_us(), row.isr.max_us);
+        }
+        println!("   rdzenie: {}", per_cpu_text(&r.per_cpu, 6));
+        let mut by: HashMap<(String, u16), u64> = HashMap::new();
+        for ((routine, cpu), n) in &c.cpus {
+            *by.entry((driver_of(&modules, *routine).to_lowercase(), *cpu)).or_default() += *n as u64;
+        }
+        for d in ["wdf01000.sys", "ndis.sys", "usbxhci.sys", "nvlddmkm.sys"] {
+            let mut v: Vec<_> = by.iter().filter(|((n, _), _)| n == d).map(|((_, c), n)| (*n, *c)).collect();
+            v.sort_by(|a, b| b.cmp(a));
+            println!("   {d}: {:?}", v.iter().take(6).map(|(n, c)| format!("rdzeń {c}: {n}")).collect::<Vec<_>>());
+        }
+    }
+
+    /// Przed, przypięte (TC_IRQ_CPU), po cofnięciu. Urządzenie TC_IRQ_DEV jest
+    /// dwa razy restartowane; stan wraca także po błędzie w pomiarze.
+    #[test]
+    #[ignore]
+    fn irq_ab_live() {
+        let dev = std::env::var("TC_IRQ_DEV").expect("TC_IRQ_DEV");
+        let cpu: u16 = std::env::var("TC_IRQ_CPU").expect("TC_IRQ_CPU").parse().unwrap();
+        trace("przed", 12);
+        let (backup, note) = match crate::irq::pin(&dev, cpu) {
+            Ok(b) => (Some(b), "ok".to_owned()),
+            Err((b, e)) => (b, e),
+        };
+        println!("przypięcie: {note}");
+        let Some(backup) = backup else { return };
+        let during = std::panic::catch_unwind(|| {
+            std::thread::sleep(Duration::from_secs(8));
+            trace("przypięte", 12);
+        });
+        println!("cofnięcie: {:?}", crate::irq::restore(&backup));
+        std::thread::sleep(Duration::from_secs(8));
+        trace("po cofnięciu", 12);
+        assert!(during.is_ok());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

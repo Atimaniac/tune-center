@@ -1,10 +1,12 @@
-//! Rdzenie obsługujące przerwania karty graficznej i urządzeń dźwiękowych.
+//! Rdzenie obsługujące przerwania karty graficznej, dźwięku, kontrolera USB
+//! z myszą i klawiaturą oraz karty sieciowej.
 //!
 //! Sterownik karty graficznej potrafi zająć rdzeń procesora na ułamek
 //! milisekundy. Jeśli ten sam rdzeń obsługuje przerwania dźwięku (kontroler
 //! HD Audio albo kontroler USB, do którego podłączony jest DAC), dźwięk czeka
 //! w kolejce i słychać trzaski. Moduł pokazuje, które rdzenie Windows
-//! przydzielił tym urządzeniom, i potrafi przypiąć kontroler dźwięku do
+//! przydzielił tym urządzeniom, i potrafi przypiąć kontroler dźwięku (oraz USB
+//! i kartę sieciową, których procedury czekają w tej samej kolejce) do
 //! innego rdzenia (wpis "Affinity Policy" urządzenia, udokumentowany przez
 //! Microsoft) - z kopią poprzedniego stanu do cofnięcia.
 
@@ -14,6 +16,10 @@ use serde::{Deserialize, Serialize};
 pub enum Role {
     Gpu,
     Audio,
+    /// Kontroler USB z myszą albo klawiaturą (bez urządzenia dźwiękowego).
+    Usb,
+    /// Karta sieciowa na magistrali PCI.
+    Net,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +35,11 @@ pub struct Device {
     pub pinned: Option<u16>,
     /// Rdzenie przydzielone przez Windows (zbiór z rejestru).
     pub cores: Vec<u16>,
+    /// Do tego kontrolera USB jest podłączona mysz albo klawiatura.
+    pub input: bool,
+    /// Karta sieciowa rozdziela odbiór na kilka rdzeni (RSS) - przypinanie
+    /// przerwań nic jej nie da.
+    pub rss: bool,
 }
 
 impl Device {
@@ -86,10 +97,11 @@ pub fn gpu_core(devices: &[Device], measured: Option<u16>) -> Option<u16> {
     measured.or_else(|| devices.iter().find(|d| d.role == Role::Gpu).and_then(Device::core))
 }
 
-/// Urządzenia dźwiękowe obsługiwane przez ten sam rdzeń co karta graficzna.
+/// Urządzenia obsługiwane przez ten sam rdzeń co karta graficzna. Bez kart
+/// sieciowych z RSS: ich odbiór i tak trafia na rdzenie wybrane przez RSS.
 pub fn shared<'a>(devices: &'a [Device], gpu: Option<u16>) -> Vec<&'a Device> {
     let Some(gpu) = gpu else { return Vec::new() };
-    devices.iter().filter(|d| d.role == Role::Audio && d.core() == Some(gpu)).collect()
+    devices.iter().filter(|d| d.role != Role::Gpu && !d.rss && d.core() == Some(gpu)).collect()
 }
 
 /// Rodzaj rdzenia w procesorze hybrydowym: 'P' (wydajny) albo 'E'
@@ -175,6 +187,10 @@ mod sys {
     const CM_PROB_DISABLED: u32 = 22;
     const CLASS_DISPLAY: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
     const CLASS_MEDIA: &str = "{4d36e96c-e325-11ce-bfc1-08002be10318}";
+    const CLASS_KEYBOARD: &str = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
+    const CLASS_MOUSE: &str = "{4d36e96f-e325-11ce-bfc1-08002be10318}";
+    const CLASS_NET: &str = "{4d36e972-e325-11ce-bfc1-08002be10318}";
+    const CLASS_USB: &str = "{36fc9e60-c465-11cf-8056-444553540000}";
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -359,6 +375,48 @@ mod sys {
         }
     }
 
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(family: u32, flags: u32, reserved: *const u8, out: *mut u8, len: *mut u32) -> u32;
+    }
+
+    /// Identyfikatory połączonych kart sieciowych ("{GUID}" małymi literami);
+    /// `None`, gdy odczyt się nie udał.
+    fn connected() -> Option<Vec<String>> {
+        // Bez adresów, serwerów DNS i nazw - potrzebny jest tylko stan.
+        const SKIP: u32 = 0x1 | 0x2 | 0x4 | 0x8;
+        const OVERFLOW: u32 = 111;
+        const UP: u32 = 1;
+        let mut len = 16u32 << 10;
+        for _ in 0..4 {
+            // Bufor z u64: struktury wymagają wyrównania do 8 bajtów.
+            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+            len = (buf.len() * 8) as u32;
+            // SAFETY: bufor o podanym rozmiarze.
+            match unsafe { GetAdaptersAddresses(0, SKIP, std::ptr::null(), buf.as_mut_ptr().cast(), &mut len) } {
+                0 => {}
+                OVERFLOW => continue,
+                _ => return None,
+            }
+            let mut out = Vec::new();
+            let mut at = buf.as_ptr().cast::<u8>();
+            // IP_ADAPTER_ADDRESSES (x64): następny pod 8, nazwa pod 16,
+            // OperStatus pod 104.
+            while !at.is_null() {
+                // SAFETY: lista zbudowana przez Windows wewnątrz `buf`.
+                unsafe {
+                    let name = at.add(16).cast::<*const core::ffi::c_char>().read();
+                    if at.add(104).cast::<u32>().read() == UP && !name.is_null() {
+                        out.push(std::ffi::CStr::from_ptr(name).to_string_lossy().to_lowercase());
+                    }
+                    at = at.add(8).cast::<*const u8>().read();
+                }
+            }
+            return Some(out);
+        }
+        None
+    }
+
     pub fn scan() -> Vec<Device> {
         let mut out: Vec<Device> = Vec::new();
         for (id, _) in class_devices(CLASS_DISPLAY) {
@@ -367,7 +425,7 @@ mod sys {
             }
             let (pinned, cores) = affinity(&id);
             let name = name_of(&id);
-            out.push(Device { role: Role::Gpu, controller: name.clone(), name, instance: id, pinned, cores });
+            out.push(Device { role: Role::Gpu, controller: name.clone(), name, instance: id, pinned, cores, input: false, rss: false });
         }
         for (id, dev) in class_devices(CLASS_MEDIA) {
             let Some(pci) = pci_ancestor(&id, dev) else { continue };
@@ -380,7 +438,39 @@ mod sys {
                 continue;
             }
             let (pinned, cores) = affinity(&pci);
-            out.push(Device { role: Role::Audio, name, controller: name_of(&pci), instance: pci, pinned, cores });
+            out.push(Device { role: Role::Audio, name, controller: name_of(&pci), instance: pci, pinned, cores, input: false, rss: false });
+        }
+        for (id, dev) in [CLASS_MOUSE, CLASS_KEYBOARD].into_iter().flat_map(class_devices) {
+            // Klawiatura PS/2 i touchpad I2C też mają przodka na PCI, ale nie
+            // jest nim kontroler USB.
+            let Some(pci) = pci_ancestor(&id, dev).filter(|p| text(&enum_path(p), "ClassGUID").is_some_and(|c| c.eq_ignore_ascii_case(CLASS_USB))) else { continue };
+            if let Some(d) = out.iter_mut().find(|d| d.instance.eq_ignore_ascii_case(&pci)) {
+                d.input = true;
+                continue;
+            }
+            let (pinned, cores) = affinity(&pci);
+            let name = name_of(&pci);
+            out.push(Device { role: Role::Usb, controller: name.clone(), name, instance: pci, pinned, cores, input: true, rss: false });
+        }
+        let up = connected();
+        for (id, _) in class_devices(CLASS_NET) {
+            if !id.to_ascii_uppercase().starts_with(r"PCI\") {
+                continue;
+            }
+            let class = text(&enum_path(&id), "Driver").map(|d| format!(r"SYSTEM\CurrentControlSet\Control\Class\{d}")).unwrap_or_default();
+            let (pinned, cores) = affinity(&id);
+            // Karta bez połączenia (np. nieużywane Wi-Fi) nie przeszkadza -
+            // chyba że jest przypięta, wtedy widać, dokąd.
+            let up = match (&up, text(&class, "NetCfgInstanceId")) {
+                (Some(up), Some(guid)) => up.contains(&guid.to_lowercase()),
+                _ => true,
+            };
+            if !up && pinned.is_none() {
+                continue;
+            }
+            let name = name_of(&id);
+            let rss = text(&class, "*RSS").is_some_and(|v| v.trim() == "1");
+            out.push(Device { role: Role::Net, controller: name.clone(), name, instance: id, pinned, cores, input: false, rss });
         }
         out
     }
@@ -517,7 +607,7 @@ mod tests {
     use super::*;
 
     fn dev(role: Role, pinned: Option<u16>, cores: &[u16]) -> Device {
-        Device { role, name: "n".into(), controller: "c".into(), instance: "PCI\\X".into(), pinned, cores: cores.to_vec() }
+        Device { role, name: "n".into(), controller: "c".into(), instance: "PCI\\X".into(), pinned, cores: cores.to_vec(), input: false, rss: false }
     }
 
     #[test]
@@ -554,6 +644,13 @@ mod tests {
         assert_eq!(gpu_core(&all, Some(14)), Some(14));
         assert_eq!(shared(&all, Some(14))[0].pinned, Some(14));
         assert!(shared(&all, None).is_empty());
+        // Sieć i USB na rdzeniu karty też się liczą, sieć z RSS nie.
+        let net = dev(Role::Net, None, &[1]);
+        let rss = Device { rss: true, ..net.clone() };
+        let all = vec![dev(Role::Gpu, None, &[1]), rss, net, dev(Role::Usb, None, &[0, 3])];
+        let hit = shared(&all, Some(1));
+        assert_eq!((hit.len(), hit[0].role, hit[0].rss), (1, Role::Net, false));
+        assert_eq!(shared(&all, Some(0))[0].role, Role::Usb);
     }
 
     /// Procesor hybrydowy: `p` procesorów logicznych P, potem `e` rdzeni E.
@@ -623,7 +720,7 @@ mod tests {
     fn irq_live() {
         let d = scan();
         for x in &d {
-            eprintln!("{:?} | {} | via {} | pinned {:?} cores {:?} | {}", x.role, x.name, x.controller, x.pinned, x.cores, x.instance);
+            eprintln!("{:?} | {} | via {} | pinned {:?} cores {:?} | input {} rss {} | {}", x.role, x.name, x.controller, x.pinned, x.cores, x.input, x.rss, x.instance);
         }
         let c = classes();
         eprintln!("classes: {c:?}");

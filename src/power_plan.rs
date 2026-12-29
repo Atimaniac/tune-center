@@ -1107,6 +1107,40 @@ mod tests {
         assert_eq!(decide(true, true, false, false, false), Step::Nothing);
     }
 
+    /// Ile procesora zużywają bez gry wątki, które czekają na jej start (plan
+    /// zasilania, nakładka) i blokada opóźnienia dźwięku - niczego nie zmienia:
+    /// `cargo test --release idle_threads_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn idle_threads_live() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let cpu = || {
+            let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            // SAFETY: czasy własnego procesu do zmiennych lokalnych.
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) }.unwrap();
+            let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
+            t(k) + t(u)
+        };
+        let run = |name: &str| {
+            // Pierwsze sekundy to szukanie gier na dyskach.
+            std::thread::sleep(Duration::from_secs(8));
+            let (c, t) = (cpu(), Instant::now());
+            std::thread::sleep(Duration::from_secs(16));
+            println!("{name}: {:.2} % rdzenia", (cpu() - c) / t.elapsed().as_secs_f64() * 100.0);
+        };
+        {
+            let settings = Settings { gpu_plan: true, no_eco: true, ..Default::default() };
+            let _plan = PowerPlan::start(settings, true, || {});
+            run("plan zasilania i karty");
+        }
+        crate::audio_latency::hold_for_test(&|| run("blokada opóźnienia dźwięku"));
+        // Wątek nakładki nie ma zatrzymania - na końcu.
+        let _osd = crate::osd::Osd::start(Some(crate::osd::Settings { enabled: true, ..Default::default() }), || {});
+        run("nakładka OSD");
+    }
+
     #[test]
     fn processes_of_every_running_game() {
         let games = [(r"d:\gry\a".to_owned(), "A".to_owned()), (r"d:\gry\b".to_owned(), "B".to_owned())];

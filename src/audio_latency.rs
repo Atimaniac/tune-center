@@ -114,8 +114,17 @@ fn stop() {
     let taken = LOCK.lock().ok().and_then(|mut l| l.take());
     if let Some(l) = taken {
         l.stop.store(true, Ordering::Relaxed);
+        l.thread.thread().unpark();
         let _ = l.thread.join();
     }
+}
+
+/// Blokada włączona na czas `work` (pomiar jej obciążenia).
+#[cfg(all(test, windows))]
+pub fn hold_for_test(work: &dyn Fn()) {
+    start();
+    work();
+    stop();
 }
 
 /// Urządzenie dźwięku z okresami silnika.
@@ -578,12 +587,11 @@ mod sys {
                     None => retry_at[i] = Instant::now() + Duration::from_secs(5),
                 }
             }
-            // Zmiana urządzenia zauważana w ok. 0,3 s.
-            for _ in 0..3 {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
+            // Zmiana urządzenia zauważana w ok. sekundę; pytanie systemu o
+            // domyślne urządzenia kosztuje, a zmienia się je rzadko.
+            // Wyłączenie blokady budzi wątek od razu (`unpark`).
+            if !stop.load(Ordering::Relaxed) {
+                std::thread::park_timeout(Duration::from_secs(1));
             }
         }
         for h in held.into_iter().flatten() {
