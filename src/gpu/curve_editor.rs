@@ -92,6 +92,12 @@ pub struct CurveEditor {
     pub flat_from: Option<usize>,
 }
 
+/// Ile punktów poniżej limitu napięcia dostaje ten sam offset co punkt limitu
+/// (łagodne zejście). Bez nich zegar tuż pod limitem spada o kilkaset MHz
+/// (RTX 5070: 850 mV 2797 MHz, 845 mV 2407 MHz), a karta pod obciążeniem
+/// pracuje na granicy tych punktów i nie osiąga celu (2595 zamiast 2737 MHz).
+pub const SLOPE_POINTS: usize = 5;
+
 fn clamp_delta(d: i32) -> i32 {
     let (min, max) = delta_range();
     d.clamp(min, max)
@@ -218,6 +224,8 @@ impl CurveEditor {
 
     /// Typowy undervolting: wszystkie punkty o wyższym napięciu dostają tę
     /// samą częstotliwość co punkt `i`, więc karta nie sięga po wyższe napięcie.
+    /// Kilka punktów poniżej dostaje offset punktu `i` (`SLOPE_POINTS`), żeby
+    /// karta utrzymała jego zegar. Punktów już wyżej podniesionych nie obniża.
     pub fn flatten_above(&mut self, i: usize) {
         let Some(sel) = self.points.get(i).copied() else {
             return;
@@ -225,6 +233,15 @@ impl CurveEditor {
         let target = sel.base_khz + sel.delta_khz as i64;
         for p in self.points.iter_mut().skip(i + 1) {
             p.delta_khz = clamp_delta((target - p.base_khz) as i32);
+        }
+        for p in &mut self.points[i.saturating_sub(SLOPE_POINTS)..i] {
+            if p.delta_khz < sel.delta_khz {
+                p.delta_khz = sel.delta_khz;
+                // Sterownik podciąga punkty tuż pod podniesionym, więc ich
+                // odczytany zegar bywa wyższy od fabrycznego. Fabryczny nie
+                // jest wyższy niż w punkcie limitu; dokładny da odczyt po zapisie.
+                p.base_khz = p.base_khz.min(sel.base_khz);
+            }
         }
         self.flat_from = Some(sel.index);
     }
@@ -472,7 +489,7 @@ impl CurveEditor {
                 if ui
                     .button(crate::i18n::tr("Wyrównaj w prawo", "Flatten to the right"))
                     .on_hover_text(
-                        crate::i18n::tr("Ustawia wszystkie punkty na prawo od zaznaczonego (wyższe napięcie) na jego częstotliwość. Krzywa robi się płaska od tego punktu (undervolting).", "Sets every point to the right of the selected one (higher voltage) to its frequency. The curve becomes flat from that point (undervolting)."),
+                        crate::i18n::tr("Ustawia wszystkie punkty na prawo od zaznaczonego (wyższe napięcie) na jego częstotliwość. Krzywa robi się płaska od tego punktu (undervolting). Kilka punktów tuż poniżej dostaje ten sam offset, żeby karta utrzymała ten zegar.", "Sets every point to the right of the selected one (higher voltage) to its frequency. The curve becomes flat from that point (undervolting). A few points just below get the same offset so the card can hold that clock."),
                     )
                     .clicked()
                 {
@@ -522,6 +539,35 @@ mod flat_tests {
 
     fn point(index: usize, mv: u32, base_mhz: i64, delta_mhz: i32) -> EditPoint {
         EditPoint { index, volt_uv: mv * 1000, base_khz: base_mhz * 1000, applied_khz: 0, delta_khz: delta_mhz * 1000 }
+    }
+
+    #[test]
+    fn flattening_leaves_a_gentle_slope_below_the_limit() {
+        let mut c = CurveEditor::default();
+        // Punkty co 5 mV i 90 MHz; ostatni przed limitem podciągnięty przez sterownik.
+        c.points = (0..10).map(|i| point(i, 800 + i as u32 * 5, 1400 + i as i64 * 90, 0)).collect();
+        c.points[7].base_khz = 2_407_000;
+        c.points[8].delta_khz = 700_000;
+        c.points[4].delta_khz = 800_000;
+        c.flatten_above(8);
+        let d: Vec<i32> = c.points.iter().map(|p| p.delta_khz / 1000).collect();
+        // Punkty 3-7 mają offset limitu, wyżej podniesiony (4) zostaje, niższe bez zmian.
+        assert_eq!(d, [0, 0, 0, 700, 800, 700, 700, 700, 700, 610]);
+        assert_eq!(c.flat_from, Some(8));
+        // Żaden punkt nie jest wyżej niż cel.
+        assert_eq!(c.target_max_mhz(), Some(2820.0));
+    }
+
+    #[test]
+    fn flattening_does_not_raise_points_when_the_limit_is_not_raised() {
+        let mut c = CurveEditor::default();
+        c.points = (0..4).map(|i| point(i, 800 + i as u32 * 5, 1400 + i as i64 * 90, 0)).collect();
+        c.points[2].delta_khz = -100_000;
+        c.flatten_above(2);
+        assert_eq!(c.points.iter().map(|p| p.delta_khz / 1000).collect::<Vec<_>>(), [0, 0, -100, -190]);
+        // Pierwszy punkt krzywej: poniżej nie ma czego podnosić.
+        c.flatten_above(0);
+        assert_eq!(c.flat_from, Some(0));
     }
 
     #[test]

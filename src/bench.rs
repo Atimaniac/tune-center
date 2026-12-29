@@ -271,6 +271,14 @@ pub fn run_single() -> f64 {
     measure(1, performance_mask(), &state, &stop, false, &wake).unwrap_or(0.0)
 }
 
+/// Wynik procesora na wszystkich wątkach, bez okna.
+#[cfg(test)]
+pub fn run_multi() -> f64 {
+    let state = Arc::new(Mutex::new(State::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    measure(threads(), 0, &state, &stop, true, &Arc::new(|| {})).unwrap_or(0.0)
+}
+
 /// Pomiar: `n` wątków przez rozgrzewkę + BENCH_TIME; wynik w punktach.
 fn measure(
     n: usize,

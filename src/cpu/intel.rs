@@ -802,6 +802,105 @@ mod hardware {
     //! `cargo test intel_ratio_roundtrip -- --ignored --nocapture`.
     use super::*;
 
+    /// Porównanie limitów mocy testami z zakładki BENCH. Kolejność w TC_PLS
+    /// (np. "70,80,90,90,80,70"), TC_WHAT = cpu albo gpu (Tune Mark). Napięć nie
+    /// zmienia: przed i po każdym przebiegu sprawdza offset rdzeni P i ringu
+    /// (TC_UV), a na końcu - także po błędzie - przywraca limity sprzed testu.
+    #[test]
+    #[ignore]
+    fn power_limit_ab_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let exe = std::env::current_exe().unwrap();
+        let module = exe.parent().unwrap().join("modules").join("IntelMSR.bin");
+        let open = || crate::cpu::pawnio::PawnIo::open(&module).expect("PawnIO");
+        let uv: i32 = std::env::var("TC_UV").expect("TC_UV").parse().unwrap();
+        let pls: Vec<f64> = std::env::var("TC_PLS").expect("TC_PLS").split(',').map(|s| s.parse().unwrap()).collect();
+        let gpu = std::env::var("TC_WHAT").is_ok_and(|w| w == "gpu");
+        let volts = || {
+            let mut io = open();
+            DOMAINS.map(|d| read_voltage(&mut io, d).expect("napięcie").offset_mv)
+        };
+        let check = |when: &str| {
+            let v = volts();
+            println!("  napięcie {when}: P {} mV, E {} mV, ring {} mV", v[0], v[1], v[2]);
+            assert!((v[0] - uv).abs() <= 1 && (v[2] - uv).abs() <= 1, "inne napięcie niż {uv} mV - przerywam");
+        };
+        let before = read_power_limits(&mut open()).expect("limity");
+        println!("limity przed: {before:?}");
+        struct Back<'a>(PowerLimits, &'a dyn Fn() -> crate::cpu::pawnio::PawnIo);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                println!("przywrócenie: {:?}", set_power_limits(&mut (self.1)(), self.0.pl1_w, self.0.pl2_w, self.0.tau_s));
+            }
+        }
+        let _back = Back(before, &open);
+        let since = crate::whea::now();
+        for w in pls {
+            println!("== {w} W: {:?}", set_power_limits(&mut open(), w, w, before.tau_s).expect("zapis limitu"));
+            check("przed");
+            std::thread::sleep(Duration::from_secs(if gpu { 5 } else { 12 }));
+            // (część, moc, temperatura, MHz P, MHz E, ograniczenie mocą)
+            type Sample = (u8, f32, f32, f32, f32, bool);
+            let part = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let (stop, samples) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(Vec::<Sample>::new())));
+            let (p, st, sa, m) = (part.clone(), stop.clone(), samples.clone(), module.clone());
+            let watcher = std::thread::spawn(move || {
+                let mon = crate::cpu::monitor::Monitor::start(m);
+                while !st.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let Some(r) = mon.get() else { continue };
+                    let avg = |e: bool| {
+                        let v: Vec<f32> = r.cores.iter().filter(|c| c.efficient == e).filter_map(|c| c.mhz).collect();
+                        v.iter().sum::<f32>() / v.len().max(1) as f32
+                    };
+                    if let (Some(w), Some(t)) = (r.package_w, r.package_c) {
+                        sa.lock().unwrap().push((p.load(Ordering::Relaxed), w, t, avg(false), avg(true), r.limits.iter().any(|l| l.starts_with("PL"))));
+                    }
+                }
+            });
+            if gpu {
+                part.store(3, Ordering::Relaxed);
+                match crate::tunemark::run_blocking(&AtomicBool::new(false), Duration::from_secs(240), || {}) {
+                    Ok(crate::tunemark::Ran::Result(r)) => println!("  Tune Mark: {} pkt, średnio {:?} FPS, 1% low {:?}", r.score, r.fps_avg, r.fps_low_1),
+                    other => println!("  Tune Mark: {other:?}"),
+                }
+            } else {
+                part.store(1, Ordering::Relaxed);
+                let single = crate::bench::run_single();
+                part.store(2, Ordering::Relaxed);
+                let multi = crate::bench::run_multi();
+                println!("  procesor: 1 wątek {single:.1}, wszystkie {multi:.1}");
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = watcher.join();
+            let all = samples.lock().unwrap().clone();
+            for (id, name) in [(1u8, "1 wątek"), (2, "wszystkie"), (3, "Tune Mark")] {
+                // Pierwsze dwie próbki części obejmują jeszcze poprzednie obciążenie.
+                let s: Vec<&Sample> = all.iter().filter(|x| x.0 == id).skip(2).collect();
+                if s.is_empty() {
+                    continue;
+                }
+                let n = s.len() as f32;
+                let mean = |f: &dyn Fn(&Sample) -> f32| s.iter().map(|x| f(x)).sum::<f32>() / n;
+                println!(
+                    "  {name}: {:.1} W (max {:.1}), {:.0} °C (max {:.0}), P {:.0} MHz, E {:.0} MHz, ograniczony mocą {:.0} % czasu",
+                    mean(&|x| x.1),
+                    s.iter().map(|x| x.1).fold(0.0, f32::max),
+                    mean(&|x| x.2),
+                    s.iter().map(|x| x.2).fold(0.0, f32::max),
+                    mean(&|x| x.3),
+                    mean(&|x| x.4),
+                    mean(&|x| f32::from(x.5)) * 100.0
+                );
+            }
+            check("po");
+        }
+        let errors = crate::whea::since(since);
+        println!("błędy sprzętowe (WHEA): {}", if errors.is_empty() { "brak".to_owned() } else { crate::whea::describe(&errors) });
+    }
+
     /// Zapisuje do PL4 tę samą wartość, którą odczytał (sprawdza, czy moduł
     /// sterownika pozwala na zapis MSR 0x601). TC_PL4=W ustawia inną wartość
     /// i od razu przywraca poprzednią.

@@ -47,7 +47,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::curve_editor::delta_range;
+use super::curve_editor::{delta_range, SLOPE_POINTS};
 
 /// Domyślny krok napięcia i dozwolone kroki.
 pub const STEPS_MV: [f32; 3] = [25.0, 12.5, 50.0];
@@ -144,6 +144,10 @@ pub struct State {
     /// Wynik szukania: limit napięcia i zegar.
     #[serde(default)]
     pub result: Option<(f32, u32)>,
+    /// Krzywa z łagodnym zejściem pod limitem. Wyniki zapisane przez starszą
+    /// wersję (brak pola) zostają przy krzywej, na której były testowane.
+    #[serde(default)]
+    pub slope: bool,
 }
 
 fn default_step() -> f32 {
@@ -152,7 +156,7 @@ fn default_step() -> f32 {
 
 impl Default for State {
     fn default() -> Self {
-        Self { gpu: String::new(), points: Vec::new(), baseline: None, step_mv: default_step(), steps: Vec::new(), previous: Previous::default(), finished: false, result: None }
+        Self { gpu: String::new(), points: Vec::new(), baseline: None, step_mv: default_step(), steps: Vec::new(), previous: Previous::default(), finished: false, result: None, slope: true }
     }
 }
 
@@ -181,16 +185,23 @@ impl State {
         self.at_or_below(mv).map(|p| self.points[p].mv)
     }
 
-    /// Offsety krzywej: punkty poniżej limitu `mv` fabryczne, od limitu
-    /// w prawo płasko na `mhz`. `None`, gdy sterownik nie pozwoli tego
+    /// Offsety krzywej: od limitu `mv` w prawo płasko na `mhz`, kilka punktów
+    /// tuż poniżej z offsetem punktu limitu (`SLOPE_POINTS`), niższe fabryczne. `None`, gdy sterownik nie pozwoli tego
     /// ustawić (offset punktu poza zakresem sterownika) albo nie ma takiego punktu.
     pub fn deltas(&self, mv: f32, mhz: u32) -> Option<Vec<(usize, i32)>> {
         let pos = self.at_or_below(mv)?;
         let target = mhz as i64 * 1000;
         let (lo, hi) = delta_range();
+        let slope = if self.slope { (target - self.points[pos].base_khz).max(0) } else { 0 };
         let mut out = Vec::with_capacity(self.points.len());
         for (i, p) in self.points.iter().enumerate() {
-            let d = if i < pos { 0 } else { target - p.base_khz };
+            let d = if i >= pos {
+                target - p.base_khz
+            } else if i + SLOPE_POINTS >= pos {
+                slope
+            } else {
+                0
+            };
             if d < lo as i64 || d > hi as i64 {
                 return None;
             }
@@ -1039,8 +1050,8 @@ pub fn ui(search: &Search, ui: &mut egui::Ui, gpu: usize, gpu_name: &str, step_c
             });
             ui.label(
                 RichText::new(tr(
-                    "„Zegar” i „Napięcie” to mediana odczytów pod obciążeniem. Zegar bywa o 60-150 MHz niższy niż cel, bo karta zbija go przy wyższej temperaturze. Minutowy test nie zastąpi długiej gry: jeśli gra się wysypie, obniż zegar o 15-30 MHz.",
-                    "\"Clock\" and \"Voltage\" are the median of readings under load. The clock can be 60-150 MHz below the target because the card lowers it at higher temperature. A one-minute run does not replace long play: if a game crashes, lower the clock by 15-30 MHz.",
+                    "„Zegar” i „Napięcie” to mediana odczytów pod obciążeniem. Zegar bywa o 60-150 MHz niższy niż cel, bo karta zbija go przy wyższej temperaturze i przy krótkich spadkach napięcia. Minutowy test nie zastąpi długiej gry: jeśli gra się wysypie, obniż zegar o 15-30 MHz.",
+                    "\"Clock\" and \"Voltage\" are the median of readings under load. The clock can be 60-150 MHz below the target because the card lowers it at higher temperature and during short voltage dips. A one-minute run does not replace long play: if a game crashes, lower the clock by 15-30 MHz.",
                 ))
                 .small()
                 .color(muted()),
@@ -1170,16 +1181,30 @@ mod tests {
     #[test]
     fn deltas_are_flat_from_limit() {
         let s = state(1050.0, 2820.0);
-        let d = s.deltas(900.0, 2700).unwrap();
+        let d = s.deltas(900.0, 2970).unwrap();
         let pos = s.at_or_below(900.0).unwrap();
         for (i, p) in s.points.iter().enumerate() {
             let khz = p.base_khz + d[i].1 as i64;
-            if i < pos {
+            if i + SLOPE_POINTS < pos {
                 assert_eq!(d[i].1, 0);
+            } else if i < pos {
+                assert!(d[i].1 == 90_000 && khz < 2_970_000, "{i}");
             } else {
-                assert_eq!(khz, 2_700_000, "{i}");
+                assert_eq!(khz, 2_970_000, "{i}");
             }
         }
+        // Zegar limitu poniżej fabrycznego: punktów poniżej nie obniżamy.
+        let low = s.deltas(900.0, 2700).unwrap();
+        assert!(low[pos].1 < 0 && low[..pos].iter().all(|x| x.1 == 0));
+    }
+
+    #[test]
+    fn results_of_an_older_version_keep_their_curve() {
+        let mut json = serde_json::to_value(state(1050.0, 2820.0)).unwrap();
+        json.as_object_mut().unwrap().remove("slope");
+        let old: State = serde_json::from_value(json).unwrap();
+        let pos = old.at_or_below(900.0).unwrap();
+        assert!(old.deltas(900.0, 2700).unwrap()[..pos].iter().all(|d| d.1 == 0));
     }
 
     #[test]
@@ -1290,5 +1315,171 @@ mod series {
         b.set_offset(0, Domain::Core, core).unwrap();
         b.set_offset(0, Domain::Memory, mem).unwrap();
         eprintln!("restored core {core} mem {mem}");
+    }
+}
+
+/// Tylko odczyt: zegar, napięcie, temperatura, powód ograniczenia i zegar
+/// płaskiej części krzywej (przesuwa się z temperaturą) w trakcie Tune Mark:
+/// `cargo test uv_watch_live -- --ignored --nocapture`. TC_SMALL=1 - małe okno.
+#[cfg(all(test, windows))]
+mod watch {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn uv_watch_live() {
+        let mut b = super::super::load_drivers().expect("driver");
+        let args: Vec<String> = if std::env::var("TC_SMALL").is_ok() { vec!["-ResX=640".into(), "-ResY=360".into(), "-windowed".into()] } else { Vec::new() };
+        let curve = |b: &mut dyn Backend| {
+            let c = b.curve(0).unwrap();
+            let at = |mv: u32| c.iter().rfind(|p| p.volt_uv <= mv * 1000).map(|p| (p.volt_uv / 1000, p.freq_khz / 1000, p.delta_khz / 1000));
+            let top = c.iter().map(|p| p.freq_khz).max().unwrap_or(0);
+            let first = c.iter().find(|p| p.freq_khz == top).map(|p| p.volt_uv / 1000);
+            format!("840 {:?} 850 {:?} 900 {:?} 1000 {:?} maks {} MHz od {first:?} mV", at(845), at(850), at(900), at(1000), top / 1000)
+        };
+        eprintln!("krzywa przed: {}", curve(&mut *b));
+        let start = Instant::now();
+        let mut last = start - Duration::from_secs(1);
+        let mut n = 0u32;
+        let ran = tunemark::run_blocking_with(&AtomicBool::new(false), RUN_TIMEOUT, &args, || {
+            if last.elapsed() < Duration::from_millis(900) {
+                return;
+            }
+            last = Instant::now();
+            let m = b.monitor(0);
+            let c = if n % 10 == 0 { curve(&mut *b) } else { String::new() };
+            n += 1;
+            eprintln!(
+                "{:>4.0}s {:?} MHz {:?} mV {:?} C {:?} % {:?} W mem {:?} P{:?} {:?} {c}",
+                start.elapsed().as_secs_f32(), m.core_mhz, m.voltage_mv, m.temp_c, m.usage_pct, m.power_w.map(|w| w.round()), m.mem_mhz, m.details.pstate, m.details.limit
+            );
+        });
+        eprintln!("krzywa po: {}\n{ran:?}", curve(&mut *b));
+    }
+}
+
+/// Punkty tuż poniżej płaskiej części krzywej (bez nich karta stoi na skoku
+/// zegara i nie osiąga celu). TC_VARIANTS: warianty po `;`, każdy to pary
+/// `indeks:offset MHz` po `,` (pusty - krzywa bez zmian). Krzywa i pamięć
+/// wracają na końcu, także po błędzie:
+/// `TC_VARIANTS=";63:944,62:944" cargo test uv_step_live -- --ignored --nocapture`.
+#[cfg(all(test, windows))]
+mod step {
+    use super::*;
+
+    struct Back(Vec<(usize, i32)>, i32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let Some(mut b) = super::super::load_drivers() else { return eprintln!("NIE PRZYWRÓCONO: brak sterownika") };
+            let m = b.set_offset(0, Domain::Memory, self.1);
+            let c = b.set_curve(0, &self.0);
+            let _ = b.set_clock_limit(0, None);
+            std::thread::sleep(Duration::from_millis(500));
+            let same = b.curve(0).is_ok_and(|c| c.iter().map(|p| (p.index, p.delta_khz)).eq(self.0.iter().copied()));
+            let mem = b.offsets(0).ok().and_then(|o| o.mem).map(|m| m.value_khz);
+            eprintln!("przywrócenie: krzywa {c:?} zgodna {same}, pamięć {m:?} {mem:?}");
+        }
+    }
+
+    /// Zapis tak jak z przycisku „Wyrównaj w prawo”: TC_FLAT=mV:MHz, przebiegi
+    /// w TC_STARTS po przecinku: `now` od bieżącej krzywej, `stock` od fabrycznej,
+    /// `old` od fabrycznej bez łagodnego zejścia (dawny kształt).
+    #[test]
+    #[ignore]
+    fn uv_editor_live() {
+        use crate::gpu::curve_editor::CurveEditor;
+        let flat = std::env::var("TC_FLAT").expect("TC_FLAT");
+        let (mv, mhz) = flat.split_once(':').map(|(a, b)| (a.parse::<u32>().unwrap(), b.parse::<i64>().unwrap())).unwrap();
+        let mut b = super::super::load_drivers().expect("driver");
+        let start = b.curve(0).unwrap();
+        let mem = b.offsets(0).unwrap().mem.unwrap().value_khz;
+        let _back = Back(start.iter().map(|p| (p.index, p.delta_khz)).collect(), mem);
+        for from in std::env::var("TC_STARTS").unwrap_or_else(|_| "now,stock".into()).split(',') {
+            if from != "now" {
+                b.set_curve(0, &start.iter().map(|p| (p.index, 0)).collect::<Vec<_>>()).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let mut e = CurveEditor::default();
+            e.load(&b.curve(0).unwrap());
+            let i = e.points.iter().position(|p| p.volt_uv / 1000 == mv).expect("punkt");
+            e.points[i].delta_khz = (mhz * 1000 - e.points[i].base_khz) as i32;
+            e.flatten_above(i);
+            if from == "old" {
+                e.points[..i].iter_mut().for_each(|p| p.delta_khz = 0);
+            }
+            b.set_clock_limit(0, Some(mhz as u32 + GRID_MHZ)).unwrap();
+            for round in 0..4 {
+                b.set_curve(0, &e.deltas()).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                e.load(&b.curve(0).unwrap());
+                if e.enforce_flat(round) == 0 {
+                    break;
+                }
+            }
+            let c = b.curve(0).unwrap();
+            let near: Vec<_> = c[i - 7..i + 3].iter().map(|p| (p.volt_uv / 1000, p.freq_khz / 1000, p.delta_khz / 1000)).collect();
+            eprintln!("== {from}: {near:?}, maks {}", c.iter().map(|p| p.freq_khz).max().unwrap() / 1000);
+            assert!(c.iter().all(|p| p.freq_khz as i64 <= mhz * 1000 + 1000), "krzywa wyższa niż cel");
+            b.set_clock_limit(0, None).unwrap();
+            match run_test(&mut *b, 0, &AtomicBool::new(false)) {
+                Ok(Run::Ok(m)) => eprintln!("  {:.0} MHz {:.0} mV, wynik {:.0}, {:.1} W, {:.0} C", m.mhz, m.mv, m.score, m.watts, m.temp),
+                Ok(Run::Fail(e)) | Err(e) => panic!("{e}"),
+                Ok(Run::Cancelled) => panic!("przerwane"),
+            }
+            // Ciepła karta: krzywa mogła się przesunąć od zapisu.
+            let c = b.curve(0).unwrap();
+            let above: Vec<_> = c.iter().skip(i).filter(|p| p.freq_khz != c[i].freq_khz).map(|p| (p.volt_uv / 1000, p.freq_khz as f32 / 1000.0)).collect();
+            eprintln!("  po teście: limit {:.1} MHz, inne punkty wyżej {above:?}", c[i].freq_khz as f32 / 1000.0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn uv_step_live() {
+        let mut b = super::super::load_drivers().expect("driver");
+        let deltas: Vec<(usize, i32)> = b.curve(0).unwrap().iter().map(|p| (p.index, p.delta_khz)).collect();
+        let mem = b.offsets(0).unwrap().mem.unwrap().value_khz;
+        let top = b.curve(0).unwrap().iter().map(|p| p.freq_khz).max().unwrap() / 1000;
+        eprintln!("zakres offsetu {:?}", b.offsets(0).unwrap().core.map(|c| (c.min_khz, c.max_khz)));
+        let _back = Back(deltas.clone(), mem);
+        let stop = AtomicBool::new(false);
+        for v in std::env::var("TC_VARIANTS").expect("TC_VARIANTS").split(';') {
+            let mut d = deltas.clone();
+            for pair in v.split(',').filter(|s| !s.is_empty()) {
+                let (i, mhz) = pair.split_once(':').unwrap();
+                let i: usize = i.parse().unwrap();
+                d.iter_mut().find(|p| p.0 == i).unwrap().1 = mhz.parse::<i32>().unwrap() * 1000;
+            }
+            // Sufit zegara na czas zapisu, jak w programie.
+            b.set_clock_limit(0, Some(top + GRID_MHZ)).unwrap();
+            let set = b.set_curve(0, &d);
+            std::thread::sleep(Duration::from_millis(500));
+            let read = b.curve(0).unwrap();
+            let max = read.iter().map(|p| p.freq_khz).max().unwrap() / 1000;
+            eprintln!("== [{v}] zapis {set:?}, maks {max} MHz");
+            eprintln!("  {:?}", read.iter().filter(|p| (820_000..=860_000).contains(&p.volt_uv)).map(|p| (p.index, p.volt_uv / 1000, p.freq_khz / 1000, p.delta_khz / 1000)).collect::<Vec<_>>());
+            set.unwrap();
+            assert!(max <= top + 1, "krzywa wyższa niż cel");
+            b.set_clock_limit(0, None).unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            match run_test(&mut *b, 0, &stop) {
+                Ok(Run::Ok(m)) => {
+                    eprintln!("  {:.0} MHz {:.0} mV, wynik {:.0}, {:.1} W, {:.0} C", m.mhz, m.mv, m.score, m.watts, m.temp);
+                    // TC_LOAD=1: jak w fazie potwierdzenia szukania undervoltu.
+                    if std::env::var("TC_LOAD").is_ok() {
+                        if let Some(e) = jumps(&stop) {
+                            panic!("niestabilne przy skokach: {e}");
+                        }
+                        if let Some(e) = varying_load(&stop) {
+                            panic!("niestabilne przy obciążeniu zmiennym: {e}");
+                        }
+                        eprintln!("  skoki i obciążenie zmienne: bez błędów");
+                    }
+                }
+                Ok(Run::Fail(e)) => panic!("niestabilne: {e}"),
+                Ok(Run::Cancelled) => panic!("przerwane"),
+                Err(e) => panic!("{e}"),
+            }
+        }
     }
 }

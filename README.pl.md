@@ -325,7 +325,9 @@ niedostępne.
   - przeciągnij punkt w pionie, aby zmienić zegar przy danym napięciu,
   - Shift + przeciąganie przesuwa całą krzywą,
   - "Wyrównaj w prawo" ustawia wszystkie punkty na prawo od zaznaczonego
-    (wyższe napięcie) na jego częstotliwość (undervolting),
+    (wyższe napięcie) na jego częstotliwość (undervolting), a pięciu punktom
+    tuż poniżej daje jego offset - bez tego łagodnego zejścia zegar pod limitem
+    gwałtownie spada i karta może nie osiągać ustawionego zegara,
   - po "Wyrównaj w prawo" obok przycisków widać "Limit napięcia: X mV".
     Po każdym "Zastosuj" program odczytuje krzywą z karty i obniża punkty
     o wyższym napięciu, które sterownik zaokrąglił powyżej zaznaczonego -
