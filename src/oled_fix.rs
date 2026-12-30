@@ -37,7 +37,7 @@ pub struct Adapter {
 }
 
 impl Adapter {
-    fn path(&self) -> String {
+    pub fn path(&self) -> String {
         format!(r"{CLASS}\{}", self.key)
     }
 
@@ -84,7 +84,7 @@ pub fn adapters() -> Vec<Adapter> {
 
 /// Karty, których dotyczy zmiana: z wersją zgodną z działającym sterownikiem;
 /// gdy żadna nie pasuje (albo wersja nieznana) - wszystkie karty NVIDIA.
-fn targets(all: &[Adapter], driver: Option<&str>) -> Vec<Adapter> {
+pub fn targets(all: &[Adapter], driver: Option<&str>) -> Vec<Adapter> {
     let current = driver.map(|d| d.split(' ').next().unwrap_or(d).trim().to_owned());
     let matching: Vec<Adapter> = all
         .iter()
@@ -125,7 +125,7 @@ fn store(s: &Saved) {
     }
 }
 
-fn error_text(e: String) -> String {
+pub fn error_text(e: String) -> String {
     if e.ends_with("błąd 5") || e.ends_with("error 5") {
         tr(
             "Brak uprawnień - uruchom program jako administrator (przycisk w pasku stanu).",

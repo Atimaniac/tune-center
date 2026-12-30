@@ -8,7 +8,7 @@ pub mod eco;
 mod mem_scan;
 mod mem_tab;
 mod nvapi;
-mod rom_override;
+pub mod rom_override;
 pub mod client_locks;
 mod nv_thermal;
 pub(crate) mod nvml;

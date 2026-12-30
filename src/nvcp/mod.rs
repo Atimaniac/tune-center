@@ -50,6 +50,8 @@ enum Page {
     Dlss,
     Display,
     Color,
+    /// RTX Video: Super Resolution i HDR filmów (crate::rtx_video).
+    Video,
     Gsync,
     /// Kompilacja shaderów z góry (crate::shaders).
     Shaders,
@@ -86,6 +88,7 @@ fn page_icon(page: Page) -> crate::icons::Icon {
         Page::Dlss | Page::Fsr => Icon::Target,
         Page::Display | Page::IntelDisplay | Page::OledFix => Icon::Monitor,
         Page::Color => Icon::Rgb,
+        Page::Video => Icon::Play,
         Page::Gsync | Page::FreeSync | Page::ArcSync => Icon::Sync,
         Page::Shaders => Icon::Code,
         Page::Rebar => Icon::Memory,
@@ -154,6 +157,8 @@ pub struct NvcpTab {
     shaders: crate::shaders::ShaderTab,
     /// Podzakładka OLED fix (vrrFrameSplitBehavior).
     oled: crate::oled_fix::Panel,
+    /// Podzakładka Wideo.
+    video: crate::rtx_video::Panel,
     /// Podzakładka ReBAR.
     rebar: rebar_games::Panel,
     /// Karta AMD: FSR, FREESYNC i ustawienia 3D przez ADLX.
@@ -170,6 +175,7 @@ impl NvcpTab {
             "dlss" => Page::Dlss,
             "display" => Page::Display,
             "color" => Page::Color,
+            "video" => Page::Video,
             "gsync" => Page::Gsync,
             "shaders" => Page::Shaders,
             "oled" => Page::OledFix,
@@ -222,6 +228,7 @@ impl NvcpTab {
             pending: None,
             shaders: crate::shaders::ShaderTab::new(),
             oled: Default::default(),
+            video: Default::default(),
             rebar: Default::default(),
             radeon: Default::default(),
             intel: Default::default(),
@@ -348,6 +355,7 @@ impl NvcpTab {
                             (Page::Dlss, "DLSS"),
                             (Page::Display, tr("Ekran", "Display")),
                             (Page::Color, tr("Kolor i HDR", "Color and HDR")),
+                            (Page::Video, tr("Wideo", "Video")),
                             (Page::Gsync, "G-SYNC"),
                             (Page::Shaders, "Shader compilation"),
                             (Page::Rebar, "ReBAR"),
@@ -456,6 +464,7 @@ impl NvcpTab {
                             Page::Dlss => self.dlss_ui(ui, &api),
                             Page::Display => self.display_ui(ui, &api),
                             Page::Color => self.color_ui(ui, &api),
+                            Page::Video => self.video.ui(ui, self.driver.as_deref()),
                             Page::Gsync => self.gsync_ui(ui, &api),
                             Page::Shaders => self.shaders_ui(ui, Some(&api)),
                             Page::OledFix => self.oled.ui(ui, self.driver.as_deref()),
